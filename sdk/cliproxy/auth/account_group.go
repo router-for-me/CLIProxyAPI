@@ -2180,6 +2180,34 @@ func (m *Manager) releaseAccountGroupSiblingModelQuota(ctx context.Context, repo
 	})
 }
 
+func wrapFreshModelStateWithActiveCredentialQuota(auth *Auth, state *ModelState, now time.Time) {
+	if auth == nil || state == nil || !(auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) {
+		return
+	}
+	state.credentialQuotaPropagated = true
+	state.AccountEventAt = now
+	state.Unavailable = true
+	state.Status = StatusError
+	state.NextRetryAfter = auth.Quota.NextRecoverAt
+	state.UpdatedAt = now
+	applyCooldownFields(&state.Quota, QuotaState{
+		Exceeded:        true,
+		Reason:          "credential_quota",
+		NextRecoverAt:   auth.Quota.NextRecoverAt,
+		BackoffLevel:    auth.Quota.BackoffLevel,
+		cooldownSignals: auth.Quota.cooldownSignals,
+	})
+	if auth.quotaRecordedSeq > state.credentialQuotaWrapSeq {
+		state.credentialQuotaWrapSeq = auth.quotaRecordedSeq
+	}
+	if auth.quotaRecordedSeq > state.cooldownRecordedSeq {
+		state.cooldownRecordedSeq = auth.quotaRecordedSeq
+	}
+	sanitizedErr, sanitizedMsg := sanitizeSharedQuotaError(state.Quota, auth.LastError, auth.StatusMessage)
+	state.LastError = sanitizedErr
+	state.StatusMessage = sanitizedMsg
+}
+
 func resetSiblingQuota(sibling *Auth, models []string, resetSeq uint64, now time.Time) bool {
 	if sibling == nil || now.IsZero() {
 		return false
@@ -2187,24 +2215,32 @@ func resetSiblingQuota(sibling *Auth, models []string, resetSeq uint64, now time
 	isNewerThanReset := func(recordedSeq uint64, observedAt time.Time) bool {
 		return (resetSeq > 0 && recordedSeq > resetSeq) || (!observedAt.IsZero() && observedAt.After(now))
 	}
-	stampModelFence := func(state *ModelState) {
+	stampModelFence := func(state *ModelState) bool {
 		if state == nil {
-			return
+			return false
 		}
+		advanced := false
 		if resetSeq > state.quotaResetSeq {
 			state.quotaResetSeq = resetSeq
+			advanced = true
 		}
 		if now.After(state.QuotaResetFenceAt) {
 			state.QuotaResetFenceAt = now
+			advanced = true
 		}
+		return advanced
 	}
-	stampAuthFence := func() {
+	stampAuthFence := func() bool {
+		advanced := false
 		if resetSeq > sibling.quotaResetSeq {
 			sibling.quotaResetSeq = resetSeq
+			advanced = true
 		}
 		if now.After(sibling.QuotaResetAt) {
 			sibling.QuotaResetAt = now
+			advanced = true
 		}
+		return advanced
 	}
 	if len(models) == 0 {
 		credNewer := isNewerThanReset(authQuotaRecordedSeq(sibling, now), authQuotaObservedAt(sibling, now))
@@ -2227,9 +2263,9 @@ func resetSiblingQuota(sibling *Auth, models []string, resetSeq uint64, now time
 			preserveAuthOnlyRetryBeforeModelState(sibling, now)
 			reset := ResetCredentialQuota(sibling, nil, now)
 			changed := reset.Account || len(reset.Models) > 0
-			stampAuthFence()
+			changed = stampAuthFence() || changed
 			for _, state := range sibling.ModelStates {
-				stampModelFence(state)
+				changed = stampModelFence(state) || changed
 			}
 			return changed
 		}
@@ -2250,7 +2286,7 @@ func resetSiblingQuota(sibling *Auth, models []string, resetSeq uint64, now time
 				updateAggregatedAvailability(sibling, now)
 				changed = true
 			}
-			stampAuthFence()
+			changed = stampAuthFence() || changed
 		}
 		wrappedCred := sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
 		var targetModels []string
@@ -2263,6 +2299,7 @@ func resetSiblingQuota(sibling *Auth, models []string, resetSeq uint64, now time
 				s = state.credentialQuotaShadow
 			}
 			if s == nil {
+				changed = stampModelFence(state) || changed
 				continue
 			}
 			if isNewerThanReset(modelStateQuotaRecordedSeq(s, now), modelStateQuotaObservedAt(s, now)) {
@@ -2277,18 +2314,32 @@ func resetSiblingQuota(sibling *Auth, models []string, resetSeq uint64, now time
 				changed = true
 			}
 			for _, key := range targetModels {
-				stampModelFence(sibling.ModelStates[key])
+				changed = stampModelFence(sibling.ModelStates[key]) || changed
 			}
 		}
 		return changed
 	}
 	var resolved []string
+	var missingCanonical []string
 	for _, model := range models {
 		keys := resolveAuthModelKeys(sibling, model, sibling.ModelStates, identityModelState)
-		resolved = append(resolved, keys.ResetKeys()...)
+		resetKeys := keys.ResetKeys()
+		resolved = append(resolved, resetKeys...)
+		hasExisting := false
+		for _, key := range resetKeys {
+			if key != "" && sibling.ModelStates[key] != nil {
+				hasExisting = true
+				break
+			}
+		}
+		if !hasExisting && keys.Canonical != "" {
+			missingCanonical = append(missingCanonical, keys.Canonical)
+		}
 	}
 	resolved = dedupeStrings(resolved)
+	missingCanonical = dedupeStrings(missingCanonical)
 	wrappedCred := sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
+	changed := false
 	var eligible []string
 	for _, key := range resolved {
 		if key == "" {
@@ -2303,6 +2354,7 @@ func resetSiblingQuota(sibling *Auth, models []string, resetSeq uint64, now time
 			s = state.credentialQuotaShadow
 		}
 		if s == nil {
+			changed = stampModelFence(state) || changed
 			continue
 		}
 		if isNewerThanReset(modelStateQuotaRecordedSeq(s, now), modelStateQuotaObservedAt(s, now)) {
@@ -2310,14 +2362,32 @@ func resetSiblingQuota(sibling *Auth, models []string, resetSeq uint64, now time
 		}
 		eligible = append(eligible, key)
 	}
-	if len(eligible) == 0 {
-		return false
+	if len(eligible) > 0 {
+		reset := ResetCredentialQuota(sibling, eligible, now)
+		if reset.Account || len(reset.Models) > 0 {
+			changed = true
+		}
+		for _, key := range eligible {
+			changed = stampModelFence(sibling.ModelStates[key]) || changed
+		}
 	}
-	reset := ResetCredentialQuota(sibling, eligible, now)
-	for _, key := range eligible {
-		stampModelFence(sibling.ModelStates[key])
+	if len(missingCanonical) > 0 {
+		preserveAuthOnlyRetryBeforeModelState(sibling, now)
+		promoteLegacyAuthQuotaBeforeModelState(sibling, now)
+		wrappedCred = sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
+		for _, key := range missingCanonical {
+			state := ensureModelState(sibling, key)
+			if state == nil {
+				continue
+			}
+			state.Status = StatusActive
+			if wrappedCred {
+				wrapFreshModelStateWithActiveCredentialQuota(sibling, state, now)
+			}
+			changed = stampModelFence(state) || changed
+		}
 	}
-	return reset.Account || len(reset.Models) > 0
+	return changed
 }
 
 // ResetAccountGroupCredentialQuota clears quota on target and every eligible same-group peer without requiring a Manager. Independent per-login failures are preserved, and disabled or terminally unauthorized peers are untouched.
@@ -2326,24 +2396,50 @@ func ResetAccountGroupCredentialQuota(target *Auth, peers []*Auth, models []stri
 	if target == nil || now.IsZero() {
 		return reset, nil
 	}
+	targetFenceChanged := false
 	if len(models) == 0 {
 		if now.After(target.QuotaResetAt) {
 			target.QuotaResetAt = now
+			targetFenceChanged = true
 		}
 		for _, state := range target.ModelStates {
 			if state != nil && now.After(state.QuotaResetFenceAt) {
 				state.QuotaResetFenceAt = now
+				targetFenceChanged = true
 			}
 		}
 	} else {
 		for _, model := range models {
 			keys := resolveAuthModelKeys(target, model, target.ModelStates, identityModelState)
-			for _, key := range keys.ResetKeys() {
-				if state := target.ModelStates[key]; state != nil && now.After(state.QuotaResetFenceAt) {
+			resetKeys := keys.ResetKeys()
+			hasExisting := false
+			for _, key := range resetKeys {
+				if state := target.ModelStates[key]; state != nil {
+					hasExisting = true
+					if now.After(state.QuotaResetFenceAt) {
+						state.QuotaResetFenceAt = now
+						targetFenceChanged = true
+					}
+				}
+			}
+			if !hasExisting && keys.Canonical != "" {
+				preserveAuthOnlyRetryBeforeModelState(target, now)
+				promoteLegacyAuthQuotaBeforeModelState(target, now)
+				wrappedCred := target.Quota.Reason == "credential_quota" && target.Quota.NextRecoverAt.After(now)
+				state := ensureModelState(target, keys.Canonical)
+				if state != nil {
+					state.Status = StatusActive
 					state.QuotaResetFenceAt = now
+					if wrappedCred {
+						wrapFreshModelStateWithActiveCredentialQuota(target, state, now)
+					}
+					targetFenceChanged = true
 				}
 			}
 		}
+	}
+	if targetFenceChanged {
+		target.UpdatedAt = now
 	}
 	group := AccountGroupKey(target)
 	if group == "" {

@@ -12959,3 +12959,197 @@ func TestAccountGroupResetQuotaReleasesSiblingCopies(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupResetQuotaReportsFenceOnlyPeerMutations(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 14, 0, 0, 0, time.UTC)
+	t1 := base.Add(time.Second)
+	t2 := base.Add(2 * time.Second)
+	t3 := base.Add(3 * time.Second)
+	retryHour := time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	policy := CredentialResultPolicy{}
+
+	t.Run("full reset reports healthy peers and fences delayed pre-reset quotas after target removal", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-reset-fence-full-" + uuid.NewString()
+		key := canonicalModelKey(model)
+
+		target := claudeLoginAuth("rf-full-target-"+uuid.NewString(), accountA, base)
+		healthyNoModels := claudeLoginAuth("rf-full-bare-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		healthyWithModel := claudeLoginAuth("rf-full-model-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+		healthyWithModel.ModelStates = map[string]*ModelState{
+			key: {Status: StatusActive},
+		}
+
+		_, changed := ResetAccountGroupCredentialQuota(target, []*Auth{healthyNoModels, healthyWithModel}, nil, t2)
+		if len(changed) != 2 {
+			t.Fatalf("ResetAccountGroupCredentialQuota changedPeers = %d, want 2", len(changed))
+		}
+		if !target.QuotaResetAt.Equal(t2) {
+			t.Fatalf("target.QuotaResetAt = %v, want %v", target.QuotaResetAt, t2)
+		}
+		if !healthyNoModels.QuotaResetAt.Equal(t2) {
+			t.Fatalf("healthyNoModels.QuotaResetAt = %v, want %v", healthyNoModels.QuotaResetAt, t2)
+		}
+		if !healthyWithModel.QuotaResetAt.Equal(t2) {
+			t.Fatalf("healthyWithModel.QuotaResetAt = %v, want %v", healthyWithModel.QuotaResetAt, t2)
+		}
+		if st := existingModelState(healthyWithModel, key); st == nil || !st.QuotaResetFenceAt.Equal(t2) {
+			t.Fatalf("healthyWithModel model fence = %+v, want %v", st, t2)
+		}
+
+		// Repeating the reset at the same timestamp must be an idempotent no-op.
+		_, changedAgain := ResetAccountGroupCredentialQuota(target, []*Auth{healthyNoModels, healthyWithModel}, nil, t2)
+		if len(changedAgain) != 0 {
+			t.Fatalf("idempotent ResetAccountGroupCredentialQuota changedPeers = %d, want 0", len(changedAgain))
+		}
+
+		// Commit only changedPeers and remove target; delayed pre-reset 429s must stay fenced.
+		committed := []*Auth{healthyNoModels.Clone(), healthyWithModel.Clone()}
+		lateReporter := claudeLoginAuth("rf-full-late-"+uuid.NewString(), accountA, base.Add(3*time.Minute))
+		ApplyCredentialResultToAccountGroup(lateReporter, committed, Result{
+			AuthID:          lateReporter.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: true,
+			ObservedAt:      t1,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t3, policy)
+		for idx, peer := range committed {
+			if peer.Quota.Exceeded || peer.Unavailable {
+				t.Fatalf("committed peer %d accepted delayed pre-reset credential 429: unavail=%v quota=%+v", idx, peer.Unavailable, peer.Quota)
+			}
+		}
+
+		ApplyCredentialResultToAccountGroup(lateReporter, committed, Result{
+			AuthID:          lateReporter.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			ObservedAt:      t1,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t3, policy)
+		if st := existingModelState(committed[1], key); st != nil && (st.Quota.Exceeded || st.Unavailable) {
+			t.Fatalf("committed peer accepted delayed pre-reset model 429: %+v", st)
+		}
+	})
+
+	t.Run("selective full reset reports healthy auth and model fences while preserving newer model quota", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model1 := "claude-reset-fence-sel-1-" + uuid.NewString()
+		model2 := "claude-reset-fence-sel-2-" + uuid.NewString()
+		key1 := canonicalModelKey(model1)
+		key2 := canonicalModelKey(model2)
+
+		target := claudeLoginAuth("rf-sel-target-"+uuid.NewString(), accountA, base)
+		peer := claudeLoginAuth("rf-sel-peer-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		peer.ModelStates = map[string]*ModelState{
+			key1: {Status: StatusActive},
+			key2: {
+				Status:          StatusError,
+				Unavailable:     true,
+				NextRetryAfter:  t3.Add(retryHour),
+				QuotaObservedAt: t3,
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: t3.Add(retryHour),
+				},
+				LastError: quotaErr,
+			},
+		}
+
+		_, changed := ResetAccountGroupCredentialQuota(target, []*Auth{peer}, nil, t2)
+		if len(changed) != 1 || changed[0] != peer {
+			t.Fatalf("selective ResetAccountGroupCredentialQuota changedPeers = %v, want [peer]", changed)
+		}
+		if !peer.QuotaResetAt.Equal(t2) {
+			t.Fatalf("peer.QuotaResetAt = %v, want %v", peer.QuotaResetAt, t2)
+		}
+		if st1 := existingModelState(peer, key1); st1 == nil || !st1.QuotaResetFenceAt.Equal(t2) {
+			t.Fatalf("peer model1 fence = %+v, want %v", st1, t2)
+		}
+		if st2 := existingModelState(peer, key2); st2 == nil || !st2.Quota.Exceeded || !st2.QuotaObservedAt.Equal(t3) {
+			t.Fatalf("selective reset dropped newer peer model2 quota: %+v", st2)
+		}
+	})
+
+	t.Run("named model reset reports healthy, missing, and shadowless wrapped peers", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-reset-fence-named-" + uuid.NewString()
+		key := canonicalModelKey(model)
+
+		target := claudeLoginAuth("rf-named-target-"+uuid.NewString(), accountA, base)
+		healthyExisting := claudeLoginAuth("rf-named-exist-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		healthyExisting.ModelStates = map[string]*ModelState{
+			key: {Status: StatusActive},
+		}
+		healthyMissing := claudeLoginAuth("rf-named-miss-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+		wrappedNoShadow := claudeLoginAuth("rf-named-wrap-"+uuid.NewString(), accountA, base.Add(3*time.Minute))
+		wrappedNoShadow.Quota = QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: t3.Add(retryHour)}
+		wrappedNoShadow.QuotaObservedAt = t3
+		wrappedNoShadow.Unavailable = true
+		wrappedNoShadow.Status = StatusError
+		wrappedNoShadow.NextRetryAfter = t3.Add(retryHour)
+		wrappedNoShadow.LastError = quotaErr
+		wrappedNoShadow.ModelStates = map[string]*ModelState{
+			key: {
+				Status:                    StatusError,
+				Unavailable:               true,
+				NextRetryAfter:            t3.Add(retryHour),
+				credentialQuotaPropagated: true,
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "credential_quota",
+					NextRecoverAt: t3.Add(retryHour),
+				},
+				LastError: quotaErr,
+			},
+		}
+
+		peers := []*Auth{healthyExisting, healthyMissing, wrappedNoShadow}
+		_, changed := ResetAccountGroupCredentialQuota(target, peers, []string{model}, t2)
+		if len(changed) != 3 {
+			t.Fatalf("named ResetAccountGroupCredentialQuota changedPeers = %d, want 3", len(changed))
+		}
+		if stT := existingModelState(target, key); stT == nil || !stT.QuotaResetFenceAt.Equal(t2) {
+			t.Fatalf("target missing model fence = %+v, want %v", stT, t2)
+		}
+		for idx, peer := range peers {
+			st := existingModelState(peer, key)
+			if st == nil || !st.QuotaResetFenceAt.Equal(t2) {
+				t.Fatalf("peer %d model fence = %+v, want %v", idx, st, t2)
+			}
+		}
+		if !wrappedNoShadow.Quota.Exceeded || wrappedNoShadow.Quota.Reason != "credential_quota" {
+			t.Fatalf("named model reset cleared newer credential_quota wrapper: %+v", wrappedNoShadow.Quota)
+		}
+
+		_, changedAgain := ResetAccountGroupCredentialQuota(target, peers, []string{model}, t2)
+		if len(changedAgain) != 0 {
+			t.Fatalf("idempotent named ResetAccountGroupCredentialQuota changedPeers = %d, want 0", len(changedAgain))
+		}
+
+		committed := []*Auth{healthyExisting.Clone(), healthyMissing.Clone()}
+		lateReporter := claudeLoginAuth("rf-named-late-"+uuid.NewString(), accountA, base.Add(4*time.Minute))
+		ApplyCredentialResultToAccountGroup(lateReporter, committed, Result{
+			AuthID:          lateReporter.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			ObservedAt:      t1,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t3, policy)
+		for idx, peer := range committed {
+			if st := existingModelState(peer, key); st != nil && (st.Quota.Exceeded || st.Unavailable) {
+				t.Fatalf("committed peer %d accepted delayed pre-reset model 429: %+v", idx, st)
+			}
+		}
+	})
+}
