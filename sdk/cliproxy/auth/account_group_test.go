@@ -9495,3 +9495,170 @@ func TestAccountGroupIdentityChangeDiscardsOldAccountQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountGroupExpiredCredentialWrapUsesIndependentNonQuotaSeq(t *testing.T) {
+	retryShort := 2 * time.Minute
+	retryLong := 5 * time.Minute
+
+	expireAuthAndModel := func(manager *Manager, modelKey string, ids ...string) {
+		expired := time.Now().Add(-2 * time.Second)
+		manager.mu.Lock()
+		for _, id := range ids {
+			auth := manager.auths[id]
+			auth.Quota.NextRecoverAt = expired
+			auth.NextRetryAfter = expired
+			if st := existingModelState(auth, modelKey); st != nil {
+				st.Quota.NextRecoverAt = expired
+				st.NextRetryAfter = expired
+				st.nonQuotaCooldownUntil = expired
+				if st.credentialQuotaShadow != nil {
+					st.credentialQuotaShadow.NextRetryAfter = expired
+					st.credentialQuotaShadow.nonQuotaCooldownUntil = expired
+				}
+			}
+		}
+		manager.mu.Unlock()
+	}
+
+	t.Run("model 503 wrapped by later credential quota expires naturally", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-wrap-expired-indep-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		seq0 := manager.NextExecutionSeq()
+		seq1 := manager.NextExecutionSeq()
+		manager.MarkResult(ctx, Result{
+			AuthID:          pool.aStandby,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq1,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryShort,
+			Error:           &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "model unavailable"},
+		})
+
+		seq2 := manager.NextExecutionSeq()
+		seq3 := manager.NextExecutionSeq()
+		manager.MarkResult(ctx, Result{
+			AuthID:          pool.aPrimary,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq3,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryLong,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account quota"},
+		})
+
+		wrappedB := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
+		if wrappedB == nil || !wrappedB.credentialQuotaPropagated || wrappedB.credentialQuotaWrapSeq != seq3 || wrappedB.quotaRecordedSeq != 0 || wrappedB.credentialQuotaShadow == nil {
+			t.Fatalf("standby missing expected credential wrap (wrapSeq=%d): %+v", seq3, wrappedB)
+		}
+
+		expireAuthAndModel(manager, modelKey, pool.aPrimary, pool.aStandby)
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          pool.aStandby,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq0,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryShort,
+			Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "pre-503 forbidden"},
+		})
+		stAfterStale := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
+		if stAfterStale != nil && (stAfterStale.NextRetryAfter.After(time.Now()) || (stAfterStale.LastError != nil && stAfterStale.LastError.HTTPStatus == http.StatusForbidden)) {
+			t.Fatalf("stale pre-503 403 was not fenced: %+v", stAfterStale)
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          pool.aStandby,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq2,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryShort,
+			Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "post-503 forbidden"},
+		})
+		stB := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
+		if stB == nil || !stB.Unavailable || stB.LastError == nil || stB.LastError.HTTPStatus != http.StatusForbidden || !stB.NextRetryAfter.After(time.Now()) || stB.quotaResetSeq != seq3 || stB.cooldownExpiredSeq != seq1 {
+			t.Fatalf("valid post-503 403 rejected or watermarks wrong (want quotaResetSeq=%d cooldownExpiredSeq=%d): %+v", seq3, seq1, stB)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		quotaFail bool
+	}{
+		{name: "accepts seq2 403", quotaFail: false},
+		{name: "fences seq2 quota 429", quotaFail: true},
+	} {
+		t.Run("pure credential wrap without independent non-quota expires naturally/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-wrap-expired-pure-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+			seq0 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:       pool.aStandby,
+				Provider:     "claude",
+				Model:        model,
+				ExecutionSeq: seq0,
+				Success:      true,
+			})
+
+			seq2 := manager.NextExecutionSeq()
+			seq3 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          pool.aPrimary,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq3,
+				Success:         false,
+				CredentialScope: true,
+				RetryAfter:      &retryLong,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account quota"},
+			})
+
+			expireAuthAndModel(manager, modelKey, pool.aPrimary, pool.aStandby)
+
+			if tc.quotaFail {
+				manager.MarkResult(ctx, Result{
+					AuthID:          pool.aStandby,
+					Provider:        "claude",
+					Model:           model,
+					ExecutionSeq:    seq2,
+					Success:         false,
+					CredentialScope: false,
+					RetryAfter:      &retryLong,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "pre-wrap quota"},
+				})
+				gotB := mustAccountGroupAuth(t, manager, pool.aStandby)
+				stB := existingModelState(gotB, modelKey)
+				if gotB.Quota.NextRecoverAt.After(time.Now()) || (stB != nil && (stB.NextRetryAfter.After(time.Now()) || stB.Quota.NextRecoverAt.After(time.Now()))) {
+					t.Fatalf("stale pre-wrap quota 429 was not fenced: authQuota=%+v model=%+v", gotB.Quota, stB)
+				}
+			} else {
+				manager.MarkResult(ctx, Result{
+					AuthID:          pool.aStandby,
+					Provider:        "claude",
+					Model:           model,
+					ExecutionSeq:    seq2,
+					Success:         false,
+					CredentialScope: false,
+					RetryAfter:      &retryShort,
+					Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "post-seq0 forbidden"},
+				})
+				stB := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
+				if stB == nil || !stB.Unavailable || stB.LastError == nil || stB.LastError.HTTPStatus != http.StatusForbidden || !stB.NextRetryAfter.After(time.Now()) {
+					t.Fatalf("model 403 was wrongly fenced by pure credential wrap expiry: %+v", stB)
+				}
+			}
+		})
+	}
+}

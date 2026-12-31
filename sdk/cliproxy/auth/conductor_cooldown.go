@@ -2740,6 +2740,13 @@ func modelStateNonQuotaRecordedSeq(state *ModelState) uint64 {
 	if state == nil {
 		return 0
 	}
+	if state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota" || state.credentialQuotaWrapSeq > 0 {
+		seq := state.nonQuotaCooldownRecordedSeq
+		if shadowSeq := modelStateNonQuotaRecordedSeq(state.credentialQuotaShadow); shadowSeq > seq {
+			seq = shadowSeq
+		}
+		return seq
+	}
 	if state.quotaRecordedSeq > 0 {
 		return state.nonQuotaCooldownRecordedSeq
 	}
@@ -2762,6 +2769,19 @@ func authQuotaWatermarkSeq(auth *Auth) uint64 {
 func modelStateQuotaWatermarkSeq(state *ModelState) uint64 {
 	if state == nil {
 		return 0
+	}
+	if state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota" || state.credentialQuotaWrapSeq > 0 {
+		seq := max(state.quotaRecordedSeq, state.credentialQuotaWrapSeq)
+		if shadow := state.credentialQuotaShadow; shadow != nil && shadow.Quota.Reason != "cloudflare challenge" {
+			if shadowSeq := modelStateQuotaWatermarkSeq(shadow); shadowSeq > seq {
+				seq = shadowSeq
+			}
+		}
+		if seq == 0 && state.nonQuotaCooldownRecordedSeq == 0 &&
+			(state.credentialQuotaShadow == nil || (state.credentialQuotaShadow.nonQuotaCooldownRecordedSeq == 0 && state.credentialQuotaShadow.cooldownRecordedSeq == 0)) {
+			return state.cooldownRecordedSeq
+		}
+		return seq
 	}
 	if state.quotaRecordedSeq > 0 {
 		return state.quotaRecordedSeq
@@ -2801,7 +2821,7 @@ func modelStateHasRecoveryWatermarks(state *ModelState) bool {
 }
 
 func promoteExpiredModelCooldownWatermarks(state *ModelState, now time.Time) {
-	if state == nil || (state.cooldownRecordedSeq == 0 && state.nonQuotaCooldownRecordedSeq == 0) || isUnauthorizedModelState(state) {
+	if state == nil || (state.cooldownRecordedSeq == 0 && state.nonQuotaCooldownRecordedSeq == 0 && state.credentialQuotaWrapSeq == 0 && state.credentialQuotaShadow == nil) || isUnauthorizedModelState(state) {
 		return
 	}
 	if state.Unavailable && state.NextRetryAfter.After(now) {
@@ -2810,12 +2830,18 @@ func promoteExpiredModelCooldownWatermarks(state *ModelState, now time.Time) {
 	if state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) {
 		return
 	}
+	if state.credentialQuotaShadow != nil && isModelStateActiveCooldown(state.credentialQuotaShadow, now) {
+		return
+	}
 	if state.Quota.Reason != "cloudflare challenge" && (state.Quota.Exceeded || state.Quota.Reason == "quota" || state.Quota.Reason == "credential_quota" || !state.Quota.NextRecoverAt.IsZero()) {
 		if quotaSeq := modelStateQuotaWatermarkSeq(state); quotaSeq > state.quotaResetSeq {
 			state.quotaResetSeq = quotaSeq
 		}
-		if state.nonQuotaCooldownRecordedSeq > state.cooldownExpiredSeq && !state.nonQuotaCooldownUntil.IsZero() && !state.nonQuotaCooldownUntil.After(now) {
-			state.cooldownExpiredSeq = state.nonQuotaCooldownRecordedSeq
+		_, expiredNonQuota := hasExpiredModelCooldown(nil, state, now)
+		if expiredNonQuota {
+			if nonQuotaSeq := modelStateNonQuotaRecordedSeq(state); nonQuotaSeq > state.cooldownExpiredSeq {
+				state.cooldownExpiredSeq = nonQuotaSeq
+			}
 		}
 		return
 	}
@@ -2913,7 +2939,11 @@ func hasExpiredModelCooldown(auth *Auth, state *ModelState, now time.Time) (expi
 		return false, false
 	}
 	if state.Quota.Reason != "cloudflare challenge" && (state.Quota.Exceeded || state.Quota.Reason == "quota" || state.Quota.Reason == "credential_quota" || !state.Quota.NextRecoverAt.IsZero()) {
-		return true, !state.nonQuotaCooldownUntil.IsZero() && !state.nonQuotaCooldownUntil.After(now)
+		expiredNonQuota = !state.nonQuotaCooldownUntil.IsZero() && !state.nonQuotaCooldownUntil.After(now)
+		if !expiredNonQuota && state.credentialQuotaShadow != nil {
+			_, expiredNonQuota = hasExpiredModelCooldown(nil, state.credentialQuotaShadow, now)
+		}
+		return true, expiredNonQuota
 	}
 	return false, true
 }
