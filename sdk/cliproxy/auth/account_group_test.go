@@ -12134,3 +12134,242 @@ func TestAccountGroupVerifyChecksAcceptedPeerAndRetainedQuotas(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountGroupCopiedQuotaFiltersLoginLocalErrors(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 12, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	retry2h := 2 * time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	local403 := &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden on login a"}
+	policy := CredentialResultPolicy{}
+
+	t.Run("model 429 followed by independent 403 does not poison inherited reset", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-copy-filter-model-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("copy-filter-m-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("copy-filter-m-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		ApplyCredentialResult(a, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			StartedAt:       base,
+			ObservedAt:      base,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, base, policy)
+		ApplyCredentialResult(a, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			StartedAt:       base.Add(time.Second),
+			ObservedAt:      base.Add(time.Second),
+			Success:         false,
+			CredentialScope: false,
+			Error:           local403,
+		}, base.Add(time.Second), policy)
+
+		if !InheritAccountGroupQuotaCooldowns(b, []*Auth{a}, base.Add(2*time.Second), policy) {
+			t.Fatal("InheritAccountGroupQuotaCooldowns returned false")
+		}
+		stB := existingModelState(b, modelKey)
+		if stB == nil || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" || stB.LastError != nil || stB.StatusMessage != "quota" {
+			t.Fatalf("unexpected inherited model state on b: %+v", stB)
+		}
+		ResetCredentialQuota(b, []string{model}, base.Add(3*time.Second))
+		stAfter := existingModelState(b, modelKey)
+		if stAfter != nil && (stAfter.Unavailable || stAfter.Status != StatusActive || !stAfter.NextRetryAfter.IsZero() || stAfter.LastError != nil) {
+			t.Fatalf("ResetCredentialQuota left b model blocked: %+v", stAfter)
+		}
+
+		ctx := context.Background()
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+		mgrA := claudeLoginAuth("copy-filter-mm-a-"+uuid.NewString(), accountA, base)
+		mgrB := claudeLoginAuth("copy-filter-mm-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		if _, errReg := mgr.Register(WithSkipPersist(ctx), mgrA); errReg != nil {
+			t.Fatalf("Register(mgrA): %v", errReg)
+		}
+		mgr.MarkResult(ctx, Result{
+			AuthID:          mgrA.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    mgr.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+		mgr.MarkResult(ctx, Result{
+			AuthID:          mgrA.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    mgr.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: false,
+			Error:           local403,
+		})
+		if _, errReg := mgr.Register(WithSkipPersist(ctx), mgrB); errReg != nil {
+			t.Fatalf("Register(mgrB): %v", errReg)
+		}
+		gotB := mustAccountGroupAuth(t, mgr, mgrB.ID)
+		gotStB := existingModelState(gotB, modelKey)
+		if gotStB == nil || !gotStB.Quota.Exceeded || gotStB.Quota.Reason != "quota" || gotStB.LastError != nil || gotStB.StatusMessage != "quota" {
+			t.Fatalf("unexpected manager-registered model state on b: %+v", gotStB)
+		}
+		if _, _, errReset := mgr.ResetQuota(ctx, mgrB.ID); errReset != nil {
+			t.Fatalf("ResetQuota(mgrB): %v", errReset)
+		}
+		resetB := mustAccountGroupAuth(t, mgr, mgrB.ID)
+		if resetSt := existingModelState(resetB, modelKey); resetSt != nil && (resetSt.Unavailable || resetSt.Status != StatusActive || !resetSt.NextRetryAfter.IsZero() || resetSt.LastError != nil) {
+			t.Fatalf("Manager.ResetQuota left b model blocked: %+v", resetSt)
+		}
+	})
+
+	t.Run("wrapped shadow model 429 with independent 403 excludes login-local error", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-copy-filter-shadow-" + uuid.NewString()
+		otherModel := "claude-copy-filter-shadow-other-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("copy-filter-s-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("copy-filter-s-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		ApplyCredentialResult(a, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			StartedAt:       base,
+			ObservedAt:      base,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			Error:           quotaErr,
+		}, base, policy)
+		ApplyCredentialResult(a, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           otherModel,
+			StartedAt:       base.Add(time.Second),
+			ObservedAt:      base.Add(time.Second),
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, base.Add(time.Second), policy)
+		ApplyCredentialResult(a, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			StartedAt:       base.Add(2 * time.Second),
+			ObservedAt:      base.Add(2 * time.Second),
+			Success:         false,
+			CredentialScope: false,
+			Error:           local403,
+		}, base.Add(2*time.Second), policy)
+
+		if !InheritAccountGroupQuotaCooldowns(b, []*Auth{a}, base.Add(3*time.Second), policy) {
+			t.Fatal("InheritAccountGroupQuotaCooldowns returned false")
+		}
+		stB := existingModelState(b, modelKey)
+		if stB == nil || stB.credentialQuotaShadow == nil || stB.credentialQuotaShadow.LastError != nil || stB.credentialQuotaShadow.StatusMessage != "quota" {
+			t.Fatalf("unexpected wrapped shadow inherited onto b: %+v", stB)
+		}
+		if b.LastError != nil || b.StatusMessage != "credential_quota" {
+			t.Fatalf("unexpected credential error inherited onto b: err=%+v msg=%q", b.LastError, b.StatusMessage)
+		}
+		ResetCredentialQuota(b, nil, base.Add(4*time.Second))
+		if b.Unavailable || b.Status != StatusActive || !b.NextRetryAfter.IsZero() || b.LastError != nil {
+			t.Fatalf("ResetCredentialQuota left wrapped b blocked: %+v", b)
+		}
+		if stAfter := existingModelState(b, modelKey); stAfter != nil && (stAfter.Unavailable || stAfter.Status != StatusActive || stAfter.credentialQuotaShadow != nil || !stAfter.NextRetryAfter.IsZero()) {
+			t.Fatalf("ResetCredentialQuota left wrapped b model blocked: %+v", stAfter)
+		}
+	})
+
+	t.Run("credential 429 followed by auth or model 403 does not poison inherited credential quota", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			model string
+		}{
+			{name: "auth 403", model: ""},
+			{name: "model 403", model: "claude-copy-filter-cred-model-" + uuid.NewString()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				accountA := uuid.NewString()
+				a := claudeLoginAuth("copy-filter-c-a-"+uuid.NewString(), accountA, base)
+				b := claudeLoginAuth("copy-filter-c-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+				ApplyCredentialResult(a, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           "",
+					StartedAt:       base,
+					ObservedAt:      base,
+					Success:         false,
+					CredentialScope: true,
+					RetryAfter:      &retryHour,
+					Error:           quotaErr,
+				}, base, policy)
+				ApplyCredentialResult(a, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           tc.model,
+					StartedAt:       base.Add(time.Second),
+					ObservedAt:      base.Add(time.Second),
+					Success:         false,
+					CredentialScope: false,
+					Error:           local403,
+				}, base.Add(time.Second), policy)
+
+				if !InheritAccountGroupQuotaCooldowns(b, []*Auth{a}, base.Add(2*time.Second), policy) {
+					t.Fatal("InheritAccountGroupQuotaCooldowns returned false")
+				}
+				if !b.Quota.Exceeded || b.Quota.Reason != "credential_quota" || b.LastError != nil || b.StatusMessage != "credential_quota" {
+					t.Fatalf("unexpected inherited credential quota on b: quota=%+v err=%+v msg=%q", b.Quota, b.LastError, b.StatusMessage)
+				}
+				ResetCredentialQuota(b, nil, base.Add(3*time.Second))
+				if b.Unavailable || b.Status != StatusActive || !b.NextRetryAfter.IsZero() || b.LastError != nil {
+					t.Fatalf("ResetCredentialQuota left b blocked: unavail=%v status=%v next=%v err=%+v", b.Unavailable, b.Status, b.NextRetryAfter, b.LastError)
+				}
+			})
+		}
+	})
+
+	t.Run("force cooldown 429 strips force code when copied to sibling", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-copy-filter-force-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("copy-filter-f-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("copy-filter-f-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		force429 := &Error{Code: ErrorCodeForceCooldown, HTTPStatus: http.StatusTooManyRequests, Message: "forced quota limit"}
+
+		ApplyCredentialResult(a, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			StartedAt:       base,
+			ObservedAt:      base,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           force429,
+		}, base, policy)
+
+		if !InheritAccountGroupQuotaCooldowns(b, []*Auth{a}, base.Add(time.Second), policy) {
+			t.Fatal("InheritAccountGroupQuotaCooldowns returned false")
+		}
+		stB := existingModelState(b, modelKey)
+		if stB == nil || stB.LastError == nil || stB.LastError.Code != "" || stB.LastError.HTTPStatus != http.StatusTooManyRequests || stB.StatusMessage != "forced quota limit" {
+			t.Fatalf("force code leaked into copied model state: %+v", stB)
+		}
+		if stB.forceCooldownUntil.After(base) || stB.quotaForceCooldownUntil.After(base) {
+			t.Fatalf("force deadlines leaked into copied model state: force=%v quotaForce=%v", stB.forceCooldownUntil, stB.quotaForceCooldownUntil)
+		}
+		ResetCredentialQuota(b, []string{model}, base.Add(2*time.Second))
+		if stAfter := existingModelState(b, modelKey); stAfter != nil && (stAfter.Unavailable || stAfter.Status != StatusActive || !stAfter.NextRetryAfter.IsZero()) {
+			t.Fatalf("ResetCredentialQuota left copied force-429 model blocked: %+v", stAfter)
+		}
+	})
+}

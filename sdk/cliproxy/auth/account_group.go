@@ -305,6 +305,39 @@ func modelStateQuotaRecordedSeq(state *ModelState, now time.Time) uint64 {
 	return 0
 }
 
+func sanitizeSharedQuotaError(quota QuotaState, lastErr *Error, statusMessage string) (*Error, string) {
+	reason := strings.TrimSpace(quota.Reason)
+	if reason == "" {
+		reason = "quota"
+	}
+	if lastErr == nil || !isQuotaCooldownResultError(lastErr) || isUnauthorizedModelError(lastErr) {
+		return nil, reason
+	}
+	cleaned := cloneError(lastErr)
+	if isForceCooldownError(cleaned) {
+		cleaned.Code = ""
+	}
+	isUnsafeMsg := func(s string) bool {
+		if s == "" {
+			return true
+		}
+		lower := strings.ToLower(s)
+		return isNonQuotaChallengeReason(s) ||
+			s == ErrorCodeForceCooldown ||
+			strings.EqualFold(s, "tos_violation") ||
+			strings.Contains(lower, "unauthorized") ||
+			isInvalidGrantErrorMessage(s)
+	}
+	msg := strings.TrimSpace(statusMessage)
+	if isUnsafeMsg(msg) {
+		msg = strings.TrimSpace(cleaned.Message)
+	}
+	if isUnsafeMsg(msg) {
+		msg = reason
+	}
+	return cleaned, msg
+}
+
 func extractReporterQuotaCooldown(reporter *Auth, modelKey string, credentialScope bool, now time.Time) (QuotaState, *Error, string, uint64, time.Time, bool) {
 	if reporter == nil {
 		return QuotaState{}, nil, "", 0, time.Time{}, false
@@ -315,7 +348,8 @@ func extractReporterQuotaCooldown(reporter *Auth, modelKey string, credentialSco
 		}
 		seq := authQuotaRecordedSeq(reporter, now)
 		obs := authQuotaObservedAt(reporter, now)
-		return reporter.Quota, reporter.LastError, reporter.StatusMessage, seq, obs, true
+		sanitizedErr, sanitizedMsg := sanitizeSharedQuotaError(reporter.Quota, reporter.LastError, reporter.StatusMessage)
+		return reporter.Quota, sanitizedErr, sanitizedMsg, seq, obs, true
 	}
 	state := existingModelState(reporter, modelKey)
 	if modelKey == "" || state == nil {
@@ -329,14 +363,16 @@ func extractReporterQuotaCooldown(reporter *Auth, modelKey string, credentialSco
 		}
 		seq := max(modelStateQuotaRecordedSeq(shadow, now), state.quotaRecordedSeq)
 		obs := laterTime(modelStateQuotaObservedAt(shadow, now), state.QuotaObservedAt)
-		return shadow.Quota, shadow.LastError, shadow.StatusMessage, seq, obs, true
+		sanitizedErr, sanitizedMsg := sanitizeSharedQuotaError(shadow.Quota, shadow.LastError, shadow.StatusMessage)
+		return shadow.Quota, sanitizedErr, sanitizedMsg, seq, obs, true
 	}
 	if !state.Quota.Exceeded || state.Quota.Reason != "quota" || !state.Quota.NextRecoverAt.After(now) {
 		return QuotaState{}, nil, "", 0, time.Time{}, false
 	}
 	seq := modelStateQuotaRecordedSeq(state, now)
 	obs := modelStateQuotaObservedAt(state, now)
-	return state.Quota, state.LastError, state.StatusMessage, seq, obs, true
+	sanitizedErr, sanitizedMsg := sanitizeSharedQuotaError(state.Quota, state.LastError, state.StatusMessage)
+	return state.Quota, sanitizedErr, sanitizedMsg, seq, obs, true
 }
 
 func verificationResetFenceAt(observedAt, startedAt time.Time) time.Time {
@@ -964,8 +1000,9 @@ func (m *Manager) recordAccountGroupQuotaLocked(group, modelKey string, credenti
 		return
 	}
 	entry.cooldown = cooldown.Clone()
-	entry.lastErr = cloneError(lastErr)
-	entry.statusMessage = statusMessage
+	sanitizedErr, sanitizedMsg := sanitizeSharedQuotaError(entry.cooldown, lastErr, statusMessage)
+	entry.lastErr = sanitizedErr
+	entry.statusMessage = sanitizedMsg
 	if recordedSeq > entry.recordedSeq {
 		entry.recordedSeq = recordedSeq
 	}
@@ -2245,13 +2282,14 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 			}
 		}
 	}
-	applyCooldownFields(&sibling.Quota, QuotaState{
+	effectiveQuota := QuotaState{
 		Exceeded:        true,
 		Reason:          "credential_quota",
 		NextRecoverAt:   targetRecoverAt,
 		BackoffLevel:    cooldown.BackoffLevel,
 		cooldownSignals: cooldown.cooldownSignals,
-	})
+	}
+	applyCooldownFields(&sibling.Quota, effectiveQuota)
 	if sibling.nonQuotaCooldownUntil.After(now) && sibling.LastError != nil && !isQuotaCooldownResultError(sibling.LastError) {
 		if isRefreshClearableCredentialError(sibling.LastError) {
 			sibling.authCredentialRebindUntil = laterTime(sibling.authCredentialRebindUntil, sibling.nonQuotaCooldownUntil)
@@ -2259,8 +2297,9 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 			sibling.nonAuthCredentialLastError = cloneError(sibling.LastError)
 		}
 	}
-	sibling.LastError = cloneError(lastErr)
-	sibling.StatusMessage = statusMessage
+	sanitizedErr, sanitizedMsg := sanitizeSharedQuotaError(effectiveQuota, lastErr, statusMessage)
+	sibling.LastError = sanitizedErr
+	sibling.StatusMessage = sanitizedMsg
 	sibling.Status = StatusError
 	if seq > sibling.cooldownRecordedSeq {
 		sibling.cooldownRecordedSeq = seq
@@ -2467,18 +2506,20 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		shadow.Status = StatusError
 		preserveModelNonQuotaBeforeQuotaOverlay(shadow, now)
 		shadow.AccountEventAt = laterTime(shadow.AccountEventAt, now)
-		shadow.LastError = cloneError(lastErr)
-		shadow.StatusMessage = statusMessage
-		if shadow.NextRetryAfter.Before(cooldown.NextRecoverAt) {
-			shadow.NextRetryAfter = cooldown.NextRecoverAt
-		}
-		applyCooldownFields(&shadow.Quota, QuotaState{
+		effectiveQuota := QuotaState{
 			Exceeded:        true,
 			Reason:          "quota",
 			NextRecoverAt:   cooldown.NextRecoverAt,
 			BackoffLevel:    cooldown.BackoffLevel,
 			cooldownSignals: cooldown.cooldownSignals,
-		})
+		}
+		sanitizedErr, sanitizedMsg := sanitizeSharedQuotaError(effectiveQuota, lastErr, statusMessage)
+		shadow.LastError = sanitizedErr
+		shadow.StatusMessage = sanitizedMsg
+		if shadow.NextRetryAfter.Before(cooldown.NextRecoverAt) {
+			shadow.NextRetryAfter = cooldown.NextRecoverAt
+		}
+		applyCooldownFields(&shadow.Quota, effectiveQuota)
 		if seq > shadow.cooldownRecordedSeq {
 			shadow.cooldownRecordedSeq = seq
 		}
@@ -2537,18 +2578,20 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 	state.Status = StatusError
 	preserveModelNonQuotaBeforeQuotaOverlay(state, now)
 	state.AccountEventAt = laterTime(state.AccountEventAt, now)
-	state.LastError = cloneError(lastErr)
-	state.StatusMessage = statusMessage
-	if state.NextRetryAfter.Before(cooldown.NextRecoverAt) {
-		state.NextRetryAfter = cooldown.NextRecoverAt
-	}
-	applyCooldownFields(&state.Quota, QuotaState{
+	effectiveQuota := QuotaState{
 		Exceeded:        true,
 		Reason:          "quota",
 		NextRecoverAt:   cooldown.NextRecoverAt,
 		BackoffLevel:    cooldown.BackoffLevel,
 		cooldownSignals: cooldown.cooldownSignals,
-	})
+	}
+	sanitizedErr, sanitizedMsg := sanitizeSharedQuotaError(effectiveQuota, lastErr, statusMessage)
+	state.LastError = sanitizedErr
+	state.StatusMessage = sanitizedMsg
+	if state.NextRetryAfter.Before(cooldown.NextRecoverAt) {
+		state.NextRetryAfter = cooldown.NextRecoverAt
+	}
+	applyCooldownFields(&state.Quota, effectiveQuota)
 	if seq > state.cooldownRecordedSeq {
 		state.cooldownRecordedSeq = seq
 	}
