@@ -952,19 +952,27 @@ func (m *Manager) accountGroupQuotaFencedLocked(group, modelKey string, credenti
 	return false
 }
 
-func (m *Manager) accountGroupQuotaAllowsCopyLocked(group, modelKey string, credentialScope bool, recordedSeq uint64, observedAt, now time.Time) bool {
+func (m *Manager) accountGroupQuotaForCopyLocked(group, modelKey string, credentialScope bool, recordedSeq uint64, observedAt, now time.Time) (QuotaState, *Error, string, uint64, time.Time, bool) {
 	if m.accountGroupQuotaFencedLocked(group, modelKey, credentialScope, recordedSeq, observedAt) {
-		return false
+		return QuotaState{}, nil, "", 0, time.Time{}, false
 	}
 	gs := m.accountGroupQuotas[group]
 	if gs == nil {
-		return false
+		return QuotaState{}, nil, "", 0, time.Time{}, false
 	}
+	var entry *accountGroupQuotaEntry
 	if credentialScope || modelKey == "" {
-		return gs.credential.cooldown.Exceeded && gs.credential.cooldown.NextRecoverAt.After(now)
+		entry = &gs.credential
+	} else {
+		entry = gs.models[modelKey]
 	}
-	entry := gs.models[modelKey]
-	return entry != nil && entry.cooldown.Exceeded && entry.cooldown.NextRecoverAt.After(now)
+	if entry == nil || !entry.cooldown.Exceeded || !entry.cooldown.NextRecoverAt.After(now) {
+		return QuotaState{}, nil, "", 0, time.Time{}, false
+	}
+	if m.accountGroupQuotaFencedLocked(group, modelKey, credentialScope, entry.recordedSeq, entry.observedAt) {
+		return QuotaState{}, nil, "", 0, time.Time{}, false
+	}
+	return entry.cooldown.Clone(), cloneError(entry.lastErr), entry.statusMessage, entry.recordedSeq, entry.observedAt, true
 }
 
 func (m *Manager) recordAccountGroupQuotaLocked(group, modelKey string, credentialScope bool, cooldown QuotaState, lastErr *Error, statusMessage string, recordedSeq uint64, observedAt, now time.Time) {
@@ -2093,7 +2101,7 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 	if !credentialScope && modelKey == "" {
 		credentialScope = true
 	}
-	cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(reporter, modelKey, credentialScope, now)
+	_, _, _, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(reporter, modelKey, credentialScope, now)
 	if !ok {
 		return
 	}
@@ -2106,11 +2114,19 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 		}
 	}
 	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, credentialScope, func(sibling *Auth, seq uint64) bool {
-		// Revalidate the live reporter (or retained group quota after removal, account-group change, disable, cooling exemption, or unauthorized failure) under the manager lock so a stale 429 snapshot cannot re-cool siblings after a subsequent verified recovery cleared the quota.
+		// Revalidate and copy from the live reporter (or retained group quota after removal, account-group change, disable, cooling exemption, or unauthorized failure) under the manager lock so a stale or unsequenced 429 snapshot cannot overwrite siblings with an obsolete pre-reset deadline.
 		group := accountGroupKey(reporter)
 		if m.accountGroupQuotaFencedLocked(group, modelKey, credentialScope, recordedSeq, observedAt) {
 			return false
 		}
+		var (
+			copyCooldown QuotaState
+			copyErr      *Error
+			copyMsg      string
+			copySeq      uint64
+			copyObs      time.Time
+			okCopy       bool
+		)
 		liveReporter := m.auths[reporter.ID]
 		if liveReporter == nil ||
 			accountGroupKey(liveReporter) != group ||
@@ -2118,35 +2134,48 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 			m.cooldownDisabledForAuth(liveReporter) ||
 			hasUnauthorizedAuthFailure(liveReporter) ||
 			(!credentialScope && isModelStateDisabled(liveReporter, modelKey)) {
-			if !m.accountGroupQuotaAllowsCopyLocked(group, modelKey, credentialScope, recordedSeq, observedAt, now) {
+			copyCooldown, copyErr, copyMsg, copySeq, copyObs, okCopy = m.accountGroupQuotaForCopyLocked(group, modelKey, credentialScope, recordedSeq, observedAt, now)
+			if !okCopy {
 				return false
 			}
 		} else if credentialScope {
-			if !hasActiveAuthQuotaCooldown(liveReporter, now) {
-				return false
-			}
 			if accountGroupQuotaValuesFencedByPeer(liveReporter, modelKey, recordedSeq, observedAt) {
 				return false
 			}
-		} else {
-			if _, _, _, _, _, okLive := extractReporterQuotaCooldown(liveReporter, modelKey, false, now); !okLive {
+			copyCooldown, copyErr, copyMsg, copySeq, copyObs, okCopy = extractReporterQuotaCooldown(liveReporter, modelKey, true, now)
+			if !okCopy {
 				return false
 			}
+			if m.accountGroupQuotaFencedLocked(group, modelKey, true, copySeq, copyObs) ||
+				accountGroupQuotaValuesFencedByPeer(liveReporter, modelKey, copySeq, copyObs) {
+				return false
+			}
+			copyCooldown = copyCooldown.Clone()
+		} else {
 			if accountGroupQuotaValuesFencedByPeerModel(liveReporter, modelKey, recordedSeq, observedAt) {
 				return false
 			}
+			copyCooldown, copyErr, copyMsg, copySeq, copyObs, okCopy = extractReporterQuotaCooldown(liveReporter, modelKey, false, now)
+			if !okCopy {
+				return false
+			}
+			if m.accountGroupQuotaFencedLocked(group, modelKey, false, copySeq, copyObs) ||
+				accountGroupQuotaValuesFencedByPeerModel(liveReporter, modelKey, copySeq, copyObs) {
+				return false
+			}
+			copyCooldown = copyCooldown.Clone()
 		}
-		effectiveSeq := recordedSeq
+		effectiveSeq := copySeq
 		if effectiveSeq == 0 {
 			effectiveSeq = seq
 		}
 		if credentialScope {
-			if modelKey != "" && accountGroupQuotaValuesFencedByPeerModel(sibling, modelKey, effectiveSeq, observedAt) {
+			if modelKey != "" && accountGroupQuotaValuesFencedByPeerModel(sibling, modelKey, effectiveSeq, copyObs) {
 				return false
 			}
-			return applySiblingCredentialQuota(sibling, cooldown, lastErr, statusMessage, effectiveSeq, observedAt, now)
+			return applySiblingCredentialQuota(sibling, copyCooldown, copyErr, copyMsg, effectiveSeq, copyObs, now)
 		}
-		return applySiblingModelQuota(sibling, modelKey, cooldown, lastErr, statusMessage, effectiveSeq, observedAt, now)
+		return applySiblingModelQuota(sibling, modelKey, copyCooldown, copyErr, copyMsg, effectiveSeq, copyObs, now)
 	})
 }
 

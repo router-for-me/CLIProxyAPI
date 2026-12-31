@@ -13153,3 +13153,125 @@ func TestAccountGroupResetQuotaReportsFenceOnlyPeerMutations(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupUnsequencedDelayedSweepRevalidatesAgainstCurrentQuota(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 15, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	retryMin := time.Minute
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+
+	for _, scope := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential", credentialScope: true},
+		{name: "model", credentialScope: false},
+	} {
+		for _, mode := range []struct {
+			name         string
+			clearSibling bool
+			remove       bool
+			disable      bool
+		}{
+			{name: "live reporter keeping replacement"},
+			{name: "live reporter cleared sibling", clearSibling: true},
+			{name: "removed reporter retained quota", clearSibling: true, remove: true},
+			{name: "disabled reporter retained quota", clearSibling: true, disable: true},
+		} {
+			t.Run(scope.name+"/"+mode.name, func(t *testing.T) {
+				ctx := context.Background()
+				accountA := uuid.NewString()
+				model := "claude-unseq-revalidate-" + uuid.NewString()
+				modelKey := canonicalModelKey(model)
+				a := claudeLoginAuth("unseq-rev-a-"+uuid.NewString(), accountA, base)
+				b := claudeLoginAuth("unseq-rev-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+				mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+				for _, auth := range []*Auth{a, b} {
+					if _, errReg := mgr.Register(WithSkipPersist(ctx), auth); errReg != nil {
+						t.Fatalf("Register(%s): %v", auth.ID, errReg)
+					}
+				}
+
+				// Record legacy unsequenced 1h 429 and pause before its sibling sweep.
+				mgr.MarkResult(ctx, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: scope.credentialScope,
+					RetryAfter:      &retryHour,
+					Error:           quotaErr,
+				})
+				staleSnap := mustAccountGroupAuth(t, mgr, a.ID).Clone()
+
+				// Reset the group and record a replacement legacy unsequenced 1m 429.
+				if _, _, errReset := mgr.ResetQuota(ctx, a.ID); errReset != nil {
+					t.Fatalf("ResetQuota(a): %v", errReset)
+				}
+				mgr.MarkResult(ctx, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: scope.credentialScope,
+					RetryAfter:      &retryMin,
+					Error:           quotaErr,
+				})
+
+				gotA := mustAccountGroupAuth(t, mgr, a.ID)
+				var expectedRecover time.Time
+				if scope.credentialScope {
+					expectedRecover = gotA.Quota.NextRecoverAt
+				} else if stA := existingModelState(gotA, modelKey); stA != nil {
+					expectedRecover = stA.Quota.NextRecoverAt
+				}
+				if expectedRecover.IsZero() || !expectedRecover.Before(time.Now().Add(30*time.Minute)) {
+					t.Fatalf("expected active 1m replacement quota on reporter a, got %v", expectedRecover)
+				}
+
+				if mode.clearSibling {
+					mgr.mu.Lock()
+					standby := mgr.auths[b.ID]
+					standby.Quota = QuotaState{}
+					standby.ModelStates = nil
+					standby.Unavailable = false
+					standby.Status = StatusActive
+					standby.LastError = nil
+					standby.StatusMessage = ""
+					standby.NextRetryAfter = time.Time{}
+					mgr.mu.Unlock()
+				}
+				if mode.remove {
+					if !mgr.RemoveIf(ctx, a.ID, nil) {
+						t.Fatalf("RemoveIf(%s) returned false", a.ID)
+					}
+				} else if mode.disable {
+					disabledA := gotA.Clone()
+					disabledA.Disabled = true
+					disabledA.Status = StatusDisabled
+					if _, errUpd := mgr.Update(WithSkipPersist(ctx), disabledA); errUpd != nil {
+						t.Fatalf("Update(disabledA): %v", errUpd)
+					}
+				}
+
+				// Resuming the obsolete 1h sweep must propagate only the current 1m quota.
+				mgr.coolAccountGroupSiblings(ctx, staleSnap, modelKey, "", scope.credentialScope)
+
+				gotB := mustAccountGroupAuth(t, mgr, b.ID)
+				var gotRecover time.Time
+				var exceeded bool
+				if scope.credentialScope {
+					exceeded = gotB.Quota.Exceeded
+					gotRecover = gotB.Quota.NextRecoverAt
+				} else if stB := existingModelState(gotB, modelKey); stB != nil {
+					exceeded = stB.Quota.Exceeded
+					gotRecover = stB.Quota.NextRecoverAt
+				}
+				if !exceeded || !gotRecover.Equal(expectedRecover) {
+					t.Fatalf("sibling b quota = (exceeded=%v recover=%v), want (true %v)", exceeded, gotRecover, expectedRecover)
+				}
+			})
+		}
+	}
+}
