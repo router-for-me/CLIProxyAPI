@@ -308,6 +308,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if touchedPayloadPaths["diagnostics"] {
 		diagnosticsState.skipMessageIDCommit = true
 	}
+	syncClaudeSentPredecessorFromFinalDoc(&diagnosticsState, doc)
 	extraBetas, _ = extractAndRemoveBetasDoc(doc)
 	bodyForUpstream := doc.Bytes()
 	if cloaked {
@@ -435,15 +436,6 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			helps.RecordAPIResponseError(ctx, e.cfg, errValidate)
 			return resp, wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, errValidate)
 		}
-		threadMessageID = claudeMessageIDFromSSE(data)
-		if msgID := threadMessageID; msgID != "" {
-			respContentHash := ""
-			if diagnosticsState.matchHistoryLineage {
-				respContentHash = helps.ClaudeContinuityResponseContentHashFromSSE(data, oauthToolNamesReverseMap)
-			}
-			commitClaudeContinuityWithResponse(diagnosticsState, msgID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"), respContentHash)
-			e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, msgID)
-		}
 		lines := bytes.Split(data, []byte("\n"))
 		var eventBuf bytes.Buffer
 		var upstreamMessageID string
@@ -479,16 +471,12 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			streamUsage.PublishFailure(ctx, reporter, upstreamStreamErr)
 			return resp, upstreamStreamErr
 		}
+		if upstreamCompleted {
+			threadMessageID = upstreamMessageID
+		}
 		data = bytes.Join(lines, []byte("\n"))
 	} else {
-		messageID := claudeMessageIDFromResponse(data)
-		threadMessageID = messageID
-		respContentHash := ""
-		if diagnosticsState.matchHistoryLineage {
-			respContentHash = helps.ClaudeContinuityResponseContentHashFromJSON(data, oauthToolNamesReverseMap)
-		}
-		commitClaudeContinuityWithResponse(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"), respContentHash)
-		e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, messageID)
+		threadMessageID = claudeMessageIDFromResponse(data)
 		reporter.ObserveResponseModel(data)
 		var errRestore error
 		data, errRestore = restoreClaudeOAuthToolNamesFromResponse(data, oauthToolNamesReverseMap)
@@ -534,6 +522,19 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
+	}
+	if threadMessageID != "" {
+		respContentHash := ""
+		respDetailHash := ""
+		if diagnosticsState.matchHistoryLineage {
+			if upstreamStream {
+				respContentHash, respDetailHash = helps.ClaudeContinuityResponseHashesFromSSE(data, nil)
+			} else {
+				respContentHash, respDetailHash = helps.ClaudeContinuityResponseHashesFromJSON(data, nil)
+			}
+		}
+		commitClaudeContinuityWithResponse(diagnosticsState, threadMessageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"), respContentHash, respDetailHash)
+		e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, threadMessageID)
 	}
 	threadBetas.Commit(threadMessageID)
 	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}

@@ -732,12 +732,18 @@ func claudeContinuityHistoryHashesFromParts(threadPrevMsgID string, messages ojs
 			}
 		}
 		for i, msg := range msgs {
+			role := msg.Get("role").String()
+			content := msg.Get("content")
 			if i == lastAssistantIdx {
 				parentRequestHash = hex.EncodeToString(h.Sum(nil))
-				parentAssistantHash = helps.ClaudeContinuityAssistantContentHash(msg.Get("content"), nil)
+				parentAssistantHash = helps.ClaudeContinuityAssistantContentHash(content, nil)
 			}
-			helps.WriteClaudeContinuityHashField(h, "role", msg.Get("role").String())
-			helps.HashClaudeMessageContentSemantic(h, msg.Get("content"))
+			helps.WriteClaudeContinuityHashField(h, "role", role)
+			if role == "assistant" {
+				helps.HashClaudeAssistantHistoryContentSemantic(h, content)
+			} else {
+				helps.HashClaudeMessageContentSemantic(h, content)
+			}
 			hasData = true
 		}
 	}

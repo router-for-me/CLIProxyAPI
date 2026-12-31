@@ -99,19 +99,67 @@ func HashClaudeMessageContentSemantic(h io.Writer, value ojson.Result) bool {
 	return HashClaudeContentSemantic(h, value)
 }
 
+// HashClaudeAssistantHistoryContentSemantic hashes an assistant message's
+// content for request-history lineage and replay matching. It preserves all
+// semantic fields (such as citations and tool-use metadata) while ignoring
+// thinking/redacted_thinking blocks whenever visible blocks are present so
+// clients that strip older thinking blocks keep matching parent hashes.
+func HashClaudeAssistantHistoryContentSemantic(h io.Writer, value ojson.Result) bool {
+	if !value.Exists() {
+		return false
+	}
+	if !value.IsArray() {
+		return HashClaudeMessageContentSemantic(h, value)
+	}
+	items := value.Array()
+	nonThinking := make([]ojson.Result, 0, len(items))
+	for _, item := range items {
+		if item.IsObject() {
+			switch item.Get("type").String() {
+			case "thinking", "redacted_thinking":
+				continue
+			}
+		}
+		nonThinking = append(nonThinking, item)
+	}
+	if len(nonThinking) == 0 {
+		return HashClaudeContentSemantic(h, value)
+	}
+	if len(nonThinking) == 1 {
+		if text, okText := singlePureClaudeTextBlockItem(nonThinking[0]); okText {
+			WriteClaudeContinuityHashField(h, "str", text)
+			return true
+		}
+	}
+	_, _ = h.Write([]byte("["))
+	for _, item := range nonThinking {
+		HashClaudeContentSemantic(h, item)
+		_, _ = h.Write([]byte(","))
+	}
+	_, _ = h.Write([]byte("]\x00"))
+	return true
+}
+
 func singlePureClaudeTextBlock(value ojson.Result) (string, bool) {
 	if !value.IsArray() {
 		return "", false
 	}
 	items := value.Array()
-	if len(items) != 1 || !items[0].IsObject() {
+	if len(items) != 1 {
+		return "", false
+	}
+	return singlePureClaudeTextBlockItem(items[0])
+}
+
+func singlePureClaudeTextBlockItem(item ojson.Result) (string, bool) {
+	if !item.IsObject() {
 		return "", false
 	}
 	hasTypeText := false
 	hasText := false
 	hasOtherKey := false
 	textValue := ""
-	items[0].ForEach(func(k, v ojson.Result) bool {
+	item.ForEach(func(k, v ojson.Result) bool {
 		switch k.String() {
 		case "type":
 			if v.Type == ojson.String && v.String() == "text" {
@@ -146,9 +194,13 @@ type claudeAssistantCanonicalHasher struct {
 	visibleHash        hash.Hash
 	textHash           hash.Hash
 	fallbackHash       hash.Hash
+	detailHash         hash.Hash
 	hasVisible         bool
 	inTextRun          bool
 	hasFallback        bool
+	hasDetail          bool
+	visibleIdx         int
+	textOffset         int
 	toolNameReverseMap map[string]string
 }
 
@@ -157,7 +209,80 @@ func newClaudeAssistantCanonicalHasher(toolNameReverseMap map[string]string) *cl
 		visibleHash:        sha256.New(),
 		textHash:           sha256.New(),
 		fallbackHash:       sha256.New(),
+		detailHash:         sha256.New(),
 		toolNameReverseMap: toolNameReverseMap,
+	}
+}
+
+func isClaudeStandardBlockKey(blockType, key string) bool {
+	if key == "type" || key == "cache_control" {
+		return true
+	}
+	switch blockType {
+	case "text":
+		return key == "text" || key == "citations"
+	case "tool_use", "server_tool_use", "mcp_tool_use":
+		return key == "id" || key == "name" || key == "input"
+	default:
+		return true
+	}
+}
+
+func hasClaudeExtraBlockKeys(blockType string, obj ojson.Result) bool {
+	if !obj.IsObject() {
+		return false
+	}
+	found := false
+	obj.ForEach(func(k, _ ojson.Result) bool {
+		if !isClaudeStandardBlockKey(blockType, k.String()) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func (h *claudeAssistantCanonicalHasher) writeBlockDetails(blockType, blockText string, citations []ojson.Result, extraObj ojson.Result) {
+	var extraKeys []string
+	var extraVals map[string]ojson.Result
+	if extraObj.IsObject() {
+		extraObj.ForEach(func(k, v ojson.Result) bool {
+			key := k.String()
+			if isClaudeStandardBlockKey(blockType, key) {
+				return true
+			}
+			if extraVals == nil {
+				extraVals = make(map[string]ojson.Result)
+			}
+			extraKeys = append(extraKeys, key)
+			extraVals[key] = v
+			return true
+		})
+	}
+	if len(citations) == 0 && len(extraKeys) == 0 {
+		return
+	}
+	h.hasDetail = true
+	WriteClaudeContinuityHashField(h.detailHash, "idx", strconv.Itoa(h.visibleIdx))
+	WriteClaudeContinuityHashField(h.detailHash, "type", blockType)
+	if blockType == "text" {
+		WriteClaudeContinuityHashField(h.detailHash, "offset", strconv.Itoa(h.textOffset))
+		WriteClaudeContinuityHashField(h.detailHash, "span", blockText)
+	}
+	if len(citations) > 0 {
+		WriteClaudeContinuityHashField(h.detailHash, "citations", strconv.Itoa(len(citations)))
+		for _, c := range citations {
+			HashClaudeContentSemantic(h.detailHash, c)
+			_, _ = h.detailHash.Write([]byte(","))
+		}
+	}
+	if len(extraKeys) > 0 {
+		sort.Strings(extraKeys)
+		for _, key := range extraKeys {
+			WriteClaudeContinuityHashField(h.detailHash, "extra", key)
+			HashClaudeContentSemantic(h.detailHash, extraVals[key])
+		}
 	}
 }
 
@@ -223,9 +348,19 @@ func (h *claudeAssistantCanonicalHasher) writeContentResult(content ojson.Result
 		blockType := block.Get("type").String()
 		switch blockType {
 		case "text":
-			h.writeText(block.Get("text").String())
+			textVal := block.Get("text").String()
+			h.writeText(textVal)
+			var citations []ojson.Result
+			if c := block.Get("citations"); c.IsArray() {
+				citations = c.Array()
+			}
+			h.writeBlockDetails(blockType, textVal, citations, block)
+			h.textOffset += len(textVal)
+			h.visibleIdx++
 		case "tool_use", "server_tool_use", "mcp_tool_use":
 			h.writeToolBlock(blockType, block.Get("id").String(), block.Get("name").String(), block.Get("input"))
+			h.writeBlockDetails(blockType, "", nil, block)
+			h.visibleIdx++
 		case "thinking":
 			h.writeFallback(block.Get("thinking").String())
 		case "redacted_thinking":
@@ -235,6 +370,7 @@ func (h *claudeAssistantCanonicalHasher) writeContentResult(content ojson.Result
 			if HashClaudeContentSemantic(h.visibleHash, block) {
 				h.hasVisible = true
 			}
+			h.visibleIdx++
 		}
 		return true
 	})
@@ -251,6 +387,13 @@ func (h *claudeAssistantCanonicalHasher) sum() string {
 	return ""
 }
 
+func (h *claudeAssistantCanonicalHasher) detailSum() string {
+	if !h.hasDetail {
+		return ""
+	}
+	return hex.EncodeToString(h.detailHash.Sum(nil))
+}
+
 type claudeContinuityStreamBlock struct {
 	blockType       string
 	text            strings.Builder
@@ -260,6 +403,8 @@ type claudeContinuityStreamBlock struct {
 	initialInputRaw string
 	partialJSON     strings.Builder
 	hasInputDelta   bool
+	citations       [][]byte
+	extraBlockRaw   []byte
 	raw             []byte
 	finished        bool
 }
@@ -278,6 +423,7 @@ type ClaudeAssistantStreamObserver struct {
 	abandoned          bool
 	finalized          bool
 	cachedSum          string
+	cachedDetailSum    string
 }
 
 // NewClaudeAssistantStreamObserver creates an index-aware, memory-bounded
@@ -354,6 +500,20 @@ func (o *ClaudeAssistantStreamObserver) observeBlockStart(root ojson.Result) {
 			return
 		}
 		blk.text.WriteString(initText)
+		if initCitations := cb.Get("citations"); initCitations.IsArray() {
+			for _, c := range initCitations.Array() {
+				if !o.reserveBytes(len(c.Raw)) {
+					return
+				}
+				blk.citations = append(blk.citations, bytes.Clone([]byte(c.Raw)))
+			}
+		}
+		if hasClaudeExtraBlockKeys(blockType, cb) {
+			if !o.reserveBytes(len(cb.Raw)) {
+				return
+			}
+			blk.extraBlockRaw = bytes.Clone([]byte(cb.Raw))
+		}
 	case "tool_use", "server_tool_use", "mcp_tool_use":
 		blk.id = strings.Clone(cb.Get("id").String())
 		blk.name = strings.Clone(cb.Get("name").String())
@@ -362,6 +522,12 @@ func (o *ClaudeAssistantStreamObserver) observeBlockStart(root ojson.Result) {
 			return
 		}
 		blk.initialInputRaw = strings.Clone(initRaw)
+		if hasClaudeExtraBlockKeys(blockType, cb) {
+			if !o.reserveBytes(len(cb.Raw)) {
+				return
+			}
+			blk.extraBlockRaw = bytes.Clone([]byte(cb.Raw))
+		}
 	case "thinking":
 		initThink := cb.Get("thinking").String()
 		if !o.reserveBytes(len(initThink)) {
@@ -435,6 +601,12 @@ func (o *ClaudeAssistantStreamObserver) observeBlockDelta(root ojson.Result) {
 		if blk.blockType != "text" {
 			o.abandon()
 			return
+		}
+		if cit := delta.Get("citation"); cit.Exists() && cit.Type != ojson.Null {
+			if !o.reserveBytes(len(cit.Raw)) {
+				return
+			}
+			blk.citations = append(blk.citations, bytes.Clone([]byte(cit.Raw)))
 		}
 	default:
 		o.abandon()
@@ -552,7 +724,22 @@ func (o *ClaudeAssistantStreamObserver) Sum() string {
 			}
 			switch blk.blockType {
 			case "text":
-				hasher.writeText(blk.text.String())
+				textVal := blk.text.String()
+				hasher.writeText(textVal)
+				var citations []ojson.Result
+				if len(blk.citations) > 0 {
+					citations = make([]ojson.Result, 0, len(blk.citations))
+					for _, rawCit := range blk.citations {
+						citations = append(citations, util.ParseGJSONBytesNoCopy(rawCit))
+					}
+				}
+				var extraObj ojson.Result
+				if len(blk.extraBlockRaw) > 0 {
+					extraObj = util.ParseGJSONBytesNoCopy(blk.extraBlockRaw)
+				}
+				hasher.writeBlockDetails(blk.blockType, textVal, citations, extraObj)
+				hasher.textOffset += len(textVal)
+				hasher.visibleIdx++
 			case "tool_use", "server_tool_use", "mcp_tool_use":
 				inputRaw := strings.TrimSpace(blk.partialJSON.String())
 				if inputRaw == "" {
@@ -566,6 +753,12 @@ func (o *ClaudeAssistantStreamObserver) Sum() string {
 					return ""
 				}
 				hasher.writeToolBlock(blk.blockType, blk.id, blk.name, ojson.Parse(inputRaw))
+				var extraObj ojson.Result
+				if len(blk.extraBlockRaw) > 0 {
+					extraObj = util.ParseGJSONBytesNoCopy(blk.extraBlockRaw)
+				}
+				hasher.writeBlockDetails(blk.blockType, "", nil, extraObj)
+				hasher.visibleIdx++
 			case "thinking", "redacted_thinking":
 				hasher.writeFallback(blk.thinking.String())
 			default:
@@ -573,14 +766,32 @@ func (o *ClaudeAssistantStreamObserver) Sum() string {
 				if HashClaudeContentSemantic(hasher.visibleHash, util.ParseGJSONBytesNoCopy(blk.raw)) {
 					hasher.hasVisible = true
 				}
+				hasher.visibleIdx++
 			}
 		}
 	}
 	o.cachedSum = hasher.sum()
+	o.cachedDetailSum = hasher.detailSum()
 	o.blocks = nil
 	o.directContentRaw = nil
 	o.bytesUsed = 0
 	return o.cachedSum
+}
+
+// DetailSum returns a hash of non-canonical visible response metadata
+// (such as text citations and extra tool-use fields) so retries with
+// distinct citations or metadata are not deduplicated together.
+func (o *ClaudeAssistantStreamObserver) DetailSum() string {
+	if o == nil {
+		return ""
+	}
+	if !o.finalized {
+		_ = o.Sum()
+	}
+	if o.abandoned {
+		return ""
+	}
+	return o.cachedDetailSum
 }
 
 // ClaudeContinuityAssistantContentHash computes the canonical semantic hash of
@@ -596,20 +807,35 @@ func ClaudeContinuityAssistantContentHash(content ojson.Result, toolNameReverseM
 	return hasher.sum()
 }
 
+// ClaudeContinuityResponseHashesFromJSON extracts both the canonical assistant
+// content hash and the optional non-canonical metadata detail hash from a
+// non-streaming Claude Messages JSON response body.
+func ClaudeContinuityResponseHashesFromJSON(data []byte, toolNameReverseMap map[string]string) (contentHash, detailHash string) {
+	if len(data) == 0 {
+		return "", ""
+	}
+	content := ojson.GetBytesNoCopy(data, "content")
+	if !content.Exists() {
+		return "", ""
+	}
+	hasher := newClaudeAssistantCanonicalHasher(toolNameReverseMap)
+	hasher.writeContentResult(content)
+	return hasher.sum(), hasher.detailSum()
+}
+
 // ClaudeContinuityResponseContentHashFromJSON extracts the canonical assistant
 // content hash from a non-streaming Claude Messages JSON response body.
 func ClaudeContinuityResponseContentHashFromJSON(data []byte, toolNameReverseMap map[string]string) string {
-	if len(data) == 0 {
-		return ""
-	}
-	return ClaudeContinuityAssistantContentHash(ojson.GetBytesNoCopy(data, "content"), toolNameReverseMap)
+	contentHash, _ := ClaudeContinuityResponseHashesFromJSON(data, toolNameReverseMap)
+	return contentHash
 }
 
-// ClaudeContinuityResponseContentHashFromSSE extracts the canonical assistant
-// content hash from a buffered Claude Messages SSE response stream.
-func ClaudeContinuityResponseContentHashFromSSE(data []byte, toolNameReverseMap map[string]string) string {
+// ClaudeContinuityResponseHashesFromSSE extracts both the canonical assistant
+// content hash and the optional non-canonical metadata detail hash from a
+// buffered Claude Messages SSE response stream.
+func ClaudeContinuityResponseHashesFromSSE(data []byte, toolNameReverseMap map[string]string) (contentHash, detailHash string) {
 	if len(data) == 0 {
-		return ""
+		return "", ""
 	}
 	obs := NewClaudeAssistantStreamObserver(toolNameReverseMap)
 	var eventBuf bytes.Buffer
@@ -624,7 +850,14 @@ func ClaudeContinuityResponseContentHashFromSSE(data []byte, toolNameReverseMap 
 	if eventBuf.Len() > 0 {
 		obs.ObserveSSEEvent(eventBuf.Bytes())
 	}
-	return obs.Sum()
+	return obs.Sum(), obs.DetailSum()
+}
+
+// ClaudeContinuityResponseContentHashFromSSE extracts the canonical assistant
+// content hash from a buffered Claude Messages SSE response stream.
+func ClaudeContinuityResponseContentHashFromSSE(data []byte, toolNameReverseMap map[string]string) string {
+	contentHash, _ := ClaudeContinuityResponseHashesFromSSE(data, toolNameReverseMap)
+	return contentHash
 }
 
 // WrapClaudeContinuityStream wraps a Claude Messages SSE body so that
