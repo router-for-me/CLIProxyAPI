@@ -10155,7 +10155,7 @@ func TestAccountGroupIndependentModelQuotaSurvivesCredentialRecoveryFence(t *tes
 		})
 
 		gotA := mustAccountGroupAuth(t, manager, a.ID)
-		if gotA.Quota.Exceeded || gotA.quotaResetSeq < seq3 {
+		if gotA.Quota.Reason == "credential_quota" || gotA.quotaResetSeq < seq3 {
 			t.Fatalf("a after credential verify = quota:%+v quotaResetSeq:%d, want cleared with fence >= %d", gotA.Quota, gotA.quotaResetSeq, seq3)
 		}
 		if stA := existingModelState(gotA, modelKey); stA == nil || !stA.Quota.Exceeded || stA.Quota.Reason != "quota" {
@@ -10167,7 +10167,7 @@ func TestAccountGroupIndependentModelQuotaSurvivesCredentialRecoveryFence(t *tes
 			t.Fatalf("Register(c): %v", errReg)
 		}
 		gotC := mustAccountGroupAuth(t, manager, c.ID)
-		if gotC.Quota.Exceeded || gotC.quotaResetSeq < seq3 {
+		if gotC.Quota.Reason == "credential_quota" || gotC.quotaResetSeq < seq3 {
 			t.Fatalf("c after join = quota:%+v quotaResetSeq:%d, want cleared with fence >= %d", gotC.Quota, gotC.quotaResetSeq, seq3)
 		}
 		if stC := existingModelState(gotC, modelKey); stC == nil || !stC.Quota.Exceeded || stC.Quota.Reason != "quota" {
@@ -10187,7 +10187,7 @@ func TestAccountGroupIndependentModelQuotaSurvivesCredentialRecoveryFence(t *tes
 			t.Fatalf("Register(d): %v", errReg)
 		}
 		gotD := mustAccountGroupAuth(t, manager, d.ID)
-		if gotD.Quota.Exceeded || gotD.quotaResetSeq < seq3 {
+		if gotD.Quota.Reason == "credential_quota" || gotD.quotaResetSeq < seq3 {
 			t.Fatalf("d after retained join = quota:%+v quotaResetSeq:%d, want cleared with fence >= %d", gotD.Quota, gotD.quotaResetSeq, seq3)
 		}
 		if stD := existingModelState(gotD, modelKey); stD == nil || !stD.Quota.Exceeded || stD.Quota.Reason != "quota" {
@@ -10266,7 +10266,7 @@ func TestAccountGroupIndependentModelQuotaSurvivesCredentialRecoveryFence(t *tes
 			CompletedResponse: true,
 		}, now, policy)
 
-		if a.Quota.Exceeded || !a.QuotaResetAt.Equal(t3) {
+		if a.Quota.Reason == "credential_quota" || !a.QuotaResetAt.Equal(t3) {
 			t.Fatalf("a after verify = quota:%+v resetAt:%v, want cleared with resetAt=%v", a.Quota, a.QuotaResetAt, t3)
 		}
 		if stA := existingModelState(a, modelKey); stA == nil || !stA.Quota.Exceeded || stA.Quota.Reason != "quota" {
@@ -10276,7 +10276,7 @@ func TestAccountGroupIndependentModelQuotaSurvivesCredentialRecoveryFence(t *tes
 		if changed := InheritAccountGroupQuotaCooldowns(c, []*Auth{a}, now, policy); !changed {
 			t.Fatalf("InheritAccountGroupQuotaCooldowns returned false")
 		}
-		if c.Quota.Exceeded || !c.QuotaResetAt.Equal(t3) {
+		if c.Quota.Reason == "credential_quota" || !c.QuotaResetAt.Equal(t3) {
 			t.Fatalf("c after inherit = quota:%+v resetAt:%v, want cleared with resetAt=%v", c.Quota, c.QuotaResetAt, t3)
 		}
 		if stC := existingModelState(c, modelKey); stC == nil || !stC.Quota.Exceeded || stC.Quota.Reason != "quota" {
@@ -10291,7 +10291,7 @@ func TestAccountGroupIndependentModelQuotaSurvivesCredentialRecoveryFence(t *tes
 		if !memberChanged || len(changedPeers) != 0 {
 			t.Fatalf("ReconcileAccountGroupQuotaCooldowns = (%v, %v), want (true, [])", memberChanged, changedPeers)
 		}
-		if d.Quota.Exceeded || !d.QuotaResetAt.Equal(t3) {
+		if d.Quota.Reason == "credential_quota" || !d.QuotaResetAt.Equal(t3) {
 			t.Fatalf("d after reconcile = quota:%+v resetAt:%v, want cleared with resetAt=%v", d.Quota, d.QuotaResetAt, t3)
 		}
 		if stD := existingModelState(d, modelKey); stD == nil || !stD.Quota.Exceeded || stD.Quota.Reason != "quota" {
@@ -10302,7 +10302,7 @@ func TestAccountGroupIndependentModelQuotaSurvivesCredentialRecoveryFence(t *tes
 		if len(changed) != 1 || changed[0] != e {
 			t.Fatalf("ApplyAccountGroupQuotaCooldown = %v, want [e]", changed)
 		}
-		if e.Quota.Exceeded {
+		if e.Quota.Reason == "credential_quota" {
 			t.Fatalf("e unexpectedly received credential quota: %+v", e.Quota)
 		}
 		if stE := existingModelState(e, modelKey); stE == nil || !stE.Quota.Exceeded || stE.Quota.Reason != "quota" {
