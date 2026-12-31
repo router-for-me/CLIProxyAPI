@@ -466,6 +466,8 @@ type ModelState struct {
 	cooldownRecordedSeq uint64 `json:"-"`
 	// quotaRecordedSeq is the monotonic execution sequence watermark captured when a model-scoped quota cooldown was recorded on this model; non-quota failures do not advance it.
 	quotaRecordedSeq uint64 `json:"-"`
+	// credentialQuotaWrapSeq is the execution sequence watermark captured from the enclosing credential-wide quota wrap so wrapped non-quota model failures do not advance quotaResetSeq when the wrap expires.
+	credentialQuotaWrapSeq uint64 `json:"-"`
 	// nonQuotaCooldownRecordedSeq is the execution sequence watermark captured when the latest independent non-quota model cooldown was recorded; copying or releasing a shared quota must not advance it.
 	nonQuotaCooldownRecordedSeq uint64 `json:"-"`
 	// availabilityRecoveredSeq is the monotonic execution sequence watermark captured when this model's availability recovered. Late failures stamped

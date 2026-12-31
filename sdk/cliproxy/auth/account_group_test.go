@@ -8939,3 +8939,119 @@ func TestAccountGroupInheritCooldownsWhenCoolingEnabled(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountGroupExpiredModelWrapPreservesQuotaOnlyWatermark(t *testing.T) {
+	retryShort := 2 * time.Minute
+	retryLong := 5 * time.Minute
+
+	for _, tc := range []struct {
+		name               string
+		hasPriorModelState bool
+	}{
+		{name: "no prior model state on sibling", hasPriorModelState: false},
+		{name: "existing model state on sibling", hasPriorModelState: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-wrap-watermark-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+			if tc.hasPriorModelState {
+				seq0 := manager.NextExecutionSeq()
+				manager.MarkResult(ctx, Result{
+					AuthID:       pool.aStandby,
+					Provider:     "claude",
+					Model:        model,
+					ExecutionSeq: seq0,
+					Success:      true,
+				})
+			}
+
+			seq1 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          pool.aPrimary,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq1,
+				Success:         false,
+				CredentialScope: true,
+				RetryAfter:      &retryLong,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account quota"},
+			})
+
+			seq2 := manager.NextExecutionSeq()
+			seq3 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          pool.aStandby,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq3,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryShort,
+				Error:           &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "model unavailable"},
+			})
+
+			wrappedB := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
+			if wrappedB == nil || !wrappedB.credentialQuotaPropagated || wrappedB.credentialQuotaWrapSeq != seq1 || wrappedB.cooldownRecordedSeq != seq3 || wrappedB.credentialQuotaShadow == nil {
+				t.Fatalf("standby model state missing expected wrap watermark (wrapSeq=%d cooldownSeq=%d): %+v", seq1, seq3, wrappedB)
+			}
+
+			expired := time.Now().Add(-2 * time.Second)
+			manager.mu.Lock()
+			for _, id := range []string{pool.aPrimary, pool.aStandby} {
+				auth := manager.auths[id]
+				auth.Quota.NextRecoverAt = expired
+				auth.NextRetryAfter = expired
+				if st := existingModelState(auth, modelKey); st != nil {
+					st.Quota.NextRecoverAt = expired
+					st.NextRetryAfter = expired
+					st.nonQuotaCooldownUntil = expired
+					if st.credentialQuotaShadow != nil {
+						st.credentialQuotaShadow.NextRetryAfter = expired
+						st.credentialQuotaShadow.nonQuotaCooldownUntil = expired
+					}
+				}
+			}
+			manager.mu.Unlock()
+
+			seq4 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          pool.aStandby,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq4,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryShort,
+				Error:           &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "post-expiry 503"},
+			})
+
+			normalizedB := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
+			if normalizedB == nil || normalizedB.quotaResetSeq != seq1 || normalizedB.cooldownExpiredSeq != seq3 {
+				t.Fatalf("expired wrap normalization = %+v, want quotaResetSeq=%d cooldownExpiredSeq=%d", normalizedB, seq1, seq3)
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:          pool.aPrimary,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq2,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryLong,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model quota"},
+			})
+
+			stA := existingModelState(mustAccountGroupAuth(t, manager, pool.aPrimary), modelKey)
+			if stA == nil || !stA.Unavailable || !stA.Quota.Exceeded || stA.Quota.Reason != "quota" {
+				t.Fatalf("genuine seq2 model quota did not cool primary: %+v", stA)
+			}
+			gotB := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
+			if gotB == nil || !gotB.Unavailable || !gotB.Quota.Exceeded || gotB.Quota.Reason != "quota" || gotB.quotaResetSeq != seq1 {
+				t.Fatalf("genuine seq2 model quota did not cool standby with quotaResetSeq=%d: %+v", seq1, gotB)
+			}
+		})
+	}
+}

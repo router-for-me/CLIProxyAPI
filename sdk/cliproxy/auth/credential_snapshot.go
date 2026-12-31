@@ -63,7 +63,15 @@ func releaseModelWrap(s *ModelState, now time.Time) {
 		cooldownExpiredSeq:       s.cooldownExpiredSeq,
 		QuotaResetFenceAt:        s.QuotaResetFenceAt,
 	}
-	wrapCooldownSeq := s.cooldownRecordedSeq
+	wrapQuotaSeq := s.credentialQuotaWrapSeq
+	if wrapQuotaSeq == 0 {
+		if s.quotaRecordedSeq > 0 {
+			wrapQuotaSeq = s.quotaRecordedSeq
+		} else if s.nonQuotaCooldownRecordedSeq == 0 &&
+			(s.credentialQuotaShadow == nil || (s.credentialQuotaShadow.nonQuotaCooldownRecordedSeq == 0 && s.credentialQuotaShadow.cooldownRecordedSeq == 0)) {
+			wrapQuotaSeq = s.cooldownRecordedSeq
+		}
+	}
 	if shadow := s.credentialQuotaShadow; isModelStateActiveCooldown(shadow, now) {
 		*s = *shadow.cloneShallow()
 	} else {
@@ -79,8 +87,8 @@ func releaseModelWrap(s *ModelState, now time.Time) {
 			prevWatermarks.cooldownExpiredSeq = s.nonQuotaCooldownRecordedSeq
 		}
 		resetModelState(s, executed)
-		if wrapCooldownSeq > prevWatermarks.quotaResetSeq {
-			prevWatermarks.quotaResetSeq = wrapCooldownSeq
+		if wrapQuotaSeq > prevWatermarks.quotaResetSeq {
+			prevWatermarks.quotaResetSeq = wrapQuotaSeq
 		}
 	}
 	preserveModelStateRecoveryWatermarks(s, prevWatermarks)

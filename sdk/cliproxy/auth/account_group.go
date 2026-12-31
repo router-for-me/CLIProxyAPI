@@ -1852,8 +1852,13 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 			sibling.quotaRecordedSeq = seq
 		}
 		for _, state := range sibling.ModelStates {
-			if state != nil && state.Status != StatusDisabled && seq > state.cooldownRecordedSeq {
-				state.cooldownRecordedSeq = seq
+			if state != nil && state.Status != StatusDisabled {
+				if seq > state.cooldownRecordedSeq {
+					state.cooldownRecordedSeq = seq
+				}
+				if seq > state.credentialQuotaWrapSeq {
+					state.credentialQuotaWrapSeq = seq
+				}
 			}
 		}
 		if !observedAt.IsZero() && observedAt.After(sibling.QuotaObservedAt) {
@@ -1868,8 +1873,13 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 	}
 	propagateCredentialQuotaToModelStatesLocked(sibling, nil, targetRecoverAt, cooldown.BackoffLevel, cooldown.cooldownSignals, prevActive, prevRecoverAt, now)
 	for _, state := range sibling.ModelStates {
-		if state != nil && state.Status != StatusDisabled && seq > state.cooldownRecordedSeq {
-			state.cooldownRecordedSeq = seq
+		if state != nil && state.Status != StatusDisabled {
+			if seq > state.cooldownRecordedSeq {
+				state.cooldownRecordedSeq = seq
+			}
+			if seq > state.credentialQuotaWrapSeq {
+				state.credentialQuotaWrapSeq = seq
+			}
 		}
 	}
 	applyCooldownFields(&sibling.Quota, QuotaState{

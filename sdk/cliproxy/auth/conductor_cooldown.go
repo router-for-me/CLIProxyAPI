@@ -2701,6 +2701,7 @@ func resetModelStateExecutionSeqWatermarks(state *ModelState) {
 	}
 	state.cooldownRecordedSeq = 0
 	state.quotaRecordedSeq = 0
+	state.credentialQuotaWrapSeq = 0
 	state.nonQuotaCooldownRecordedSeq = 0
 	state.availabilityRecoveredSeq = 0
 	state.quotaResetSeq = 0
@@ -3728,6 +3729,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						outer.credentialQuotaShadow = nil
 					}
 					outer.cooldownRecordedSeq = cooldownSeq
+					if wrapSeq := authQuotaWatermarkSeq(auth); wrapSeq > outer.credentialQuotaWrapSeq {
+						outer.credentialQuotaWrapSeq = wrapSeq
+					}
 					preserveModelStateRecoveryWatermarks(outer, state)
 					// A composed outer state is wrapped by definition; stamp it so
 					// a later credential report cannot mistake it for unwrapped.
@@ -3758,15 +3762,23 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				}
 				if result.CredentialScope && !disableCooling && statusCodeFromResult(result.Error) == 429 {
 					auth.cooldownRecordedSeq = cooldownSeq
-					if isQuotaCooldownResultError(result.Error) {
+					isQuota := isQuotaCooldownResultError(result.Error)
+					if isQuota {
 						auth.quotaRecordedSeq = cooldownSeq
 						if !result.ObservedAt.IsZero() {
 							auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, result.ObservedAt)
+						}
+						if (appliedCredQuotaWrap || state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota") &&
+							cooldownSeq > state.credentialQuotaWrapSeq {
+							state.credentialQuotaWrapSeq = cooldownSeq
 						}
 					}
 					for _, otherState := range auth.ModelStates {
 						if otherState != nil && otherState != state {
 							otherState.cooldownRecordedSeq = cooldownSeq
+							if isQuota && cooldownSeq > otherState.credentialQuotaWrapSeq {
+								otherState.credentialQuotaWrapSeq = cooldownSeq
+							}
 						}
 					}
 				}
@@ -4353,6 +4365,7 @@ func mergeModelState(target, source *ModelState) *ModelState {
 		merged.cooldownRecordedSeq = source.cooldownRecordedSeq
 	}
 	merged.quotaRecordedSeq = max(target.quotaRecordedSeq, source.quotaRecordedSeq)
+	merged.credentialQuotaWrapSeq = max(target.credentialQuotaWrapSeq, source.credentialQuotaWrapSeq)
 	merged.nonQuotaCooldownRecordedSeq = max(target.nonQuotaCooldownRecordedSeq, source.nonQuotaCooldownRecordedSeq)
 	preserveModelStateRecoveryWatermarks(&merged, target)
 	preserveModelStateRecoveryWatermarks(&merged, source)
@@ -4467,6 +4480,7 @@ func resetModelState(state *ModelState, now time.Time) {
 	applyCooldownFields(&state.Quota, QuotaState{})
 	state.cooldownRecordedSeq = 0
 	state.quotaRecordedSeq = 0
+	state.credentialQuotaWrapSeq = 0
 	state.nonQuotaCooldownRecordedSeq = 0
 	state.forceCooldownUntil = time.Time{}
 	state.quotaForceCooldownUntil = time.Time{}
