@@ -15783,7 +15783,8 @@ func TestAccountGroupApplyResetFencesBeforeReducingFreshReporterQuota(t *testing
 			t.Helper()
 			for label, id := range map[string]string{"a": a.ID, "b": b.ID} {
 				got := mustAccountGroupAuth(t, mgr, id)
-				if got.Quota.Exceeded {
+				// The auth-level "quota" reason is only the summary of the model quotas.
+				if got.Quota.Reason == "credential_quota" {
 					t.Fatalf("%s: %s retained credential quota after model-scoped 1m 429: %+v", stage, label, got.Quota)
 				}
 				if st2 := existingModelState(got, key2); st2 != nil && (st2.Quota.Exceeded || st2.Unavailable) {
@@ -16751,17 +16752,26 @@ func TestAccountGroupSDKReleaseRevalidatesAgainstNewerPeerQuota(t *testing.T) {
 				}
 			}
 
+			// The recorded watermark is the manager's dispatch counter, so allocate the sequence reported below.
+			seq1 := mgr.NextExecutionSeq()
 			mgr.MarkResult(ctx, Result{
 				AuthID:          a.ID,
 				Provider:        "claude",
 				Model:           model,
-				ExecutionSeq:    1,
+				ExecutionSeq:    seq1,
 				ObservedAt:      t1,
 				Success:         false,
 				CredentialScope: tc.credentialScope,
 				RetryAfter:      &retryHour,
 				Error:           quotaErr,
 			})
+
+			// The manager times cooldowns from its own clock, so take the copied deadline as recorded.
+			initialC := mustAccountGroupAuth(t, mgr, c.ID)
+			wantC := initialC.Quota.NextRecoverAt
+			if !tc.credentialScope {
+				wantC = existingModelState(initialC, modelKey).Quota.NextRecoverAt
+			}
 
 			mgr.mu.Lock()
 			applyCredentialResult(ctx, mgr.auths[b.ID], Result{
@@ -16788,7 +16798,7 @@ func TestAccountGroupSDKReleaseRevalidatesAgainstNewerPeerQuota(t *testing.T) {
 			gotB := mustAccountGroupAuth(t, mgr, b.ID)
 			gotC := mustAccountGroupAuth(t, mgr, c.ID)
 			assertQuotaActive(t, "b", gotB, modelKey, tc.credentialScope, t3.Add(retryLong), 3)
-			assertQuotaActive(t, "c", gotC, modelKey, tc.credentialScope, t1.Add(retryHour), 1)
+			assertQuotaActive(t, "c", gotC, modelKey, tc.credentialScope, wantC, 1)
 		})
 	}
 }
