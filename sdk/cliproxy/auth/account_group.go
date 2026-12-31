@@ -256,9 +256,10 @@ func authQuotaObservedAt(auth *Auth, now time.Time) time.Time {
 	if !auth.QuotaObservedAt.IsZero() {
 		return auth.QuotaObservedAt
 	}
-	// CredentialObservedAt belongs to the quota only when no independent failure was recorded after it, whether or not that failure has since expired.
+	// CredentialObservedAt belongs to the quota only when no independent failure was recorded after it, whether or not that failure has since expired. An active quota was observed after this login's last reset, so a feedback time at or before that reset belongs to a released window.
 	if hasActiveAuthQuotaCooldown(auth, now) && auth.nonQuotaCooldownRecordedSeq <= auth.quotaRecordedSeq &&
-		auth.nonQuotaCooldownUntil.IsZero() && !auth.credentialRetryAfter.After(now) && !auth.nonAuthCredentialRetryAfter.After(now) {
+		auth.nonQuotaCooldownUntil.IsZero() && !auth.credentialRetryAfter.After(now) && !auth.nonAuthCredentialRetryAfter.After(now) &&
+		auth.CredentialObservedAt.After(laterTime(auth.QuotaResetAt, auth.FullQuotaResetAt)) {
 		return auth.CredentialObservedAt
 	}
 	return time.Time{}
@@ -271,15 +272,17 @@ func modelStateQuotaObservedAt(state *ModelState, now time.Time) time.Time {
 	if !state.QuotaObservedAt.IsZero() {
 		return state.QuotaObservedAt
 	}
+	// As for authQuotaObservedAt, LastObservedAt stands in only when it postdates the state's last reset.
 	if state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now) &&
 		state.nonQuotaCooldownRecordedSeq <= state.quotaRecordedSeq &&
-		state.NonQuota == nil && state.nonQuotaCooldownUntil.IsZero() {
+		state.NonQuota == nil && state.nonQuotaCooldownUntil.IsZero() &&
+		state.LastObservedAt.After(laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)) {
 		return state.LastObservedAt
 	}
 	return time.Time{}
 }
 
-// authQuotaRecordedSeq returns the execution sequence that recorded auth's credential-wide quota, or 0 when it is unknown. The combined cooldown clock stands in for a missing quota sequence only when no independent failure has ever claimed that clock, because an expired failure leaves its own sequence there.
+// authQuotaRecordedSeq returns the execution sequence that recorded auth's credential-wide quota, or 0 when it is unknown. The combined cooldown clock stands in for a missing quota sequence only when no independent failure has ever claimed that clock, because an expired failure leaves its own sequence there, and only when the quota has no observation time of its own, because a window recorded with a time but no sequence keeps an earlier window's sequence on that clock.
 func authQuotaRecordedSeq(auth *Auth, now time.Time) uint64 {
 	if auth == nil {
 		return 0
@@ -287,7 +290,7 @@ func authQuotaRecordedSeq(auth *Auth, now time.Time) uint64 {
 	if auth.quotaRecordedSeq > 0 {
 		return auth.quotaRecordedSeq
 	}
-	if hasActiveAuthQuotaCooldown(auth, now) && auth.nonQuotaCooldownRecordedSeq == 0 &&
+	if hasActiveAuthQuotaCooldown(auth, now) && auth.nonQuotaCooldownRecordedSeq == 0 && auth.QuotaObservedAt.IsZero() &&
 		!auth.nonQuotaCooldownUntil.After(now) && !auth.credentialRetryAfter.After(now) && !auth.nonAuthCredentialRetryAfter.After(now) {
 		return auth.cooldownRecordedSeq
 	}
@@ -303,7 +306,7 @@ func modelStateQuotaRecordedSeq(state *ModelState, now time.Time) uint64 {
 		return state.quotaRecordedSeq
 	}
 	if state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now) &&
-		state.nonQuotaCooldownRecordedSeq == 0 &&
+		state.nonQuotaCooldownRecordedSeq == 0 && state.QuotaObservedAt.IsZero() &&
 		state.NonQuota == nil && !state.nonQuotaCooldownUntil.After(now) {
 		return state.cooldownRecordedSeq
 	}
@@ -1655,6 +1658,11 @@ func (m *Manager) recordAccountGroupQuotaLocked(group, modelKey string, credenti
 		}
 		entry.observedAt = laterTime(entry.observedAt, observedAt)
 		return
+	}
+	// A new quota window keeps only its own provenance, even an unknown one; an expired window's sequence and time say nothing about it.
+	if !entry.cooldown.Exceeded || !entry.cooldown.NextRecoverAt.After(now) {
+		entry.recordedSeq = 0
+		entry.observedAt = time.Time{}
 	}
 	entry.cooldown = cooldown.Clone()
 	sanitizedErr, sanitizedMsg := sanitizeSharedQuotaError(entry.cooldown, lastErr, statusMessage)
@@ -3468,6 +3476,11 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 	if seq > sibling.cooldownRecordedSeq {
 		sibling.cooldownRecordedSeq = seq
 	}
+	// A new quota window keeps only the source's provenance, even an unknown one.
+	if !prevAuthQuotaActive {
+		sibling.quotaRecordedSeq = 0
+		sibling.QuotaObservedAt = time.Time{}
+	}
 	if seq > sibling.quotaRecordedSeq {
 		sibling.quotaRecordedSeq = seq
 	}
@@ -3669,6 +3682,7 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 			}
 			return changed
 		}
+		shadowQuotaActive := shadow.Quota.Exceeded && shadow.Quota.Reason == "quota" && shadow.Quota.NextRecoverAt.After(now)
 		shadow.Unavailable = true
 		shadow.Status = StatusError
 		preserveModelNonQuotaBeforeQuotaOverlay(shadow, now)
@@ -3689,6 +3703,13 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		applyCooldownFields(&shadow.Quota, effectiveQuota)
 		if seq > shadow.cooldownRecordedSeq {
 			shadow.cooldownRecordedSeq = seq
+		}
+		// A new quota window keeps only the source's provenance, even an unknown one. Readers combine the shadow's watermarks with the wrapper's, so both are cleared.
+		if !shadowQuotaActive {
+			shadow.quotaRecordedSeq = 0
+			shadow.QuotaObservedAt = time.Time{}
+			state.quotaRecordedSeq = 0
+			state.QuotaObservedAt = time.Time{}
 		}
 		if seq > shadow.quotaRecordedSeq {
 			shadow.quotaRecordedSeq = seq
@@ -3741,6 +3762,7 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		}
 		return changed
 	}
+	stateQuotaActive := state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now)
 	state.Unavailable = true
 	state.Status = StatusError
 	preserveModelNonQuotaBeforeQuotaOverlay(state, now)
@@ -3761,6 +3783,11 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 	applyCooldownFields(&state.Quota, effectiveQuota)
 	if seq > state.cooldownRecordedSeq {
 		state.cooldownRecordedSeq = seq
+	}
+	// A new quota window keeps only the source's provenance, even an unknown one.
+	if !stateQuotaActive {
+		state.quotaRecordedSeq = 0
+		state.QuotaObservedAt = time.Time{}
 	}
 	if seq > state.quotaRecordedSeq {
 		state.quotaRecordedSeq = seq

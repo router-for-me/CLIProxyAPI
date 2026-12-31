@@ -273,6 +273,37 @@ func TestAccountGroupRetainedModelQuotaReleaseIgnoresModelCase(t *testing.T) {
 	}
 }
 
+func TestAccountGroupNewUnsequencedQuotaWindowIgnoresReleasedFeedbackTime(t *testing.T) {
+	const model = "claude-review-copied-window"
+	for name, credentialScope := range map[string]bool{"credential": true, "model": false} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			a, b := reviewQuotaPair(now.Add(-time.Hour))
+			first := reviewQuotaFailure(a.ID, model, credentialScope)
+			first.ObservedAt = now
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, first, now, CredentialResultPolicy{})
+			if !reviewQuotaExceeded(b, model, credentialScope) {
+				t.Fatalf("setup: the timestamped quota did not reach b")
+			}
+			ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, 1, now.Add(time.Second))
+
+			second := reviewQuotaFailure(a.ID, model, credentialScope)
+			second.ExecutionSeq = 2
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, second, now.Add(2*time.Second), CredentialResultPolicy{})
+			if !reviewQuotaExceeded(b, model, credentialScope) {
+				t.Fatalf("setup: the new sequence-only quota did not reach b")
+			}
+
+			c, _ := reviewQuotaPair(now)
+			c.Metadata = a.Clone().Metadata
+			InheritAccountGroupQuotaCooldowns(c, []*Auth{b}, now.Add(3*time.Second), CredentialResultPolicy{})
+			if !reviewQuotaExceeded(c, model, credentialScope) {
+				t.Fatalf("a new login did not inherit b's new quota window: b=%+v %+v", b.Quota, existingModelState(b, model))
+			}
+		})
+	}
+}
+
 func TestAccountGroupTimestampOnlyVerificationReleasesSequenceOnlyQuota(t *testing.T) {
 	const model = "claude-review-sequence-quota"
 	for name, credentialScope := range map[string]bool{"credential": true, "model": false} {
@@ -295,6 +326,60 @@ func TestAccountGroupTimestampOnlyVerificationReleasesSequenceOnlyQuota(t *testi
 				t.Fatalf("timestamp-only verification left the sequence-only quota: a=%v b=%v", reviewQuotaExceeded(a, model, credentialScope), reviewQuotaExceeded(b, model, credentialScope))
 			}
 		})
+	}
+}
+
+func TestAccountGroupCopiedNewQuotaWindowDropsReleasedObservationTime(t *testing.T) {
+	const model = "claude-review-copied-window"
+	for name, credentialScope := range map[string]bool{"credential": true, "model": false} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			a, b := reviewQuotaPair(now.Add(-time.Hour))
+			c, d := reviewQuotaPair(now)
+			c.Metadata, d.Metadata = a.Clone().Metadata, a.Clone().Metadata
+			timestamped := reviewQuotaFailure(c.ID, model, credentialScope)
+			timestamped.ObservedAt = now
+			ApplyCredentialResultToAccountGroup(c, []*Auth{b}, timestamped, now, CredentialResultPolicy{})
+			if !reviewQuotaExceeded(b, model, credentialScope) {
+				t.Fatalf("setup: the timestamped quota did not reach b")
+			}
+			ResetAccountGroupCredentialQuota(b, []*Auth{a, c}, nil, 1, now.Add(time.Second))
+
+			fresh := reviewQuotaFailure(a.ID, model, credentialScope)
+			fresh.ExecutionSeq = 2
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, fresh, now.Add(2*time.Second), CredentialResultPolicy{})
+			if !reviewQuotaExceeded(b, model, credentialScope) {
+				t.Fatalf("setup: the new sequence-only quota did not reach b")
+			}
+			InheritAccountGroupQuotaCooldowns(d, []*Auth{b}, now.Add(3*time.Second), CredentialResultPolicy{})
+			if !reviewQuotaExceeded(d, model, credentialScope) {
+				t.Fatalf("a new login did not inherit b's new quota window: b=%+v %+v", b.Quota, existingModelState(b, model))
+			}
+		})
+	}
+}
+
+func TestAccountGroupCopiedWrappedModelQuotaWindowDropsReleasedObservationTime(t *testing.T) {
+	const model, credModel = "claude-review-wrapped-window", "claude-review-wrapped-window-cred"
+	now := time.Now()
+	a, b := reviewQuotaPair(now.Add(-time.Hour))
+	c, _ := reviewQuotaPair(now)
+	c.Metadata = a.Clone().Metadata
+	timestamped := reviewQuotaFailure(c.ID, model, false)
+	timestamped.ObservedAt = now
+	ApplyCredentialResultToAccountGroup(c, []*Auth{b}, timestamped, now, CredentialResultPolicy{})
+	ResetAccountGroupCredentialQuota(b, []*Auth{a, c}, nil, 1, now.Add(time.Second))
+
+	credential := reviewQuotaFailure(a.ID, credModel, true)
+	credential.ExecutionSeq = 2
+	ApplyCredentialResultToAccountGroup(a, []*Auth{b}, credential, now.Add(2*time.Second), CredentialResultPolicy{})
+	fresh := reviewQuotaFailure(a.ID, model, false)
+	fresh.ExecutionSeq = 3
+	ApplyCredentialResultToAccountGroup(a, []*Auth{b}, fresh, now.Add(3*time.Second), CredentialResultPolicy{})
+
+	_, _, _, seq, observedAt, ok := extractReporterQuotaCooldown(b, model, false, now.Add(4*time.Second))
+	if !ok || seq != 3 || !observedAt.IsZero() {
+		t.Fatalf("wrapped model quota on b: ok=%v seq=%d observedAt=%v, want the new window's sequence and an unknown time", ok, seq, observedAt)
 	}
 }
 
@@ -321,5 +406,107 @@ func TestAccountGroupTimestampOnlyVerificationIgnoresEarlierResetSequence(t *tes
 				t.Fatalf("timestamp-only verification after a reset left the quota: a=%v b=%v", reviewQuotaExceeded(a, model, credentialScope), reviewQuotaExceeded(b, model, credentialScope))
 			}
 		})
+	}
+}
+
+func TestAccountGroupRetainedNewQuotaWindowDropsExpiredProvenance(t *testing.T) {
+	for name, model := range map[string]string{"credential": "", "model": "claude-review-retained-window"} {
+		t.Run(name, func(t *testing.T) {
+			credentialScope := model == ""
+			now := time.Now()
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			const group = "review-retained-window"
+			manager.mu.Lock()
+			defer manager.mu.Unlock()
+			expiring := QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: now.Add(time.Minute)}
+			manager.recordAccountGroupQuotaLocked(group, model, credentialScope, expiring, nil, "", 4, now, now)
+
+			later := now.Add(2 * time.Minute)
+			fresh := QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: later.Add(time.Hour)}
+			manager.recordAccountGroupQuotaLocked(group, model, credentialScope, fresh, nil, "", 0, time.Time{}, later)
+			_, _, _, seq, observedAt, ok := manager.accountGroupQuotaForCopyLocked(group, model, credentialScope, 0, time.Time{}, later)
+			if !ok || seq != 0 || !observedAt.IsZero() {
+				t.Fatalf("retained new window: ok=%v seq=%d observedAt=%v, want the new window's unknown provenance", ok, seq, observedAt)
+			}
+		})
+	}
+}
+
+func TestAccountGroupTimestampedQuotaAfterSequencedResetPropagates(t *testing.T) {
+	const model = "claude-review-sequenced-reset"
+	for name, credentialScope := range map[string]bool{"credential": true, "model": false} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			a, b := reviewQuotaPair(now.Add(-time.Hour))
+			c, d := reviewQuotaPair(now)
+			c.Metadata, d.Metadata = a.Clone().Metadata, a.Clone().Metadata
+			old := reviewQuotaFailure(a.ID, model, credentialScope)
+			old.ExecutionSeq = 4
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, old, now, CredentialResultPolicy{})
+			ResetAccountGroupCredentialQuota(c, []*Auth{a, b}, nil, 5, now.Add(time.Second))
+
+			fresh := reviewQuotaFailure(a.ID, model, credentialScope)
+			fresh.ObservedAt = now.Add(2 * time.Second)
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b, c}, fresh, now.Add(2*time.Second), CredentialResultPolicy{})
+			if !reviewQuotaExceeded(a, model, credentialScope) || !reviewQuotaExceeded(b, model, credentialScope) {
+				t.Fatalf("timestamped post-reset quota did not reach both logins: a=%v b=%v", reviewQuotaExceeded(a, model, credentialScope), reviewQuotaExceeded(b, model, credentialScope))
+			}
+			InheritAccountGroupQuotaCooldowns(d, []*Auth{b}, now.Add(3*time.Second), CredentialResultPolicy{})
+			if !reviewQuotaExceeded(d, model, credentialScope) {
+				t.Fatalf("a new login did not inherit the post-reset quota from b: %+v %+v", b.Quota, existingModelState(b, model))
+			}
+		})
+	}
+}
+
+func TestAccountGroupTimestampedQuotaAfterExpiredWindowAndPeerResetPropagates(t *testing.T) {
+	const model = "claude-review-expired-window"
+	for name, credentialScope := range map[string]bool{"credential": true, "model": false} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			a, b := reviewQuotaPair(now.Add(-time.Hour))
+			c, d := reviewQuotaPair(now)
+			c.Metadata, d.Metadata = a.Clone().Metadata, a.Clone().Metadata
+			old := reviewQuotaFailure(a.ID, model, credentialScope)
+			old.ExecutionSeq = 4
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, old, now, CredentialResultPolicy{})
+
+			expired := now.Add(2 * time.Hour)
+			ResetAccountGroupCredentialQuota(c, nil, nil, 5, expired)
+			fresh := reviewQuotaFailure(a.ID, model, credentialScope)
+			fresh.ObservedAt = expired.Add(time.Second)
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b, c}, fresh, expired.Add(time.Second), CredentialResultPolicy{})
+			if !reviewQuotaExceeded(a, model, credentialScope) || !reviewQuotaExceeded(b, model, credentialScope) {
+				t.Fatalf("timestamped quota after an expired window did not reach both logins: a=%v b=%v", reviewQuotaExceeded(a, model, credentialScope), reviewQuotaExceeded(b, model, credentialScope))
+			}
+			InheritAccountGroupQuotaCooldowns(d, []*Auth{b, c}, expired.Add(2*time.Second), CredentialResultPolicy{})
+			if !reviewQuotaExceeded(d, model, credentialScope) {
+				t.Fatalf("a new login did not inherit the new window from b")
+			}
+		})
+	}
+}
+
+func TestAccountGroupReporterWrappedModelQuotaWindowDropsReleasedProvenance(t *testing.T) {
+	const model, credModel = "claude-review-reporter-wrapped", "claude-review-reporter-wrapped-cred"
+	now := time.Now()
+	a, b := reviewQuotaPair(now.Add(-time.Hour))
+	timestamped := reviewQuotaFailure(a.ID, model, false)
+	timestamped.ObservedAt = now
+	ApplyCredentialResultToAccountGroup(a, []*Auth{b}, timestamped, now, CredentialResultPolicy{})
+	ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, 1, now.Add(time.Second))
+
+	credential := reviewQuotaFailure(a.ID, credModel, true)
+	credential.ExecutionSeq = 2
+	ApplyCredentialResultToAccountGroup(a, []*Auth{b}, credential, now.Add(2*time.Second), CredentialResultPolicy{})
+	fresh := reviewQuotaFailure(a.ID, model, false)
+	fresh.ExecutionSeq = 3
+	ApplyCredentialResultToAccountGroup(a, []*Auth{b}, fresh, now.Add(3*time.Second), CredentialResultPolicy{})
+
+	for _, login := range []*Auth{a, b} {
+		_, _, _, seq, observedAt, ok := extractReporterQuotaCooldown(login, model, false, now.Add(4*time.Second))
+		if !ok || seq != 3 || !observedAt.IsZero() {
+			t.Fatalf("wrapped model quota on %s: ok=%v seq=%d observedAt=%v, want the new window's sequence and an unknown time", login.ID, ok, seq, observedAt)
+		}
 	}
 }

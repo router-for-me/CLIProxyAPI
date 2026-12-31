@@ -3738,6 +3738,8 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				prevModelRetryAfter := state.NextRetryAfter
 				prevModelForceUntil := state.forceCooldownUntil
 				prevModelQuota := cooldownFieldsOf(state.Quota)
+				// A credential_quota wrapper is not a model quota window; a wrapped model's own window lives on its shadow.
+				hadModelQuotaWindow := modelStateHasActiveModelQuota(state, now)
 				hadCredQuotaWindow := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
 				prevModelQuotaSignals := maps.Clone(state.Quota.cooldownSignals)
 				prevModelLastErr := cloneError(state.LastError)
@@ -4176,13 +4178,16 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				if cooldownSeq > state.cooldownRecordedSeq {
 					state.cooldownRecordedSeq = cooldownSeq
 				}
+				newModelQuotaWindow := false
 				if !result.CredentialScope && !disableCooling && isQuotaCooldownResultError(result.Error) {
+					// A new quota window keeps only its own provenance, even an unknown one.
+					if !hadModelQuotaWindow {
+						newModelQuotaWindow = true
+						state.quotaRecordedSeq = 0
+						state.QuotaObservedAt = time.Time{}
+					}
 					if cooldownSeq > state.quotaRecordedSeq {
 						state.quotaRecordedSeq = cooldownSeq
-					}
-					// A new quota window keeps only its own observation time, even an unknown one.
-					if !prevModelQuota.Exceeded || !prevModelQuota.NextRecoverAt.After(now) {
-						state.QuotaObservedAt = time.Time{}
 					}
 					if !result.ObservedAt.IsZero() {
 						state.QuotaObservedAt = laterTime(state.QuotaObservedAt, result.ObservedAt)
@@ -4208,6 +4213,11 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						outer.credentialQuotaWrapSeq = wrapSeq
 					}
 					preserveModelStateRecoveryWatermarks(outer, state)
+					// Readers combine the wrapper's quota watermarks with the shadow's, so a new window clears the wrapper's too.
+					if newModelQuotaWindow {
+						outer.quotaRecordedSeq = 0
+						outer.QuotaObservedAt = time.Time{}
+					}
 					// A composed outer state is wrapped by definition; stamp it so
 					// a later credential report cannot mistake it for unwrapped.
 					outer.credentialQuotaPropagated = true
@@ -4241,11 +4251,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					}
 					isQuota := isQuotaCooldownResultError(result.Error)
 					if isQuota {
+						if !hadCredQuotaWindow {
+							auth.quotaRecordedSeq = 0
+							auth.QuotaObservedAt = time.Time{}
+						}
 						if cooldownSeq > auth.quotaRecordedSeq {
 							auth.quotaRecordedSeq = cooldownSeq
-						}
-						if !hadCredQuotaWindow {
-							auth.QuotaObservedAt = time.Time{}
 						}
 						if !result.ObservedAt.IsZero() {
 							auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, result.ObservedAt)
@@ -4378,11 +4389,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					} else {
 						auth.Quota.cooldownSignals = nil
 					}
+					if !prevAuthQuotaActive {
+						auth.quotaRecordedSeq = 0
+						auth.QuotaObservedAt = time.Time{}
+					}
 					if cooldownSeq > auth.quotaRecordedSeq {
 						auth.quotaRecordedSeq = cooldownSeq
-					}
-					if !prevAuthQuotaActive {
-						auth.QuotaObservedAt = time.Time{}
 					}
 					if !result.ObservedAt.IsZero() {
 						auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, result.ObservedAt)
