@@ -219,6 +219,7 @@ func ResetCredentialQuota(a *Auth, models []string, now time.Time) CredentialQuo
 	}
 	if all {
 		a.QuotaResetAt = now
+		a.FullQuotaResetAt = laterTime(a.FullQuotaResetAt, now)
 	}
 	if !wrapped {
 		applyCooldownFields(&a.Quota, QuotaState{})

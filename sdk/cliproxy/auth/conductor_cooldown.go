@@ -927,6 +927,9 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 		if !record.QuotaResetAt.IsZero() {
 			auth.QuotaResetAt = laterTime(auth.QuotaResetAt, record.QuotaResetAt)
 		}
+		if !record.FullQuotaResetAt.IsZero() {
+			auth.FullQuotaResetAt = laterTime(auth.FullQuotaResetAt, record.FullQuotaResetAt)
+		}
 		if credForce.After(now) && credForce.After(auth.credQuotaForceUntil) {
 			auth.credQuotaForceUntil = credForce
 		}
@@ -1917,8 +1920,14 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	if now.After(auth.QuotaResetAt) {
 		auth.QuotaResetAt = now
 	}
+	if now.After(auth.FullQuotaResetAt) {
+		auth.FullQuotaResetAt = now
+	}
 	if resetSeq > 0 && resetSeq > auth.quotaResetSeq {
 		auth.quotaResetSeq = resetSeq
+	}
+	if resetSeq > 0 && resetSeq > auth.fullQuotaResetSeq {
+		auth.fullQuotaResetSeq = resetSeq
 	}
 	for _, state := range auth.ModelStates {
 		if state == nil {
@@ -2078,6 +2087,7 @@ func cooldownStateRecordsEqual(a, b []CooldownStateRecord) bool {
 			!a[i].QuotaObservedAt.Equal(b[i].QuotaObservedAt) ||
 			!a[i].QuotaResetAt.Equal(b[i].QuotaResetAt) ||
 			!a[i].QuotaResetFenceAt.Equal(b[i].QuotaResetFenceAt) ||
+			!a[i].FullQuotaResetAt.Equal(b[i].FullQuotaResetAt) ||
 			!cooldownIndependentQuotaWatermarksEqual(a[i].IndependentState, b[i].IndependentState) {
 			return false
 		}
@@ -2230,6 +2240,7 @@ func authCooldownStateRecord(auth *Auth, now time.Time) (CooldownStateRecord, bo
 		UpdatedAt:                       auth.UpdatedAt,
 		QuotaObservedAt:                 auth.QuotaObservedAt,
 		QuotaResetAt:                    auth.QuotaResetAt,
+		FullQuotaResetAt:                auth.FullQuotaResetAt,
 		CooldownSignals:                 cooldownSignals,
 		ForceCooldownUntil:              authForceUntil,
 		QuotaForceCooldownUntil:         authQuotaForceUntil,
@@ -2752,6 +2763,7 @@ func resetAuthExecutionSeqWatermarks(auth *Auth) {
 	auth.nonQuotaCooldownRecordedSeq = 0
 	auth.availabilityRecoveredSeq = 0
 	auth.quotaResetSeq = 0
+	auth.fullQuotaResetSeq = 0
 	auth.cooldownExpiredSeq = 0
 	for _, state := range auth.ModelStates {
 		resetModelStateExecutionSeqWatermarks(state)
@@ -2910,6 +2922,12 @@ func preserveAuthRecoveryWatermarks(dst, src *Auth) {
 	if src.quotaResetSeq > dst.quotaResetSeq {
 		dst.quotaResetSeq = src.quotaResetSeq
 	}
+	if src.fullQuotaResetSeq > dst.fullQuotaResetSeq {
+		dst.fullQuotaResetSeq = src.fullQuotaResetSeq
+	}
+	if !src.FullQuotaResetAt.IsZero() && src.FullQuotaResetAt.After(dst.FullQuotaResetAt) {
+		dst.FullQuotaResetAt = src.FullQuotaResetAt
+	}
 	if src.cooldownExpiredSeq > dst.cooldownExpiredSeq {
 		dst.cooldownExpiredSeq = src.cooldownExpiredSeq
 	}
@@ -3028,6 +3046,9 @@ func isStaleExecutionForAvailability(auth *Auth, modelState *ModelState, result 
 		if auth.quotaResetSeq > 0 && seq <= auth.quotaResetSeq {
 			return true
 		}
+		if auth.fullQuotaResetSeq > 0 && seq <= auth.fullQuotaResetSeq {
+			return true
+		}
 		if modelState != nil && modelState.quotaResetSeq > 0 && seq <= modelState.quotaResetSeq {
 			return true
 		}
@@ -3078,6 +3099,9 @@ func isStaleExecutionForAvailability(auth *Auth, modelState *ModelState, result 
 	isQuotaLike := isQuotaOrRateLimitFailure(result, policy)
 	if isQuotaLike {
 		if auth.quotaResetSeq > 0 && seq <= auth.quotaResetSeq {
+			return true
+		}
+		if auth.fullQuotaResetSeq > 0 && seq <= auth.fullQuotaResetSeq {
 			return true
 		}
 		if modelState != nil && modelState.quotaResetSeq > 0 && seq <= modelState.quotaResetSeq {

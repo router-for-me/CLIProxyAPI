@@ -513,6 +513,12 @@ func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurre
 	if after.quotaResetSeq > target.quotaResetSeq {
 		target.quotaResetSeq = after.quotaResetSeq
 	}
+	if after.fullQuotaResetSeq > target.fullQuotaResetSeq {
+		target.fullQuotaResetSeq = after.fullQuotaResetSeq
+	}
+	if !after.FullQuotaResetAt.IsZero() && after.FullQuotaResetAt.After(target.FullQuotaResetAt) {
+		target.FullQuotaResetAt = after.FullQuotaResetAt
+	}
 	if after.cooldownExpiredSeq > target.cooldownExpiredSeq {
 		target.cooldownExpiredSeq = after.cooldownExpiredSeq
 	}

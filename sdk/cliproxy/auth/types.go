@@ -114,6 +114,8 @@ type Auth struct {
 	QuotaObservedAt time.Time `json:"quota_observed_at,omitzero"`
 	// QuotaResetAt fences quota reports predating an explicit account reset.
 	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
+	// FullQuotaResetAt records the timestamp of the latest explicit full (all-model) quota reset on this credential. Kept separate from QuotaResetAt so explicit full resets also fence previously unseen per-model quotas without conflating them with narrower credential-quota verifications.
+	FullQuotaResetAt time.Time `json:"full_quota_reset_at,omitzero"`
 	// LastRefreshedAt records the last successful refresh time in UTC.
 	LastRefreshedAt time.Time `json:"last_refreshed_at"`
 	// NextRefreshAfter is the earliest time a refresh should retrigger.
@@ -182,11 +184,10 @@ type Auth struct {
 	// clear, grant/auth recovery, or recovery success). Late failures stamped
 	// at or below it predated recovery and must not re-disable the credential.
 	availabilityRecoveredSeq uint64 `json:"-"`
-	// quotaResetSeq is the monotonic execution sequence watermark captured
-	// when auth-level quota was reset or restored (ResetQuota, operator
-	// verify release, Devin early restoration, or expired credential_quota).
-	// Late quota/rate-limit failures stamped at or below it must not re-cool.
+	// quotaResetSeq is the monotonic execution sequence watermark captured when auth-level quota was reset or restored (ResetQuota, operator verify release, Devin early restoration, or expired credential_quota). Late quota/rate-limit failures stamped at or below it must not re-cool.
 	quotaResetSeq uint64 `json:"-"`
+	// fullQuotaResetSeq is the monotonic execution sequence watermark captured when an explicit full (all-model) quota reset occurred on this credential. Kept separate from quotaResetSeq so explicit full resets fence previously unseen per-model quotas without letting narrower credential-quota verifications fence independent model-scoped quotas.
+	fullQuotaResetSeq uint64 `json:"-"`
 	// cooldownExpiredSeq is the monotonic execution sequence watermark captured when an auth-level non-quota cooldown expired and was cleared. Late
 	// non-token-rejection failures stamped at or below it must not re-cool.
 	cooldownExpiredSeq           uint64    `json:"-"`

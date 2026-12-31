@@ -46,9 +46,11 @@ type feedbackAuthWatermarks struct {
 	nonQuotaCooldownRecordedSeq uint64
 	availabilityRecoveredSeq    uint64
 	quotaResetSeq               uint64
+	fullQuotaResetSeq           uint64
 	cooldownExpiredSeq          uint64
 	quotaObservedAt             time.Time
 	quotaResetAt                time.Time
+	fullQuotaResetAt            time.Time
 }
 
 type feedbackModelWatermarks struct {
@@ -75,9 +77,11 @@ func feedbackAuthSeqs(a *Auth) feedbackAuthWatermarks {
 		nonQuotaCooldownRecordedSeq: a.nonQuotaCooldownRecordedSeq,
 		availabilityRecoveredSeq:    a.availabilityRecoveredSeq,
 		quotaResetSeq:               a.quotaResetSeq,
+		fullQuotaResetSeq:           a.fullQuotaResetSeq,
 		cooldownExpiredSeq:          a.cooldownExpiredSeq,
 		quotaObservedAt:             a.QuotaObservedAt.UTC(),
 		quotaResetAt:                a.QuotaResetAt.UTC(),
+		fullQuotaResetAt:            a.FullQuotaResetAt.UTC(),
 	}
 }
 
@@ -124,13 +128,13 @@ func (p CredentialResultPolicy) FeedbackStale(a *Auth, r Result, records []Coold
 		return true
 	}
 	authQuotaObserved := a.QuotaObservedAt
-	authQuotaReset := a.QuotaResetAt
+	authQuotaReset := laterTime(a.QuotaResetAt, a.FullQuotaResetAt)
 	var recordModelQuotaObserved time.Time
 	var recordModelQuotaReset time.Time
 	for _, record := range records {
 		if record.Model == "" {
 			authQuotaObserved = laterTime(authQuotaObserved, record.QuotaObservedAt)
-			authQuotaReset = laterTime(authQuotaReset, record.QuotaResetAt)
+			authQuotaReset = laterTime(authQuotaReset, laterTime(record.QuotaResetAt, record.FullQuotaResetAt))
 		} else if r.Model != "" && sameCanonicalModelKey(record.Model, r.Model) {
 			recordModelQuotaObserved = laterTime(recordModelQuotaObserved, record.QuotaObservedAt)
 			recordModelQuotaReset = laterTime(recordModelQuotaReset, laterTime(record.QuotaResetAt, record.QuotaResetFenceAt))
@@ -253,6 +257,7 @@ func ApplyCredentialFeedback(a *Auth, r Result, now time.Time, p CredentialResul
 		modelWatermarksAfter != modelWatermarksBefore ||
 		shadowWatermarksAfter != shadowWatermarksBefore
 	seqFenceAdvanced := authWatermarksAfter.quotaResetSeq > authWatermarksBefore.quotaResetSeq ||
+		authWatermarksAfter.fullQuotaResetSeq > authWatermarksBefore.fullQuotaResetSeq ||
 		authWatermarksAfter.availabilityRecoveredSeq > authWatermarksBefore.availabilityRecoveredSeq ||
 		authWatermarksAfter.cooldownExpiredSeq > authWatermarksBefore.cooldownExpiredSeq ||
 		modelWatermarksAfter.quotaResetSeq > modelWatermarksBefore.quotaResetSeq ||
@@ -263,7 +268,8 @@ func ApplyCredentialFeedback(a *Auth, r Result, now time.Time, p CredentialResul
 		shadowWatermarksAfter.credentialQuotaWrapResetSeq > shadowWatermarksBefore.credentialQuotaWrapResetSeq ||
 		shadowWatermarksAfter.availabilityRecoveredSeq > shadowWatermarksBefore.availabilityRecoveredSeq ||
 		shadowWatermarksAfter.cooldownExpiredSeq > shadowWatermarksBefore.cooldownExpiredSeq ||
-		!authWatermarksAfter.quotaResetAt.Equal(authWatermarksBefore.quotaResetAt)
+		!authWatermarksAfter.quotaResetAt.Equal(authWatermarksBefore.quotaResetAt) ||
+		!authWatermarksAfter.fullQuotaResetAt.Equal(authWatermarksBefore.fullQuotaResetAt)
 	out.SchedulingChanged = before != feedbackState(a.Status, a.Unavailable, a.NextRetryAfter, a.Quota) || wasDisabled != a.Disabled ||
 		modelBefore != feedbackModel(state) || !equalFeedbackCooldowns(layers, CredentialCooldowns(a, now, p.DisableCooling))
 	out.ObservationAdvanced = a.CredentialObservedAt.After(accountObserved) || (state != nil && state.LastObservedAt.After(observed)) || watermarksAdvanced

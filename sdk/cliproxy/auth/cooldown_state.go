@@ -36,6 +36,7 @@ type CooldownStateRecord struct {
 	QuotaObservedAt   time.Time                `json:"quota_observed_at,omitzero"`
 	QuotaResetAt      time.Time                `json:"quota_reset_at,omitzero"`
 	QuotaResetFenceAt time.Time                `json:"quota_reset_fence_at,omitzero"`
+	FullQuotaResetAt  time.Time                `json:"full_quota_reset_at,omitzero"`
 	NonQuota          *ModelFailureObservation `json:"non_quota_failure,omitempty"`
 	// IndependentState preserves a model's own cooldown beneath an
 	// auth-level credential-quota layer so a restart cannot lose the

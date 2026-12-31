@@ -14464,3 +14464,289 @@ func TestAccountGroupStandaloneResetAcceptsSequenceWatermark(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupFullResetFencesPreviouslyUnseenModels(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 19, 0, 0, 0, time.UTC)
+	t0 := base
+	t1 := base.Add(time.Second)
+	t2 := base.Add(2 * time.Second)
+	t3 := base.Add(3 * time.Second)
+	retryHour := time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	local403 := &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden on login"}
+	policy := CredentialResultPolicy{}
+
+	t.Run("timestamp-based full reset clears unseen model on rejoining peer and preserves independent 403", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-full-reset-unseen-ts-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+
+		a := claudeLoginAuth("fr-ts-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("fr-ts-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		b3 := claudeLoginAuth("fr-ts-b3-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+
+		ResetAccountGroupCredentialQuota(a, nil, nil, 0, t2)
+		if !a.FullQuotaResetAt.Equal(t2) || !a.QuotaResetAt.Equal(t2) {
+			t.Fatalf("expected full reset watermarks at %v, got full=%v quota=%v", t2, a.FullQuotaResetAt, a.QuotaResetAt)
+		}
+
+		ApplyCredentialResult(b, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			StartedAt:       t1,
+			ObservedAt:      t1,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t1, policy)
+		ApplyCredentialResult(b, Result{
+			AuthID:     b.ID,
+			Provider:   "claude",
+			Model:      model,
+			StartedAt:  t1.Add(100 * time.Millisecond),
+			ObservedAt: t1.Add(100 * time.Millisecond),
+			Success:    false,
+			Error:      local403,
+		}, t1.Add(100*time.Millisecond), policy)
+		staleB := b.Clone()
+
+		memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(b, []*Auth{a}, t3, policy)
+		if !memberChanged || len(changedPeers) != 0 {
+			t.Fatalf("ReconcileAccountGroupQuotaCooldowns(b, [a]) = (%v, %v), want (true, [])", memberChanged, changedPeers)
+		}
+		if !b.FullQuotaResetAt.Equal(t2) {
+			t.Fatalf("b.FullQuotaResetAt = %v, want %v", b.FullQuotaResetAt, t2)
+		}
+		stB := existingModelState(b, modelKey)
+		if stB == nil || stB.Quota.Exceeded || !stB.QuotaResetFenceAt.Equal(t2) || !stB.Unavailable || stB.LastError == nil || stB.LastError.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("rejoining b did not clear quota while preserving 403 and fence: %+v", stB)
+		}
+		if stA := existingModelState(a, modelKey); stA != nil && (stA.Quota.Exceeded || stA.Unavailable) {
+			t.Fatalf("stale model quota re-cooled reset peer a: %+v", stA)
+		}
+
+		if copied := ApplyAccountGroupQuotaCooldown(staleB, []*Auth{a}, model, false, t3, policy); len(copied) != 0 {
+			t.Fatalf("ApplyAccountGroupQuotaCooldown copied stale model quota past full reset: %v", copied)
+		}
+		if stA := existingModelState(a, modelKey); stA != nil && (stA.Quota.Exceeded || stA.Unavailable) {
+			t.Fatalf("direct ApplyAccountGroupQuotaCooldown re-cooled reset peer a: %+v", stA)
+		}
+
+		ApplyCredentialResult(b3, Result{
+			AuthID:          b3.ID,
+			Provider:        "claude",
+			Model:           model,
+			StartedAt:       t3,
+			ObservedAt:      t3,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t3, policy)
+		memberChanged3, changedPeers3 := ReconcileAccountGroupQuotaCooldowns(b3, []*Auth{a}, t3, policy)
+		if !memberChanged3 || len(changedPeers3) != 1 || changedPeers3[0] != a {
+			t.Fatalf("newer b3 reconcile = (%v, %v), want (true, [a])", memberChanged3, changedPeers3)
+		}
+		if stB3 := existingModelState(b3, modelKey); stB3 == nil || !stB3.Quota.Exceeded {
+			t.Fatalf("newer post-reset model quota on b3 was cleared: %+v", stB3)
+		}
+		if stA := existingModelState(a, modelKey); stA == nil || !stA.Quota.Exceeded {
+			t.Fatalf("newer post-reset model quota on b3 did not copy onto a: %+v", stA)
+		}
+	})
+
+	t.Run("sequence-only full reset clears unseen model on rejoining peer", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-full-reset-unseen-seq-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+
+		a := claudeLoginAuth("fr-seq-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("fr-seq-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		b3 := claudeLoginAuth("fr-seq-b3-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+
+		ResetAccountGroupCredentialQuota(a, nil, nil, 2, t2)
+		if a.fullQuotaResetSeq != 2 || a.quotaResetSeq != 2 {
+			t.Fatalf("expected full reset seq 2 on a, got full=%d quota=%d", a.fullQuotaResetSeq, a.quotaResetSeq)
+		}
+
+		ApplyCredentialResult(b, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    1,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t1, policy)
+
+		memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(b, []*Auth{a}, t3, policy)
+		if !memberChanged || len(changedPeers) != 0 {
+			t.Fatalf("ReconcileAccountGroupQuotaCooldowns(b, [a]) = (%v, %v), want (true, [])", memberChanged, changedPeers)
+		}
+		if b.fullQuotaResetSeq != 2 {
+			t.Fatalf("b.fullQuotaResetSeq = %d, want 2", b.fullQuotaResetSeq)
+		}
+		if stB := existingModelState(b, modelKey); stB == nil || stB.Quota.Exceeded || stB.quotaResetSeq != 2 {
+			t.Fatalf("rejoining b did not clear seq 1 model quota with seq 2 fence: %+v", stB)
+		}
+		if stA := existingModelState(a, modelKey); stA != nil && (stA.Quota.Exceeded || stA.Unavailable) {
+			t.Fatalf("seq 1 model quota re-cooled reset peer a: %+v", stA)
+		}
+
+		ApplyCredentialResult(b3, Result{
+			AuthID:          b3.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    3,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t3, policy)
+		memberChanged3, changedPeers3 := ReconcileAccountGroupQuotaCooldowns(b3, []*Auth{a}, t3, policy)
+		if !memberChanged3 || len(changedPeers3) != 1 || changedPeers3[0] != a {
+			t.Fatalf("seq 3 reconcile = (%v, %v), want (true, [a])", memberChanged3, changedPeers3)
+		}
+		if stA := existingModelState(a, modelKey); stA == nil || !stA.Quota.Exceeded || stA.quotaRecordedSeq != 3 {
+			t.Fatalf("seq 3 model quota did not copy onto a: %+v", stA)
+		}
+	})
+
+	for _, sequenced := range []bool{false, true} {
+		name := "credential-quota verification does not fence independent model quota/timestamp"
+		if sequenced {
+			name = "credential-quota verification does not fence independent model quota/sequence"
+		}
+		t.Run(name, func(t *testing.T) {
+			accountA := uuid.NewString()
+			otherModel := "claude-verify-other-" + uuid.NewString()
+			model := "claude-verify-model-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+
+			a := claudeLoginAuth("fr-ver-a-"+uuid.NewString(), accountA, base)
+			b := claudeLoginAuth("fr-ver-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+			failCred := Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           otherModel,
+				Success:         false,
+				CredentialScope: true,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}
+			verifyCred := Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             otherModel,
+				Success:           true,
+				OperatorVerify:    true,
+				CompletedResponse: true,
+			}
+			failModel := Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}
+			if sequenced {
+				failCred.ExecutionSeq = 1
+				verifyCred.ExecutionSeq = 2
+				failModel.ExecutionSeq = 1
+			} else {
+				failCred.StartedAt = t0
+				failCred.ObservedAt = t0
+				verifyCred.StartedAt = t2
+				verifyCred.ObservedAt = t2
+				failModel.StartedAt = t1
+				failModel.ObservedAt = t1
+			}
+
+			ApplyCredentialResultToAccountGroup(a, nil, failCred, t0, policy)
+			ApplyCredentialResultToAccountGroup(a, nil, verifyCred, t2, policy)
+			if !a.FullQuotaResetAt.IsZero() || a.fullQuotaResetSeq != 0 {
+				t.Fatalf("credential verification unexpectedly set full reset watermarks: at=%v seq=%d", a.FullQuotaResetAt, a.fullQuotaResetSeq)
+			}
+
+			ApplyCredentialResult(b, failModel, t1, policy)
+			memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(b, []*Auth{a}, t3, policy)
+			if !memberChanged || len(changedPeers) != 1 || changedPeers[0] != a {
+				t.Fatalf("reconcile = (%v, %v), want (true, [a])", memberChanged, changedPeers)
+			}
+			if stB := existingModelState(b, modelKey); stB == nil || !stB.Quota.Exceeded {
+				t.Fatalf("credential verification cleared independent model quota on b: %+v", stB)
+			}
+			if stA := existingModelState(a, modelKey); stA == nil || !stA.Quota.Exceeded {
+				t.Fatalf("independent model quota on b did not copy onto a: %+v", stA)
+			}
+		})
+	}
+
+	for _, removeBeforeJoin := range []bool{false, true} {
+		name := "manager ResetQuota fences unseen model on join/peer present"
+		if removeBeforeJoin {
+			name = "manager ResetQuota fences unseen model on join/peer removed"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			accountA := uuid.NewString()
+			model := "claude-mgr-full-reset-unseen-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+
+			a := claudeLoginAuth("fr-mgr-a-"+uuid.NewString(), accountA, base)
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), a); errReg != nil {
+				t.Fatalf("Register(a): %v", errReg)
+			}
+			preResetObs := time.Now().UTC().Add(-time.Minute)
+			future := time.Now().UTC().Add(retryHour)
+			if _, _, errReset := mgr.ResetQuota(ctx, a.ID); errReset != nil {
+				t.Fatalf("ResetQuota(a): %v", errReset)
+			}
+			liveA := mustAccountGroupAuth(t, mgr, a.ID)
+			if liveA.FullQuotaResetAt.IsZero() {
+				t.Fatalf("Manager.ResetQuota did not set FullQuotaResetAt on a")
+			}
+			if removeBeforeJoin {
+				mgr.Remove(WithSkipPersist(ctx), a.ID)
+			}
+
+			b := claudeLoginAuth("fr-mgr-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+			b.Status = StatusError
+			b.Unavailable = true
+			b.NextRetryAfter = future
+			b.ModelStates = map[string]*ModelState{
+				modelKey: {
+					Status:          StatusError,
+					Unavailable:     true,
+					NextRetryAfter:  future,
+					QuotaObservedAt: preResetObs,
+					Quota: QuotaState{
+						Exceeded:      true,
+						Reason:        "quota",
+						NextRecoverAt: future,
+					},
+					LastError: quotaErr,
+				},
+			}
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), b); errReg != nil {
+				t.Fatalf("Register(b): %v", errReg)
+			}
+			liveB := mustAccountGroupAuth(t, mgr, b.ID)
+			if stB := existingModelState(liveB, modelKey); stB == nil || stB.Quota.Exceeded || stB.Unavailable {
+				t.Fatalf("joining b retained pre-reset model quota: %+v", stB)
+			}
+			if !removeBeforeJoin {
+				if stA := existingModelState(mustAccountGroupAuth(t, mgr, a.ID), modelKey); stA != nil && (stA.Quota.Exceeded || stA.Unavailable) {
+					t.Fatalf("joining b re-cooled reset peer a: %+v", stA)
+				}
+			}
+		})
+	}
+}
