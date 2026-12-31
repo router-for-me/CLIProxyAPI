@@ -1563,6 +1563,10 @@ type OpenAICompatibilityModel struct {
 	// Default false preserves max_tokens for older compatible upstreams.
 	UseMaxCompletionTokens bool `yaml:"use-max-completion-tokens,omitempty" json:"use-max-completion-tokens,omitempty"`
 
+	// NativeResponses forwards Responses requests to /responses when the client also expects Responses.
+	// Default false keeps the Chat Completions translation for compatible upstreams.
+	NativeResponses bool `yaml:"native-responses,omitempty" json:"native-responses,omitempty"`
+
 	// Thinking configures the thinking/reasoning capability for this model.
 	// If nil, the model defaults to level-based reasoning with levels ["low", "medium", "high"].
 	Thinking *registry.ThinkingSupport `yaml:"thinking,omitempty" json:"thinking,omitempty"`
@@ -1577,5 +1581,6 @@ func (m OpenAICompatibilityModel) GetMaxContextLength() int        { return m.Ma
 func (m OpenAICompatibilityModel) GetForceMapping() bool           { return m.ForceMapping }
 func (m OpenAICompatibilityModel) GetIsCompat() bool               { return m.IsCompat }
 func (m OpenAICompatibilityModel) GetUseMaxCompletionTokens() bool { return m.UseMaxCompletionTokens }
+func (m OpenAICompatibilityModel) GetNativeResponses() bool        { return m.NativeResponses }
 
 func (m OpenAICompatibilityModel) GetThinking() *registry.ThinkingSupport { return m.Thinking }
