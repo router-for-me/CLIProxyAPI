@@ -5172,8 +5172,8 @@ func TestAccountGroupModelQuotaSurvivesLaterCloudflareChallenge(t *testing.T) {
 		if stStandby.NonQuota == nil || stStandby.NonQuota.Challenge.Reason != "cloudflare challenge" {
 			t.Fatalf("expected cloudflare challenge preserved in NonQuota.Challenge, got %+v", stStandby.NonQuota)
 		}
-		if !stStandby.NextRetryAfter.After(time.Now().Add(3 * time.Minute)) {
-			t.Fatalf("expected >3m cloudflare challenge deadline retained in NextRetryAfter, got %v", stStandby.NextRetryAfter)
+		if !stStandby.NonQuota.Challenge.NextRecoverAt.After(time.Now()) {
+			t.Fatalf("expected a live cloudflare challenge deadline beneath the shared quota, got %v", stStandby.NonQuota.Challenge.NextRecoverAt)
 		}
 		return manager, pool, model
 	}
@@ -5196,6 +5196,7 @@ func TestAccountGroupModelQuotaSurvivesLaterCloudflareChallenge(t *testing.T) {
 
 	t.Run("verify on primary preserves sibling cloudflare challenge", func(t *testing.T) {
 		manager, pool, model := setup(t)
+		wantDeadline := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), model).NonQuota.Challenge.NextRecoverAt
 		manager.MarkResult(context.Background(), Result{
 			AuthID:       pool.aPrimary,
 			Provider:     "claude",
@@ -5208,8 +5209,8 @@ func TestAccountGroupModelQuotaSurvivesLaterCloudflareChallenge(t *testing.T) {
 		if stStandby == nil || !stStandby.Quota.Exceeded || stStandby.Quota.Reason != "cloudflare challenge" || stStandby.StatusMessage != "cloudflare challenge" {
 			t.Fatalf("expected sibling cloudflare challenge restored after primary verify, got %+v", stStandby)
 		}
-		if !stStandby.NextRetryAfter.After(time.Now().Add(3 * time.Minute)) {
-			t.Fatalf("expected >3m cloudflare challenge deadline restored on standby, got %v", stStandby.NextRetryAfter)
+		if !stStandby.NextRetryAfter.Equal(wantDeadline) {
+			t.Fatalf("standby retry deadline = %v, want the challenge deadline %v", stStandby.NextRetryAfter, wantDeadline)
 		}
 	})
 
