@@ -104,8 +104,10 @@ func stripModelQuota(s *ModelState, now time.Time) bool {
 		return false
 	}
 	seedModelForceCooldownDeadline(s)
+	// An indefinitely disabled state has no deadline of its own, so its NextRetryAfter belongs to the quota being stripped.
+	keepIndefiniteDisabled := s.Status == StatusDisabled && isIndefiniteDisabledModelFailure(s, s.LastError, s.StatusMessage, s.Unavailable)
 	nonQuota := s.nonQuotaCooldownUntil
-	if s.NonQuota == nil && nonQuota.IsZero() && s.LastError != nil && !isQuotaCooldownResultError(s.LastError) {
+	if !keepIndefiniteDisabled && s.NonQuota == nil && nonQuota.IsZero() && s.LastError != nil && !isQuotaCooldownResultError(s.LastError) {
 		nonQuota = s.NextRetryAfter
 	}
 	force := s.forceCooldownUntil
@@ -119,7 +121,6 @@ func stripModelQuota(s *ModelState, now time.Time) bool {
 			s.StatusMessage = cooldownReason("", f.Challenge, f.Error)
 		}
 	}
-	keepIndefiniteDisabled := s.Status == StatusDisabled && isIndefiniteDisabledModelFailure(s, s.LastError, s.StatusMessage, s.Unavailable)
 	s.forceCooldownUntil, s.quotaForceCooldownUntil = force, time.Time{}
 	applyCooldownFields(&s.Quota, QuotaState{})
 	if f := s.NonQuota; f != nil && f.Challenge.NextRecoverAt.After(now) {
