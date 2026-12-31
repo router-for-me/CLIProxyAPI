@@ -304,7 +304,7 @@ func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallba
 		}
 		return false
 	}
-	if executionSeq > 0 && sibling.quotaRecordedSeq > 0 && executionSeq <= sibling.quotaRecordedSeq {
+	if siblingRecordedSeq := authQuotaRecordedSeq(sibling, now); executionSeq > 0 && siblingRecordedSeq > 0 && executionSeq <= siblingRecordedSeq {
 		return false
 	}
 	if effectiveCredQuotaForceUntil(sibling).After(now) || sibling.quotaForceCooldownUntil.After(now) {
@@ -384,7 +384,8 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 		quotaReleased := false
 		fenceAdvanced := false
 		if shadow := state.credentialQuotaShadow; shadow != nil && shadow.Quota.Exceeded && shadow.Quota.Reason == "quota" && shadow.Quota.NextRecoverAt.After(now) {
-			if !shadow.quotaForceCooldownUntil.After(now) && !startedBeforeSiblingQuota && !(executionSeq > 0 && shadow.quotaRecordedSeq > 0 && executionSeq <= shadow.quotaRecordedSeq) {
+			shadowSeq := modelStateQuotaRecordedSeq(shadow, now)
+			if !shadow.quotaForceCooldownUntil.After(now) && !startedBeforeSiblingQuota && !(executionSeq > 0 && shadowSeq > 0 && executionSeq <= shadowSeq) {
 				if restoreModelNonQuotaAfterQuotaRelease(shadow, now) {
 					if !releaseFenceAt.IsZero() {
 						shadow.QuotaResetFenceAt = laterTime(shadow.QuotaResetFenceAt, releaseFenceAt)
@@ -486,7 +487,7 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 	if startedBeforeSiblingQuota {
 		return false
 	}
-	if executionSeq > 0 && state.quotaRecordedSeq > 0 && executionSeq <= state.quotaRecordedSeq {
+	if stateRecordedSeq := modelStateQuotaRecordedSeq(state, now); executionSeq > 0 && stateRecordedSeq > 0 && executionSeq <= stateRecordedSeq {
 		return false
 	}
 	if state.quotaForceCooldownUntil.After(now) {
@@ -750,6 +751,182 @@ func ApplyAccountGroupQuotaRelease(reporter *Auth, peers []*Auth, model string, 
 	return changed
 }
 
+func peerHasReleasableCredentialQuota(peer *Auth, result Result, modelKey string, now time.Time) bool {
+	if peer == nil || !hasActiveAuthQuotaCooldown(peer, now) {
+		return false
+	}
+	if !((result.OperatorVerify && result.CompletedResponse) || (modelKey == "" && peer.Quota.Reason == "quota" && len(peer.ModelStates) == 0)) {
+		return false
+	}
+	if effectiveCredQuotaForceUntil(peer).After(now) || peer.quotaForceCooldownUntil.After(now) {
+		return false
+	}
+	if peerRecordedSeq := authQuotaRecordedSeq(peer, now); result.ExecutionSeq > 0 && peerRecordedSeq > 0 && result.ExecutionSeq <= peerRecordedSeq {
+		return false
+	}
+	peerQuotaObserved := authQuotaObservedAt(peer, now)
+	resetFence := verificationResetFenceAt(result.ObservedAt, result.StartedAt)
+	if !result.ObservedAt.IsZero() && !peerQuotaObserved.IsZero() && !result.ObservedAt.After(peerQuotaObserved) {
+		return false
+	}
+	if !resetFence.IsZero() && !peer.QuotaResetAt.IsZero() && !resetFence.After(peer.QuotaResetAt) {
+		return false
+	}
+	if !result.StartedAt.IsZero() && !peerQuotaObserved.IsZero() && !result.StartedAt.After(peerQuotaObserved) {
+		return false
+	}
+	return true
+}
+
+func peerHasReleasableModelQuota(peer *Auth, modelKey string, executionSeq uint64, observedAt, startedAt, now time.Time) bool {
+	if peer == nil || modelKey == "" {
+		return false
+	}
+	state := existingModelState(peer, modelKey)
+	if state == nil || state.Status == StatusDisabled {
+		return false
+	}
+	peerQuotaObserved := modelStateQuotaObservedAt(state, now)
+	peerResetAt := laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)
+	if shadow := state.credentialQuotaShadow; shadow != nil {
+		peerQuotaObserved = laterTime(peerQuotaObserved, modelStateQuotaObservedAt(shadow, now))
+		peerResetAt = laterTime(peerResetAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
+	}
+	resetFence := verificationResetFenceAt(observedAt, startedAt)
+	if !observedAt.IsZero() && !peerQuotaObserved.IsZero() && !observedAt.After(peerQuotaObserved) {
+		return false
+	}
+	if !resetFence.IsZero() && !peerResetAt.IsZero() && !resetFence.After(peerResetAt) {
+		return false
+	}
+	if !startedAt.IsZero() && !peerQuotaObserved.IsZero() && !startedAt.After(peerQuotaObserved) {
+		return false
+	}
+	if state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now) {
+		if state.quotaForceCooldownUntil.After(now) {
+			return false
+		}
+		if recordedSeq := modelStateQuotaRecordedSeq(state, now); executionSeq > 0 && recordedSeq > 0 && executionSeq <= recordedSeq {
+			return false
+		}
+		return true
+	}
+	if shadow := state.credentialQuotaShadow; shadow != nil && shadow.Quota.Exceeded && shadow.Quota.Reason == "quota" && shadow.Quota.NextRecoverAt.After(now) {
+		if shadow.quotaForceCooldownUntil.After(now) {
+			return false
+		}
+		if recordedSeq := modelStateQuotaRecordedSeq(shadow, now); executionSeq > 0 && recordedSeq > 0 && executionSeq <= recordedSeq {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func hasReleasablePeerCredentialQuota(reporter *Auth, peers []*Auth, result Result, modelKey string, now time.Time) bool {
+	group := AccountGroupKey(reporter)
+	if group == "" {
+		return false
+	}
+	for _, peer := range peers {
+		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+			continue
+		}
+		if peerHasReleasableCredentialQuota(peer, result, modelKey, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReleasablePeerModelQuota(reporter *Auth, peers []*Auth, modelKey string, executionSeq uint64, observedAt, startedAt, now time.Time) bool {
+	group := AccountGroupKey(reporter)
+	if group == "" || modelKey == "" {
+		return false
+	}
+	for _, peer := range peers {
+		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+			continue
+		}
+		if peerHasReleasableModelQuota(peer, modelKey, executionSeq, observedAt, startedAt, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) hasReleasableAccountGroupPeerCredentialQuotaLocked(reporter *Auth, result Result, modelKey string, now time.Time) bool {
+	group := accountGroupKey(reporter)
+	if m == nil || group == "" {
+		return false
+	}
+	for _, peer := range m.auths {
+		if peer == nil || peer == reporter || peer.ID == reporter.ID || accountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) || m.cooldownDisabledForAuth(peer) {
+			continue
+		}
+		if peerHasReleasableCredentialQuota(peer, result, modelKey, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) hasReleasableAccountGroupPeerModelQuotaLocked(reporter *Auth, modelKey string, executionSeq uint64, observedAt, startedAt, now time.Time) bool {
+	group := accountGroupKey(reporter)
+	if m == nil || group == "" || modelKey == "" {
+		return false
+	}
+	for _, peer := range m.auths {
+		if peer == nil || peer == reporter || peer.ID == reporter.ID || accountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) || m.cooldownDisabledForAuth(peer) {
+			continue
+		}
+		if peerHasReleasableModelQuota(peer, modelKey, executionSeq, observedAt, startedAt, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func stampAccountGroupCredentialRecoveryFence(reporter *Auth, recoverySeq uint64, observedAt, startedAt time.Time) {
+	if reporter == nil {
+		return
+	}
+	if recoverySeq > reporter.quotaResetSeq {
+		reporter.quotaResetSeq = recoverySeq
+	}
+	if resetFence := verificationResetFenceAt(observedAt, startedAt); !resetFence.IsZero() {
+		reporter.QuotaResetAt = laterTime(reporter.QuotaResetAt, resetFence)
+	}
+	if !observedAt.IsZero() {
+		reporter.CredentialObservedAt = laterTime(reporter.CredentialObservedAt, observedAt)
+	}
+}
+
+func stampAccountGroupModelRecoveryFence(reporter *Auth, modelKey string, recoverySeq uint64, observedAt, startedAt, now time.Time) {
+	if reporter == nil || modelKey == "" {
+		return
+	}
+	preserveAuthOnlyRetryBeforeModelState(reporter, now)
+	promoteLegacyAuthQuotaBeforeModelState(reporter, now)
+	state := ensureModelState(reporter, modelKey)
+	if state.Status == StatusDisabled {
+		return
+	}
+	if state.Status == "" {
+		state.Status = StatusActive
+	}
+	if recoverySeq > state.quotaResetSeq {
+		state.quotaResetSeq = recoverySeq
+	}
+	if resetFence := verificationResetFenceAt(observedAt, startedAt); !resetFence.IsZero() {
+		state.QuotaResetFenceAt = laterTime(state.QuotaResetFenceAt, resetFence)
+	}
+}
+
 // ApplyCredentialResultToAccountGroup applies result to reporter using the standalone availability rules and propagates resulting quota cooldowns or verified quota releases to eligible peers in the same account group.
 func ApplyCredentialResultToAccountGroup(reporter *Auth, peers []*Auth, result Result, now time.Time, policy CredentialResultPolicy) (credentialScope bool, changedPeers []*Auth) {
 	if reporter == nil || now.IsZero() {
@@ -760,12 +937,47 @@ func ApplyCredentialResultToAccountGroup(reporter *Auth, peers []*Auth, result R
 	if effect.stale {
 		return effect.credentialScope, nil
 	}
+	if result.Success && !result.SkipQuotaObservation && !effect.retainedCooldown &&
+		!policy.DisableCooling && !isAuthDisabled(reporter) && !hasUnauthorizedAuthFailure(reporter) && AccountGroupKey(reporter) != "" {
+		if !effect.releasedCredentialQuota && !hasActiveAuthQuotaCooldown(reporter, now) &&
+			hasReleasablePeerCredentialQuota(reporter, peers, result, modelKey, now) {
+			stampAccountGroupCredentialRecoveryFence(reporter, result.ExecutionSeq, result.ObservedAt, result.StartedAt)
+			effect.releasedCredentialQuota = true
+		}
+		if modelKey != "" && !effect.releasedModelQuota && !hasActiveAuthQuotaCooldown(reporter, now) {
+			existing := existingModelState(reporter, modelKey)
+			if (existing == nil || existing.Status != StatusDisabled) && !modelStateHasActiveModelQuota(existing, now) &&
+				hasReleasablePeerModelQuota(reporter, peers, modelKey, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now) {
+				stampAccountGroupModelRecoveryFence(reporter, modelKey, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now)
+				effect.releasedModelQuota = true
+			}
+		}
+	}
 	if !result.Success && isQuotaCooldownResultError(result.Error) {
 		changedPeers = ApplyAccountGroupQuotaCooldown(reporter, peers, modelKey, effect.credentialScope, now, policy)
-	} else if effect.releasedCredentialQuota {
-		changedPeers = ApplyAccountGroupQuotaRelease(reporter, peers, modelKey, true, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now, policy)
-	} else if effect.releasedModelQuota && modelKey != "" {
-		changedPeers = ApplyAccountGroupQuotaRelease(reporter, peers, modelKey, false, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now, policy)
+	} else {
+		var seen map[*Auth]struct{}
+		appendUnique := func(updated []*Auth) {
+			for _, peer := range updated {
+				if peer == nil {
+					continue
+				}
+				if seen == nil {
+					seen = make(map[*Auth]struct{})
+				}
+				if _, ok := seen[peer]; ok {
+					continue
+				}
+				seen[peer] = struct{}{}
+				changedPeers = append(changedPeers, peer)
+			}
+		}
+		if effect.releasedCredentialQuota {
+			appendUnique(ApplyAccountGroupQuotaRelease(reporter, peers, modelKey, true, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now, policy))
+		}
+		if effect.releasedModelQuota && modelKey != "" {
+			appendUnique(ApplyAccountGroupQuotaRelease(reporter, peers, modelKey, false, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now, policy))
+		}
 	}
 	return effect.credentialScope, changedPeers
 }

@@ -2529,6 +2529,26 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		releasedCredentialQuota, releasedModelQuota, appliedVerification = effect.releasedCredentialQuota, effect.releasedModelQuota, effect.appliedVerification
 		recheckRefresh = effect.recheckRefresh
 		result.CredentialScope = effect.credentialScope
+		if result.Success && !result.SkipQuotaObservation && !effect.retainedCooldown &&
+			!isAuthDisabled(auth) && !hasUnauthorizedAuthFailure(auth) && !policy.DisableCooling && accountGroupKey(auth) != "" {
+			recoverySeq := result.ExecutionSeq
+			if recoverySeq == 0 {
+				recoverySeq = m.currentExecutionSeq()
+			}
+			if !releasedCredentialQuota && !hasActiveAuthQuotaCooldown(auth, now) &&
+				m.hasReleasableAccountGroupPeerCredentialQuotaLocked(auth, result, modelKey, now) {
+				stampAccountGroupCredentialRecoveryFence(auth, recoverySeq, result.ObservedAt, result.StartedAt)
+				releasedCredentialQuota = true
+			}
+			if modelKey != "" && !releasedModelQuota && !hasActiveAuthQuotaCooldown(auth, now) {
+				existing := existingModelState(auth, modelKey)
+				if (existing == nil || existing.Status != StatusDisabled) && !modelStateHasActiveModelQuota(existing, now) &&
+					m.hasReleasableAccountGroupPeerModelQuotaLocked(auth, modelKey, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now) {
+					stampAccountGroupModelRecoveryFence(auth, modelKey, recoverySeq, result.ObservedAt, result.StartedAt, now)
+					releasedModelQuota = true
+				}
+			}
+		}
 		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)
 		}
@@ -2604,6 +2624,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 
 type credentialResultEffect struct {
 	stale                       bool
+	retainedCooldown            bool
 	recheckRefresh              bool
 	scheduleUnauthorizedRefresh bool
 	terminalAntigravityGrant    bool
@@ -2951,6 +2972,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 	retainCredentialQuota := !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
 		((auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) || (AccountGroupKey(auth) != "" && hasActiveAuthQuotaCooldown(auth, now))) &&
 		auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
+	effect.retainedCooldown = retainModelCooldown || retainAuthCooldown || retainCredentialRetry || retainCredentialQuota
 
 	isDisabled := auth.Disabled || auth.Status == StatusDisabled
 	if result.Success {

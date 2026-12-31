@@ -5870,3 +5870,244 @@ func TestAccountGroupCredentialQuotaPreservesDisabledModelState(t *testing.T) {
 		t.Fatalf("enabled model after OperatorVerify = (blocked=%v, reason=%v, next=%v), want (false, none, zero)", blocked, reason, next)
 	}
 }
+
+func TestAccountGroupRecoveryBeforeQuotaPropagationCompletes(t *testing.T) {
+	model := "claude-account-group-pre-prop-" + uuid.NewString()
+	base := time.Date(2026, time.January, 3, 12, 0, 0, 0, time.UTC)
+	t0 := base
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	t4 := base.Add(40 * time.Second)
+	t5 := base.Add(50 * time.Second)
+	retryAfter := 5 * time.Minute
+
+	newPair := func() (*Auth, *Auth) {
+		accountID := uuid.NewString()
+		orgID := uuid.NewString()
+		a := claudeLoginAuth("pre-prop-a", accountID, base)
+		b := claudeLoginAuth("pre-prop-b", accountID, base.Add(time.Minute))
+		a.Metadata["organization_uuid"] = orgID
+		b.Metadata["organization_uuid"] = orgID
+		return a, b
+	}
+
+	t.Run("standalone credential quota recovery before propagation", func(t *testing.T) {
+		a, b := newPair()
+		ApplyCredentialResultToAccountGroup(a, nil, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			StartedAt:       t0,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account limit"},
+		}, t1, CredentialResultPolicy{})
+		staleA := a.Clone()
+
+		// Non-verify success on clean B must not release A's credential quota or stamp a credential reset fence.
+		_, nonVerifyReleased := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:            b.ID,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			OperatorVerify:    false,
+			CompletedResponse: true,
+			StartedAt:         t2,
+			ObservedAt:        t3,
+		}, t3, CredentialResultPolicy{})
+		if len(nonVerifyReleased) != 0 || !a.Quota.Exceeded || !b.QuotaResetAt.IsZero() {
+			t.Fatalf("non-verify success unexpectedly released credential quota: released=%v aQuota=%+v bReset=%v", nonVerifyReleased, a.Quota, b.QuotaResetAt)
+		}
+
+		// Pre-429 verify on clean B must not release A or block subsequent propagation.
+		_, staleReleased := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:            b.ID,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+			StartedAt:         t0,
+			ObservedAt:        t4,
+		}, t4, CredentialResultPolicy{})
+		if len(staleReleased) != 0 || !a.Quota.Exceeded || !b.QuotaResetAt.IsZero() {
+			t.Fatalf("pre-429 verify unexpectedly released credential quota: released=%v aQuota=%+v bReset=%v", staleReleased, a.Quota, b.QuotaResetAt)
+		}
+		if probe := b.Clone(); len(ApplyAccountGroupQuotaCooldown(staleA, []*Auth{probe}, model, true, t4, CredentialResultPolicy{})) != 1 || !probe.Quota.Exceeded {
+			t.Fatalf("rejected pre-429 verify should not block propagation onto clean probe: %+v", probe.Quota)
+		}
+
+		// Post-429 OperatorVerify on clean B releases A, stamps B's fence, and blocks stale propagation.
+		_, released := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:            b.ID,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+			StartedAt:         t2,
+			ObservedAt:        t5,
+		}, t5, CredentialResultPolicy{})
+		if len(released) != 1 || released[0] != a {
+			t.Fatalf("post-429 credential verify released = %v, want [a]", released)
+		}
+		if a.Quota.Exceeded || !b.QuotaResetAt.Equal(t2) || !b.CredentialObservedAt.Equal(t5) {
+			t.Fatalf("unexpected post-verify state: aQuota=%+v bReset=%v bObs=%v", a.Quota, b.QuotaResetAt, b.CredentialObservedAt)
+		}
+		if recooled := ApplyAccountGroupQuotaCooldown(staleA, []*Auth{b}, model, true, t5, CredentialResultPolicy{}); len(recooled) != 0 || b.Quota.Exceeded {
+			t.Fatalf("stale credential quota propagated onto verified B: recooled=%v bQuota=%+v", recooled, b.Quota)
+		}
+	})
+
+	t.Run("standalone model quota recovery before propagation", func(t *testing.T) {
+		a, b := newPair()
+		ApplyCredentialResultToAccountGroup(a, nil, Result{
+			AuthID:     a.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    false,
+			RetryAfter: &retryAfter,
+			StartedAt:  t0,
+			ObservedAt: t1,
+			Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model limit"},
+		}, t1, CredentialResultPolicy{})
+		staleA := a.Clone()
+
+		// Pre-429 success on clean B must not release A's model quota or stamp B's fence.
+		_, staleReleased := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:     b.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    true,
+			StartedAt:  t0,
+			ObservedAt: t3,
+		}, t3, CredentialResultPolicy{})
+		if stA := existingModelState(a, model); len(staleReleased) != 0 || stA == nil || !stA.Quota.Exceeded {
+			t.Fatalf("pre-429 model success unexpectedly released A: released=%v stA=%+v", staleReleased, stA)
+		}
+		if stB := existingModelState(b, model); stB != nil && !stB.QuotaResetFenceAt.IsZero() {
+			t.Fatalf("pre-429 model success unexpectedly stamped B fence: %+v", stB)
+		}
+
+		// Post-429 recovery on clean B releases A's model quota and fences delayed stale propagation.
+		_, released := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:     b.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    true,
+			StartedAt:  t2,
+			ObservedAt: t4,
+		}, t4, CredentialResultPolicy{})
+		if len(released) != 1 || released[0] != a {
+			t.Fatalf("post-429 model recovery released = %v, want [a]", released)
+		}
+		stA := existingModelState(a, model)
+		stB := existingModelState(b, model)
+		if stA == nil || stA.Quota.Exceeded || stB == nil || !stB.QuotaResetFenceAt.Equal(t2) {
+			t.Fatalf("unexpected post-recovery model states: stA=%+v stB=%+v", stA, stB)
+		}
+		if recooled := ApplyAccountGroupQuotaCooldown(staleA, []*Auth{b}, model, false, t4, CredentialResultPolicy{}); len(recooled) != 0 {
+			t.Fatalf("stale model quota propagated onto recovered B: %v", recooled)
+		}
+		if stB = existingModelState(b, model); stB != nil && stB.Quota.Exceeded {
+			t.Fatalf("B model quota set by stale propagation: %+v", stB)
+		}
+	})
+
+	t.Run("manager credential quota recovery before propagation", func(t *testing.T) {
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		now := time.Now()
+		quotaSeq := manager.NextExecutionSeq()
+
+		manager.mu.Lock()
+		a := manager.auths[pool.aPrimary]
+		applyCredentialResult(context.Background(), a, Result{
+			AuthID:          pool.aPrimary,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    quotaSeq,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account limit"},
+		}, canonicalModelKey(model), now, nil, CredentialResultPolicy{}, false, func() uint64 { return quotaSeq })
+		staleA := a.Clone()
+		manager.mu.Unlock()
+
+		verifySeq := manager.NextExecutionSeq()
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aStandby,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      verifySeq,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		afterA := mustAccountGroupAuth(t, manager, pool.aPrimary)
+		afterB := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if afterA.Quota.Exceeded {
+			t.Fatalf("expected primary credential quota cleared before propagation, got %+v", afterA.Quota)
+		}
+		if afterB.quotaResetSeq != verifySeq {
+			t.Fatalf("expected standby quotaResetSeq=%d, got %d", verifySeq, afterB.quotaResetSeq)
+		}
+
+		manager.coolAccountGroupSiblings(context.Background(), staleA, canonicalModelKey(model), model, true)
+		finalB := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if finalB.Quota.Exceeded {
+			t.Fatalf("delayed stale credential propagation cooled verified standby: %+v", finalB.Quota)
+		}
+	})
+
+	t.Run("manager model quota recovery before propagation", func(t *testing.T) {
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		now := time.Now()
+		quotaSeq := manager.NextExecutionSeq()
+		modelKey := canonicalModelKey(model)
+
+		manager.mu.Lock()
+		a := manager.auths[pool.aPrimary]
+		applyCredentialResult(context.Background(), a, Result{
+			AuthID:       pool.aPrimary,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: quotaSeq,
+			Success:      false,
+			RetryAfter:   &retryAfter,
+			Error:        &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model limit"},
+		}, modelKey, now, nil, CredentialResultPolicy{}, false, func() uint64 { return quotaSeq })
+		staleA := a.Clone()
+		manager.mu.Unlock()
+
+		verifySeq := manager.NextExecutionSeq()
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aStandby,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      verifySeq,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		afterA := mustAccountGroupAuth(t, manager, pool.aPrimary)
+		afterB := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if stA := existingModelState(afterA, modelKey); stA != nil && stA.Quota.Exceeded {
+			t.Fatalf("expected primary model quota cleared before propagation, got %+v", stA)
+		}
+		if stB := existingModelState(afterB, modelKey); stB == nil || stB.quotaResetSeq != verifySeq {
+			t.Fatalf("expected standby model quotaResetSeq=%d, got %+v", verifySeq, stB)
+		}
+
+		manager.coolAccountGroupSiblings(context.Background(), staleA, modelKey, model, false)
+		finalB := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if stB := existingModelState(finalB, modelKey); stB != nil && stB.Quota.Exceeded {
+			t.Fatalf("delayed stale model propagation cooled verified standby: %+v", stB)
+		}
+	})
+}
