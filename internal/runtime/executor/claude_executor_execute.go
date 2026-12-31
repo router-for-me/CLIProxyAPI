@@ -527,6 +527,17 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
 		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	}
+	if claudeCompactionSummaryFromContext(ctx) {
+		if _, errSummary := validateClaudeCompactionSummary(out); errSummary != nil {
+			helps.RecordAPIResponseError(ctx, e.cfg, errSummary)
+			if upstreamStream {
+				streamUsage.PublishFailure(ctx, reporter, errSummary)
+			} else {
+				reporter.PublishFailureWithDetail(ctx, helps.ParseClaudeUsage(data), errSummary)
+			}
+			return cliproxyexecutor.Response{}, errSummary
+		}
+	}
 	if upstreamStream {
 		streamUsage.Publish(ctx, reporter)
 	} else {

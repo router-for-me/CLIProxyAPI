@@ -74,9 +74,9 @@ func (e *ClaudeExecutor) executeClaudeCompaction(ctx context.Context, auth *clip
 	if errSummary != nil {
 		return resp, errSummary
 	}
-	summaryText, errExtract := helps.ExtractAntigravitySummaryText(summaryResp.Payload)
+	summaryText, errExtract := validateClaudeCompactionSummary(summaryResp.Payload)
 	if errExtract != nil {
-		return resp, fmt.Errorf("extract summary: %w", errExtract)
+		return resp, errExtract
 	}
 	capsule, sealedResponseID, sealedItemID, errSeal := helps.SealResponsesCompactionSummary(ctx, "claude", req.Model, baseModel, opts, summaryText)
 	if errSeal != nil {
@@ -92,6 +92,33 @@ func (e *ClaudeExecutor) executeClaudeCompaction(ctx context.Context, auth *clip
 		Payload: respDoc.Bytes(),
 		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
 	}, nil
+}
+
+func validateClaudeCompactionSummary(payload []byte) (string, error) {
+	fail := func(msg string) (string, error) {
+		return "", statusErr{code: http.StatusBadGateway, msg: msg, requestScoped: true, requestStop: true}
+	}
+	// Some compatible providers omit stop_reason; preserve support for those responses.
+	stopResult := ojson.GetBytesNoCopy(payload, "stop_reason")
+	stop := stopResult.String()
+	if stopResult.Exists() && stopResult.Type != ojson.Null && stop != "end_turn" && stop != "stop_sequence" {
+		return fail(fmt.Sprintf("claude compaction summary stopped with %q", stop))
+	}
+	for _, block := range ojson.GetBytesNoCopy(payload, "content").Array() {
+		switch block.Get("type").String() {
+		case "text", "thinking", "redacted_thinking":
+		default:
+			return fail("claude compaction returned a non-summary content block")
+		}
+	}
+	summary, errExtract := helps.ExtractAntigravitySummaryText(payload)
+	if errExtract != nil {
+		return fail(fmt.Errorf("extract summary: %w", errExtract).Error())
+	}
+	if strings.TrimSpace(summary) == "" {
+		return fail("claude compaction summary is empty")
+	}
+	return summary, nil
 }
 
 func (e *ClaudeExecutor) executeClaudeCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
