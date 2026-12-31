@@ -9820,3 +9820,113 @@ func TestAccountGroupSequenceOnlyRecoveryFenceReportsChangedPeers(t *testing.T) 
 		})
 	}
 }
+
+func TestAccountGroupAuthOnlyCloudflareChallengeNotSharedAsQuotaDuration(t *testing.T) {
+	retryOneMinute := time.Minute
+	policy := CredentialResultPolicy{}
+
+	t.Run("manager MarkResult auth-only 429 on challenge-blocked reporter shares only quota window", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-cf-auth-only-mgr-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		for range 9 {
+			manager.MarkResult(ctx, Result{
+				AuthID:       pool.aPrimary,
+				Provider:     "claude",
+				ExecutionSeq: manager.NextExecutionSeq(),
+				Success:      false,
+				Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "cf-mitigated: challenge"},
+			})
+		}
+		now := time.Now()
+		cfBefore := mustAccountGroupAuth(t, manager, pool.aPrimary)
+		if len(cfBefore.ModelStates) != 0 || !cfBefore.Quota.Exceeded || cfBefore.Quota.Reason != "cloudflare challenge" || !cfBefore.Quota.NextRecoverAt.After(now.Add(3*time.Minute)) {
+			t.Fatalf("expected >3m auth-only cloudflare challenge cooldown on reporter, got models=%d quota=%+v", len(cfBefore.ModelStates), cfBefore.Quota)
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          pool.aPrimary,
+			Provider:        "claude",
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryOneMinute,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account quota"},
+		})
+
+		now = time.Now()
+		gotA := mustAccountGroupAuth(t, manager, pool.aPrimary)
+		if !gotA.Quota.Exceeded || gotA.Quota.Reason != "credential_quota" || !gotA.Quota.NextRecoverAt.Before(now.Add(2*time.Minute)) {
+			t.Fatalf("reporter auth quota absorbed challenge duration: %+v", gotA.Quota)
+		}
+		if !gotA.NextRetryAfter.After(now.Add(3*time.Minute)) || !gotA.nonQuotaCooldownUntil.After(now.Add(3*time.Minute)) || !gotA.credentialRetryAfter.After(now.Add(3*time.Minute)) {
+			t.Fatalf("reporter lost longer challenge deadline: nextRetry=%v nonQuota=%v credRetry=%v", gotA.NextRetryAfter, gotA.nonQuotaCooldownUntil, gotA.credentialRetryAfter)
+		}
+
+		gotB := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if !gotB.Quota.Exceeded || gotB.Quota.Reason != "credential_quota" || !gotB.Quota.NextRecoverAt.Before(now.Add(2*time.Minute)) || !gotB.NextRetryAfter.Before(now.Add(2*time.Minute)) {
+			t.Fatalf("sibling cooled beyond genuine 1m quota window: quota=%+v nextRetry=%v", gotB.Quota, gotB.NextRetryAfter)
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:            pool.aStandby,
+			Provider:          "claude",
+			ExecutionSeq:      manager.NextExecutionSeq(),
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		now = time.Now()
+		bAfter := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if bAfter.Unavailable || bAfter.Quota.Exceeded {
+			t.Fatalf("sibling did not recover after operator verify: unavail=%v quota=%+v", bAfter.Unavailable, bAfter.Quota)
+		}
+		aAfter := mustAccountGroupAuth(t, manager, pool.aPrimary)
+		if aAfter.Quota.Exceeded || !aAfter.Unavailable || !aAfter.NextRetryAfter.After(now.Add(3*time.Minute)) || aAfter.LastError == nil || aAfter.LastError.Message != "cf-mitigated: challenge" {
+			t.Fatalf("reporter did not clear quota while keeping challenge block: unavail=%v quota=%+v nextRetry=%v err=%+v", aAfter.Unavailable, aAfter.Quota, aAfter.NextRetryAfter, aAfter.LastError)
+		}
+	})
+
+	t.Run("standalone ApplyCredentialResultToAccountGroup shares only quota window", func(t *testing.T) {
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		now := time.Now()
+		a := claudeLoginAuth("cf-auth-only-a-"+uuid.NewString(), accountUUID, now.Add(-time.Hour))
+		b := claudeLoginAuth("cf-auth-only-b-"+uuid.NewString(), accountUUID, now.Add(-30*time.Minute))
+		a.Metadata["organization_uuid"] = orgUUID
+		b.Metadata["organization_uuid"] = orgUUID
+
+		for range 9 {
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:   a.ID,
+				Provider: "claude",
+				Success:  false,
+				Error:    &Error{HTTPStatus: http.StatusForbidden, Message: "cf-mitigated: challenge"},
+			}, now, policy)
+		}
+		if len(a.ModelStates) != 0 || !a.Quota.Exceeded || a.Quota.Reason != "cloudflare challenge" || !a.Quota.NextRecoverAt.After(now.Add(3*time.Minute)) {
+			t.Fatalf("expected >3m auth-only cloudflare challenge cooldown on a, got models=%d quota=%+v", len(a.ModelStates), a.Quota)
+		}
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryOneMinute,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account quota"},
+		}, now, policy)
+
+		if !a.Quota.Exceeded || a.Quota.Reason != "credential_quota" || !a.Quota.NextRecoverAt.Before(now.Add(2*time.Minute)) {
+			t.Fatalf("standalone reporter quota absorbed challenge duration: %+v", a.Quota)
+		}
+		if !a.NextRetryAfter.After(now.Add(3*time.Minute)) || !a.nonQuotaCooldownUntil.After(now.Add(3*time.Minute)) || !a.credentialRetryAfter.After(now.Add(3*time.Minute)) {
+			t.Fatalf("standalone reporter lost longer challenge deadline: nextRetry=%v nonQuota=%v credRetry=%v", a.NextRetryAfter, a.nonQuotaCooldownUntil, a.credentialRetryAfter)
+		}
+		if !b.Quota.Exceeded || b.Quota.Reason != "credential_quota" || !b.Quota.NextRecoverAt.Before(now.Add(2*time.Minute)) || !b.NextRetryAfter.Before(now.Add(2*time.Minute)) {
+			t.Fatalf("standalone sibling cooled beyond genuine 1m quota window: quota=%+v nextRetry=%v", b.Quota, b.NextRetryAfter)
+		}
+	})
+}
