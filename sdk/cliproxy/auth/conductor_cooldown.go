@@ -3297,6 +3297,10 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				var ownModelNonQuotaDeadline time.Time
 				isForceResult := isForceCooldownError(result.Error)
 				appliedCredQuotaWrap := false
+				if !result.CredentialScope && isQuotaCooldownResultError(result.Error) &&
+					state.Quota.Reason == "cloudflare challenge" && state.Quota.NextRecoverAt.After(now) {
+					preserveModelNonQuotaBeforeQuotaOverlay(state, now)
+				}
 				if result.Error != nil {
 					state.LastError = cloneError(result.Error)
 					recordAntigravityCreditsRetryHint(state.LastError, result)
@@ -3392,13 +3396,21 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 							state.NextRetryAfter = next
 						}
 					case 429:
-						prevStateQuotaActive := state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now)
-						prevStateRecoverAt := state.Quota.NextRecoverAt
-						prevStateCooldownSignals := maps.Clone(state.Quota.cooldownSignals)
+						prevWasChallenge := state.Quota.Reason == "cloudflare challenge"
+						prevStateQuotaActive := state.Quota.Exceeded && !prevWasChallenge && state.Quota.NextRecoverAt.After(now)
+						var prevStateRecoverAt time.Time
+						var prevStateCooldownSignals map[string]string
+						if prevStateQuotaActive {
+							prevStateRecoverAt = state.Quota.NextRecoverAt
+							prevStateCooldownSignals = maps.Clone(state.Quota.cooldownSignals)
+						}
 						var next time.Time
 						var credentialNext time.Time
 						keptPriorStateQuota := false
-						backoffLevel := state.Quota.BackoffLevel
+						backoffLevel := 0
+						if !prevWasChallenge {
+							backoffLevel = state.Quota.BackoffLevel
+						}
 						if result.CredentialScope {
 							backoffLevel = 0
 							if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" {
@@ -3412,6 +3424,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 								next, _ = QuotaRecoveryWindow(QuotaState{BackoffLevel: backoffLevel}, now, result.RetryAfter)
 							} else {
 								quotaForFailure := state.Quota
+								if prevWasChallenge {
+									quotaForFailure = QuotaState{}
+								}
 								if result.CredentialScope {
 									if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" {
 										quotaForFailure = auth.Quota
@@ -3460,6 +3475,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 							}
 						}
 						state.NextRetryAfter = next
+						if state.nonQuotaCooldownUntil.After(state.NextRetryAfter) {
+							state.NextRetryAfter = state.nonQuotaCooldownUntil
+						}
+						if state.NonQuota != nil && state.NonQuota.Challenge.NextRecoverAt.After(state.NextRetryAfter) {
+							state.NextRetryAfter = state.NonQuota.Challenge.NextRecoverAt
+						}
 						applyCooldownFields(&state.Quota, QuotaState{
 							Exceeded:        true,
 							Reason:          "quota",
@@ -4735,7 +4756,7 @@ func propagateCredentialQuotaToModelStatesLocked(auth *Auth, exclude *ModelState
 		if prevAuthCredActive && prevAuthCredRecoverAt.After(otherQuotaNext) {
 			otherQuotaNext = prevAuthCredRecoverAt
 		}
-		if otherState.Quota.Exceeded && otherState.Quota.NextRecoverAt.After(otherQuotaNext) {
+		if otherState.Quota.Exceeded && otherState.Quota.Reason != "cloudflare challenge" && otherState.Quota.NextRecoverAt.After(otherQuotaNext) {
 			otherQuotaNext = otherState.Quota.NextRecoverAt
 			otherSignals = maps.Clone(otherState.Quota.cooldownSignals)
 		}

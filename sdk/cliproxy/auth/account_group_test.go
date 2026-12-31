@@ -8436,3 +8436,149 @@ func TestAccountGroupIndependentModelExpiryDoesNotAdvanceQuotaFence(t *testing.T
 		}
 	})
 }
+
+func TestAccountGroupReporterCloudflareChallengeNotSharedAsQuotaDuration(t *testing.T) {
+	retryOneMinute := time.Minute
+
+	t.Run("manager model-scoped 429 on challenge-blocked reporter shares only quota window", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-cf-reporter-model-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		for range 9 {
+			manager.MarkResult(ctx, Result{
+				AuthID:       pool.aPrimary,
+				Provider:     "claude",
+				Model:        model,
+				ExecutionSeq: manager.NextExecutionSeq(),
+				Success:      false,
+				Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "cf-mitigated: challenge"},
+			})
+		}
+		cfBefore := existingModelState(mustAccountGroupAuth(t, manager, pool.aPrimary), modelKey)
+		if cfBefore == nil || !cfBefore.Quota.Exceeded || cfBefore.Quota.Reason != "cloudflare challenge" || !cfBefore.Quota.NextRecoverAt.After(time.Now().Add(3*time.Minute)) {
+			t.Fatalf("expected >3m cloudflare challenge cooldown on reporter, got %+v", cfBefore)
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          pool.aPrimary,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryOneMinute,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model quota"},
+		})
+
+		now := time.Now()
+		stA := existingModelState(mustAccountGroupAuth(t, manager, pool.aPrimary), modelKey)
+		if stA == nil || !stA.Quota.Exceeded || stA.Quota.Reason != "quota" || !stA.Quota.NextRecoverAt.Before(now.Add(2*time.Minute)) {
+			t.Fatalf("reporter quota state absorbed challenge duration: %+v", stA)
+		}
+		if !stA.NextRetryAfter.After(now.Add(3 * time.Minute)) {
+			t.Fatalf("reporter lost longer challenge retry deadline: %+v", stA)
+		}
+		if stA.NonQuota == nil || stA.NonQuota.Challenge.Reason != "cloudflare challenge" || !stA.NonQuota.Challenge.NextRecoverAt.After(now.Add(3*time.Minute)) {
+			t.Fatalf("reporter did not retain challenge in NonQuota: %+v", stA.NonQuota)
+		}
+
+		stB := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
+		if stB == nil || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" ||
+			!stB.Quota.NextRecoverAt.Before(now.Add(2*time.Minute)) || !stB.NextRetryAfter.Before(now.Add(2*time.Minute)) {
+			t.Fatalf("healthy sibling inherited challenge duration: %+v", stB)
+		}
+	})
+
+	t.Run("standalone ApplyCredentialResultToAccountGroup separates challenge from shared model quota", func(t *testing.T) {
+		base := time.Date(2026, time.January, 13, 12, 0, 0, 0, time.UTC)
+		t0 := base
+		t1 := base.Add(5 * time.Second)
+		wantQuotaUntil := t1.Add(retryOneMinute)
+		model := "claude-cf-reporter-standalone-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		accountID := uuid.NewString()
+		orgID := uuid.NewString()
+		a := claudeLoginAuth("cf-standalone-a-"+uuid.NewString(), accountID, base)
+		b := claudeLoginAuth("cf-standalone-b-"+uuid.NewString(), accountID, base.Add(time.Minute))
+		a.Metadata["organization_uuid"] = orgID
+		b.Metadata["organization_uuid"] = orgID
+
+		for range 9 {
+			ApplyCredentialResultToAccountGroup(a, nil, Result{
+				AuthID:   a.ID,
+				Provider: "claude",
+				Model:    model,
+				Success:  false,
+				Error:    &Error{HTTPStatus: http.StatusForbidden, Message: "cf-mitigated: challenge"},
+			}, t0, CredentialResultPolicy{})
+		}
+		cfBefore := existingModelState(a, modelKey)
+		if cfBefore == nil || !cfBefore.Quota.Exceeded || cfBefore.Quota.Reason != "cloudflare challenge" || !cfBefore.Quota.NextRecoverAt.After(t0.Add(3*time.Minute)) {
+			t.Fatalf("expected >3m cloudflare challenge cooldown on a, got %+v", cfBefore)
+		}
+		challengeUntil := cfBefore.Quota.NextRecoverAt
+
+		_, changed := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryOneMinute,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model quota"},
+		}, t1, CredentialResultPolicy{})
+		stA := existingModelState(a, modelKey)
+		if stA == nil || !stA.Quota.NextRecoverAt.Equal(wantQuotaUntil) || !stA.NextRetryAfter.Equal(challengeUntil) {
+			t.Fatalf("reporter state = %+v, want quotaUntil=%v retryAfter=%v", stA, wantQuotaUntil, challengeUntil)
+		}
+		stB := existingModelState(b, modelKey)
+		if len(changed) != 1 || changed[0] != b || stB == nil || !stB.Quota.NextRecoverAt.Equal(wantQuotaUntil) || !stB.NextRetryAfter.Equal(wantQuotaUntil) {
+			t.Fatalf("sibling state = (changed=%v state=%+v), want [b] with deadline %v", changed, stB, wantQuotaUntil)
+		}
+	})
+
+	t.Run("manager credential-scoped 429 on challenge-blocked reporter shares only quota window", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-cf-reporter-cred-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		for range 9 {
+			manager.MarkResult(ctx, Result{
+				AuthID:       pool.aPrimary,
+				Provider:     "claude",
+				Model:        model,
+				ExecutionSeq: manager.NextExecutionSeq(),
+				Success:      false,
+				Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "cf-mitigated: challenge"},
+			})
+		}
+		cfBefore := existingModelState(mustAccountGroupAuth(t, manager, pool.aPrimary), modelKey)
+		if cfBefore == nil || !cfBefore.Quota.Exceeded || cfBefore.Quota.Reason != "cloudflare challenge" || !cfBefore.Quota.NextRecoverAt.After(time.Now().Add(3*time.Minute)) {
+			t.Fatalf("expected >3m cloudflare challenge cooldown on reporter, got %+v", cfBefore)
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          pool.aPrimary,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryOneMinute,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account quota"},
+		})
+
+		now := time.Now()
+		gotB := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if !gotB.Quota.Exceeded || gotB.Quota.Reason != "credential_quota" || !gotB.Quota.NextRecoverAt.Before(now.Add(2*time.Minute)) {
+			t.Fatalf("healthy sibling inherited challenge duration in credential quota: %+v", gotB.Quota)
+		}
+		stA := existingModelState(mustAccountGroupAuth(t, manager, pool.aPrimary), modelKey)
+		if stA == nil || !stA.NextRetryAfter.After(now.Add(3*time.Minute)) {
+			t.Fatalf("reporter lost longer challenge retry deadline: %+v", stA)
+		}
+	})
+}
