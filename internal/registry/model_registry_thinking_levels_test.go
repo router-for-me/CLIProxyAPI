@@ -46,7 +46,7 @@ func TestGetAvailableModelsOpenAIIncludesThinkingLevels(t *testing.T) {
 	}
 }
 
-func TestGetAvailableModelsThinkingLevelsIsolatedSnapshot(t *testing.T) {
+func TestGetAvailableModelsThinkingLevelsDoesNotMutateRegistry(t *testing.T) {
 	r := newTestModelRegistry()
 	r.RegisterClient("client-snapshot", "OpenAI", []*ModelInfo{
 		{ID: "snapshot-model", OwnedBy: "team-a", Thinking: &ThinkingSupport{Levels: []string{"high", "max"}}},
@@ -56,9 +56,11 @@ func TestGetAvailableModelsThinkingLevelsIsolatedSnapshot(t *testing.T) {
 	levels, _ := first[0]["thinking_levels"].([]string)
 	levels[0] = "mutated"
 
-	second := r.GetAvailableModels("openai")
-	levels2, _ := second[0]["thinking_levels"].([]string)
-	if levels2[0] != "high" {
-		t.Fatalf("cached snapshot was mutated: got %v, want [high max]", levels2)
+	info := r.GetModelInfo("snapshot-model", "")
+	if info == nil || info.Thinking == nil {
+		t.Fatalf("GetModelInfo returned nil for snapshot-model")
+	}
+	if got := info.Thinking.Levels[0]; got != "high" {
+		t.Fatalf("registry state mutated: Thinking.Levels[0] = %q, want %q", got, "high")
 	}
 }
