@@ -187,8 +187,7 @@ type Auth struct {
 	// verify release, Devin early restoration, or expired credential_quota).
 	// Late quota/rate-limit failures stamped at or below it must not re-cool.
 	quotaResetSeq uint64 `json:"-"`
-	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
-	// when an auth-level non-quota cooldown expired and was cleared. Late
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured when an auth-level non-quota cooldown expired and was cleared. Late
 	// non-token-rejection failures stamped at or below it must not re-cool.
 	cooldownExpiredSeq           uint64    `json:"-"`
 	forceCooldownUntil           time.Time `json:"-"`
@@ -477,6 +476,8 @@ type ModelState struct {
 	// when this model's quota was reset or restored. Late quota/rate-limit
 	// failures stamped at or below it must not re-cool this model.
 	quotaResetSeq uint64 `json:"-"`
+	// credentialQuotaWrapResetSeq is the monotonic execution sequence watermark captured when an enclosing credential-wide quota wrapper on this model was released or expired. Kept separate from quotaResetSeq so releasing a credential wrapper does not forge an independent model-quota recovery fence.
+	credentialQuotaWrapResetSeq uint64 `json:"-"`
 	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
 	// when this model's non-quota cooldown expired and was cleared. Late
 	// non-token-rejection failures stamped at or below it must not re-cool.

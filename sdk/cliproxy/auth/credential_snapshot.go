@@ -58,10 +58,11 @@ func (s *ModelState) recordNonQuotaFailure(at time.Time, force bool, deadline ti
 func releaseModelWrap(s *ModelState, now time.Time) {
 	executed, observed, reset := s.UpdatedAt, s.LastObservedAt, s.QuotaResetAt
 	prevWatermarks := &ModelState{
-		availabilityRecoveredSeq: s.availabilityRecoveredSeq,
-		quotaResetSeq:            s.quotaResetSeq,
-		cooldownExpiredSeq:       s.cooldownExpiredSeq,
-		QuotaResetFenceAt:        s.QuotaResetFenceAt,
+		availabilityRecoveredSeq:    s.availabilityRecoveredSeq,
+		quotaResetSeq:               s.quotaResetSeq,
+		credentialQuotaWrapResetSeq: s.credentialQuotaWrapResetSeq,
+		cooldownExpiredSeq:          s.cooldownExpiredSeq,
+		QuotaResetFenceAt:           s.QuotaResetFenceAt,
 	}
 	wrapQuotaSeq := s.credentialQuotaWrapSeq
 	if wrapQuotaSeq == 0 {
@@ -87,8 +88,8 @@ func releaseModelWrap(s *ModelState, now time.Time) {
 			prevWatermarks.cooldownExpiredSeq = s.nonQuotaCooldownRecordedSeq
 		}
 		resetModelState(s, executed)
-		if wrapQuotaSeq > prevWatermarks.quotaResetSeq {
-			prevWatermarks.quotaResetSeq = wrapQuotaSeq
+		if wrapQuotaSeq > prevWatermarks.credentialQuotaWrapResetSeq {
+			prevWatermarks.credentialQuotaWrapResetSeq = wrapQuotaSeq
 		}
 	}
 	preserveModelStateRecoveryWatermarks(s, prevWatermarks)

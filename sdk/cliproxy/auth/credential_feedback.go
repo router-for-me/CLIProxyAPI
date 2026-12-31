@@ -58,6 +58,7 @@ type feedbackModelWatermarks struct {
 	credentialQuotaWrapSeq      uint64
 	availabilityRecoveredSeq    uint64
 	quotaResetSeq               uint64
+	credentialQuotaWrapResetSeq uint64
 	cooldownExpiredSeq          uint64
 	quotaObservedAt             time.Time
 	quotaResetAt                time.Time
@@ -91,6 +92,7 @@ func feedbackSingleModelSeqs(s *ModelState) feedbackModelWatermarks {
 		credentialQuotaWrapSeq:      s.credentialQuotaWrapSeq,
 		availabilityRecoveredSeq:    s.availabilityRecoveredSeq,
 		quotaResetSeq:               s.quotaResetSeq,
+		credentialQuotaWrapResetSeq: s.credentialQuotaWrapResetSeq,
 		cooldownExpiredSeq:          s.cooldownExpiredSeq,
 		quotaObservedAt:             s.QuotaObservedAt.UTC(),
 		quotaResetAt:                s.QuotaResetAt.UTC(),
@@ -254,9 +256,11 @@ func ApplyCredentialFeedback(a *Auth, r Result, now time.Time, p CredentialResul
 		authWatermarksAfter.availabilityRecoveredSeq > authWatermarksBefore.availabilityRecoveredSeq ||
 		authWatermarksAfter.cooldownExpiredSeq > authWatermarksBefore.cooldownExpiredSeq ||
 		modelWatermarksAfter.quotaResetSeq > modelWatermarksBefore.quotaResetSeq ||
+		modelWatermarksAfter.credentialQuotaWrapResetSeq > modelWatermarksBefore.credentialQuotaWrapResetSeq ||
 		modelWatermarksAfter.availabilityRecoveredSeq > modelWatermarksBefore.availabilityRecoveredSeq ||
 		modelWatermarksAfter.cooldownExpiredSeq > modelWatermarksBefore.cooldownExpiredSeq ||
 		shadowWatermarksAfter.quotaResetSeq > shadowWatermarksBefore.quotaResetSeq ||
+		shadowWatermarksAfter.credentialQuotaWrapResetSeq > shadowWatermarksBefore.credentialQuotaWrapResetSeq ||
 		shadowWatermarksAfter.availabilityRecoveredSeq > shadowWatermarksBefore.availabilityRecoveredSeq ||
 		shadowWatermarksAfter.cooldownExpiredSeq > shadowWatermarksBefore.cooldownExpiredSeq ||
 		!authWatermarksAfter.quotaResetAt.Equal(authWatermarksBefore.quotaResetAt)

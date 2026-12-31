@@ -9029,8 +9029,8 @@ func TestAccountGroupExpiredModelWrapPreservesQuotaOnlyWatermark(t *testing.T) {
 			})
 
 			normalizedB := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
-			if normalizedB == nil || normalizedB.quotaResetSeq != seq1 || normalizedB.cooldownExpiredSeq != seq3 {
-				t.Fatalf("expired wrap normalization = %+v, want quotaResetSeq=%d cooldownExpiredSeq=%d", normalizedB, seq1, seq3)
+			if normalizedB == nil || normalizedB.credentialQuotaWrapResetSeq != seq1 || normalizedB.quotaResetSeq != 0 || normalizedB.cooldownExpiredSeq != seq3 {
+				t.Fatalf("expired wrap normalization = %+v, want credentialQuotaWrapResetSeq=%d quotaResetSeq=0 cooldownExpiredSeq=%d", normalizedB, seq1, seq3)
 			}
 
 			manager.MarkResult(ctx, Result{
@@ -9049,8 +9049,8 @@ func TestAccountGroupExpiredModelWrapPreservesQuotaOnlyWatermark(t *testing.T) {
 				t.Fatalf("genuine seq2 model quota did not cool primary: %+v", stA)
 			}
 			gotB := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
-			if gotB == nil || !gotB.Unavailable || !gotB.Quota.Exceeded || gotB.Quota.Reason != "quota" || gotB.quotaResetSeq != seq1 {
-				t.Fatalf("genuine seq2 model quota did not cool standby with quotaResetSeq=%d: %+v", seq1, gotB)
+			if gotB == nil || !gotB.Unavailable || !gotB.Quota.Exceeded || gotB.Quota.Reason != "quota" || gotB.credentialQuotaWrapResetSeq != seq1 || gotB.quotaResetSeq != 0 {
+				t.Fatalf("genuine seq2 model quota did not cool standby with credentialQuotaWrapResetSeq=%d: %+v", seq1, gotB)
 			}
 		})
 	}
@@ -9585,8 +9585,8 @@ func TestAccountGroupExpiredCredentialWrapUsesIndependentNonQuotaSeq(t *testing.
 			Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "post-503 forbidden"},
 		})
 		stB := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
-		if stB == nil || !stB.Unavailable || stB.LastError == nil || stB.LastError.HTTPStatus != http.StatusForbidden || !stB.NextRetryAfter.After(time.Now()) || stB.quotaResetSeq != seq3 || stB.cooldownExpiredSeq != seq1 {
-			t.Fatalf("valid post-503 403 rejected or watermarks wrong (want quotaResetSeq=%d cooldownExpiredSeq=%d): %+v", seq3, seq1, stB)
+		if stB == nil || !stB.Unavailable || stB.LastError == nil || stB.LastError.HTTPStatus != http.StatusForbidden || !stB.NextRetryAfter.After(time.Now()) || stB.credentialQuotaWrapResetSeq != seq3 || stB.quotaResetSeq != 0 || stB.cooldownExpiredSeq != seq1 {
+			t.Fatalf("valid post-503 403 rejected or watermarks wrong (want credentialQuotaWrapResetSeq=%d quotaResetSeq=0 cooldownExpiredSeq=%d): %+v", seq3, seq1, stB)
 		}
 	})
 
@@ -14019,6 +14019,216 @@ func TestAccountGroupDisabledModelDoesNotResurrectExpiredNonQuotaFailure(t *test
 		stripModelQuota(stripState, now)
 		if stripState.Status != StatusDisabled || !stripState.Unavailable || stripState.StatusMessage != "tos_violation" || !stripState.NextRetryAfter.IsZero() {
 			t.Fatalf("stripModelQuota dropped tos_violation: %+v", stripState)
+		}
+	})
+}
+
+func TestAccountGroupCredentialWrapReleaseDoesNotFenceIndependentModelQuota(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 19, 0, 0, 0, time.UTC)
+	retry2h := 2 * time.Hour
+	retry30m := 30 * time.Minute
+	retryShort := 2 * time.Minute
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	err503 := &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "upstream unavailable"}
+
+	t.Run("verified credential wrap release allows delayed seq1 model quota and inheritance", func(t *testing.T) {
+		ctx := context.Background()
+		accountA := uuid.NewString()
+		model := "claude-wrap-rel-indep-" + uuid.NewString()
+		otherModel := "claude-wrap-rel-other-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("wri-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("wri-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		c := claudeLoginAuth("wri-c-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+		d := claudeLoginAuth("wri-d-"+uuid.NewString(), accountA, base.Add(3*time.Minute))
+
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		seq0 := mgr.NextExecutionSeq()
+		mgr.MarkResult(ctx, Result{
+			AuthID:       b.ID,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: seq0,
+			Success:      true,
+		})
+
+		// Pause A's seq1 model quota sweep before it reaches B.
+		seq1 := mgr.NextExecutionSeq()
+		now := time.Now()
+		mgr.mu.Lock()
+		liveA := mgr.auths[a.ID]
+		applyCredentialResult(ctx, liveA, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq1,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			Error:           quotaErr,
+		}, modelKey, now, nil, CredentialResultPolicy{}, false, func() uint64 { return seq1 })
+		if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(liveA, modelKey, false, now); ok {
+			mgr.recordAccountGroupQuotaLocked(accountGroupKey(liveA), modelKey, false, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+		}
+		staleASnap := liveA.Clone()
+		mgr.mu.Unlock()
+
+		// Wrap B's healthy model M state with a seq2 credential quota, then release it at seq3.
+		seq2 := mgr.NextExecutionSeq()
+		mgr.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           otherModel,
+			ExecutionSeq:    seq2,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retry30m,
+			Error:           quotaErr,
+		})
+		seq3 := mgr.NextExecutionSeq()
+		mgr.MarkResult(ctx, Result{
+			AuthID:            a.ID,
+			Provider:          "claude",
+			Model:             otherModel,
+			ExecutionSeq:      seq3,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		stB := existingModelState(mustAccountGroupAuth(t, mgr, b.ID), modelKey)
+		if stB == nil || stB.credentialQuotaWrapResetSeq != seq2 || stB.quotaResetSeq != 0 {
+			t.Fatalf("after credential wrap release, b model state = %+v, want credentialQuotaWrapResetSeq=%d quotaResetSeq=0", stB, seq2)
+		}
+
+		// Resuming A's delayed seq1 model-M sweep must still cool B.
+		mgr.coolAccountGroupSiblings(ctx, staleASnap, modelKey, model, false)
+		if stB = existingModelState(mustAccountGroupAuth(t, mgr, b.ID), modelKey); stB == nil || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" {
+			t.Fatalf("delayed seq1 model quota was fenced on b after credential wrap release: %+v", stB)
+		}
+
+		// Newly admitted C must inherit A's active seq1 model-M quota via Manager.Register.
+		if _, errReg := mgr.Register(WithSkipPersist(ctx), c); errReg != nil {
+			t.Fatalf("Register(c): %v", errReg)
+		}
+		if stC := existingModelState(mustAccountGroupAuth(t, mgr, c.ID), modelKey); stC == nil || !stC.Quota.Exceeded || stC.Quota.Reason != "quota" {
+			t.Fatalf("newly registered c did not inherit seq1 model quota: %+v", stC)
+		}
+
+		// Standalone inheritance must likewise copy A's seq1 model-M quota despite B's wrap watermark.
+		if !InheritAccountGroupQuotaCooldowns(d, []*Auth{mustAccountGroupAuth(t, mgr, a.ID), mustAccountGroupAuth(t, mgr, b.ID)}, time.Now(), CredentialResultPolicy{}) {
+			t.Fatal("InheritAccountGroupQuotaCooldowns returned false for active seq1 model quota")
+		}
+		if stD := existingModelState(d, modelKey); stD == nil || !stD.Quota.Exceeded || stD.Quota.Reason != "quota" {
+			t.Fatalf("standalone inherit did not copy seq1 model quota onto d: %+v", stD)
+		}
+	})
+
+	t.Run("natural credential wrap expiry allows delayed seq1 model quota and inheritance", func(t *testing.T) {
+		ctx := context.Background()
+		accountA := uuid.NewString()
+		model := "claude-wrap-exp-indep-" + uuid.NewString()
+		otherModel := "claude-wrap-exp-other-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("wei-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("wei-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		c := claudeLoginAuth("wei-c-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		seq0 := mgr.NextExecutionSeq()
+		mgr.MarkResult(ctx, Result{
+			AuthID:       b.ID,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: seq0,
+			Success:      true,
+		})
+
+		seq1 := mgr.NextExecutionSeq()
+		now := time.Now()
+		mgr.mu.Lock()
+		liveA := mgr.auths[a.ID]
+		applyCredentialResult(ctx, liveA, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq1,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			Error:           quotaErr,
+		}, modelKey, now, nil, CredentialResultPolicy{}, false, func() uint64 { return seq1 })
+		if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(liveA, modelKey, false, now); ok {
+			mgr.recordAccountGroupQuotaLocked(accountGroupKey(liveA), modelKey, false, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+		}
+		staleASnap := liveA.Clone()
+		mgr.mu.Unlock()
+
+		seq2 := mgr.NextExecutionSeq()
+		mgr.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           otherModel,
+			ExecutionSeq:    seq2,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retry30m,
+			Error:           quotaErr,
+		})
+
+		// Expire the seq2 credential wrapper while keeping A's seq1 model-M shadow active.
+		expired := time.Now().Add(-2 * time.Second)
+		mgr.mu.Lock()
+		for _, id := range []string{a.ID, b.ID} {
+			auth := mgr.auths[id]
+			auth.Quota.NextRecoverAt = expired
+			auth.NextRetryAfter = expired
+			if st := existingModelState(auth, modelKey); st != nil {
+				st.Quota.NextRecoverAt = expired
+				st.NextRetryAfter = expired
+			}
+		}
+		mgr.mu.Unlock()
+
+		seq3 := mgr.NextExecutionSeq()
+		mgr.MarkResult(ctx, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq3,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryShort,
+			Error:           err503,
+		})
+
+		stB := existingModelState(mustAccountGroupAuth(t, mgr, b.ID), modelKey)
+		if stB == nil || stB.credentialQuotaWrapResetSeq != seq2 || stB.quotaResetSeq != 0 {
+			t.Fatalf("after natural credential wrap expiry, b model state = %+v, want credentialQuotaWrapResetSeq=%d quotaResetSeq=0", stB, seq2)
+		}
+
+		mgr.coolAccountGroupSiblings(ctx, staleASnap, modelKey, model, false)
+		if stB = existingModelState(mustAccountGroupAuth(t, mgr, b.ID), modelKey); stB == nil || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" {
+			t.Fatalf("delayed seq1 model quota was fenced on b after natural wrap expiry: %+v", stB)
+		}
+
+		if _, errReg := mgr.Register(WithSkipPersist(ctx), c); errReg != nil {
+			t.Fatalf("Register(c): %v", errReg)
+		}
+		if stC := existingModelState(mustAccountGroupAuth(t, mgr, c.ID), modelKey); stC == nil || !stC.Quota.Exceeded || stC.Quota.Reason != "quota" {
+			t.Fatalf("newly registered c did not inherit seq1 model quota after wrap expiry: %+v", stC)
 		}
 	})
 }
