@@ -113,3 +113,41 @@ func TestAccountGroupNewQuotaWindowDropsOldObservationTime(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountGroupSupersededFullResetStillFencesPeers(t *testing.T) {
+	const model, unseenModel = "claude-review-superseded-reset", "claude-review-superseded-reset-unseen"
+	now := time.Now()
+	a, b := reviewQuotaPair(now.Add(-time.Hour))
+	c, _ := reviewQuotaPair(now)
+	c.Metadata = a.Clone().Metadata
+
+	newer := reviewQuotaFailure(b.ID, model, true)
+	newer.ExecutionSeq = 3
+	ApplyCredentialResult(b, newer, now, CredentialResultPolicy{})
+	offline := reviewQuotaFailure(c.ID, unseenModel, false)
+	offline.ExecutionSeq = 1
+	ApplyCredentialResult(c, offline, now, CredentialResultPolicy{})
+
+	resetAt := now.Add(time.Second)
+	_, changed := ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, 2, resetAt)
+	if !reviewQuotaExceeded(b, model, true) {
+		t.Fatalf("delayed reset cleared a newer credential quota: %+v", b.Quota)
+	}
+	if len(changed) != 1 || changed[0] != b || b.fullQuotaResetSeq != 2 || !b.FullQuotaResetAt.Equal(resetAt) {
+		t.Fatalf("full reset fence not retained on b: changed=%v seq=%d at=%v", changed, b.fullQuotaResetSeq, b.FullQuotaResetAt)
+	}
+
+	ApplyCredentialResult(b, Result{
+		AuthID:            b.ID,
+		Provider:          "claude",
+		Model:             model,
+		ExecutionSeq:      4,
+		Success:           true,
+		OperatorVerify:    true,
+		CompletedResponse: true,
+	}, now.Add(2*time.Second), CredentialResultPolicy{})
+	ReconcileAccountGroupQuotaCooldowns(b, []*Auth{c}, now.Add(3*time.Second), CredentialResultPolicy{})
+	if reviewQuotaExceeded(b, unseenModel, false) {
+		t.Fatalf("reconcile restored a pre-reset quota: %+v", existingModelState(b, unseenModel))
+	}
+}

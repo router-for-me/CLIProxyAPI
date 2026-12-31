@@ -3062,9 +3062,8 @@ func resetSiblingQuotaWithGuard(sibling *Auth, models []string, resetSeq uint64,
 			}
 			changed = stampAuthFence() || changed
 		}
-		if !credProtected {
-			changed = stampFullResetFence() || changed
-		}
+		// The full reset happened even where a newer quota survives it, and later reconciles need its watermark to reject older quotas.
+		changed = stampFullResetFence() || changed
 		wrappedCred := sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
 		var targetModels []string
 		for key, state := range sibling.ModelStates {

@@ -16707,8 +16707,9 @@ func TestAccountGroupSDKReleaseRevalidatesAgainstNewerPeerQuota(t *testing.T) {
 			applyCredentialResult(context.Background(), b, failPostReset, modelKey, t3, nil, policy, false, func() uint64 { return standaloneObservationSeq(failPostReset) })
 
 			_, changedPeers := ResetAccountGroupCredentialQuota(resetSnapA, []*Auth{b, c}, nil, resetSeq, t2)
-			if tc.credentialScope && len(changedPeers) != 0 {
-				t.Fatalf("ResetAccountGroupCredentialQuota changedPeers = %v, want empty", changedPeers)
+			// The peers keep their quotas but gain the full reset watermark, so both need persisting.
+			if tc.credentialScope && (len(changedPeers) != 2 || !b.FullQuotaResetAt.Equal(t2) || !c.FullQuotaResetAt.Equal(t2)) {
+				t.Fatalf("ResetAccountGroupCredentialQuota changedPeers = %v, want [b c] carrying the full reset fence", changedPeers)
 			}
 			assertQuotaActive(t, "b", b, modelKey, tc.credentialScope, t3.Add(retryLong), wantSeq)
 			assertQuotaActive(t, "c", c, modelKey, tc.credentialScope, t1.Add(retryHour), map[bool]uint64{true: 1, false: 0}[tc.sequenced])
