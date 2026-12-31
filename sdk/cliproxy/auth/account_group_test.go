@@ -5944,11 +5944,12 @@ func TestAccountGroupRecoveryBeforeQuotaPropagationCompletes(t *testing.T) {
 		if len(staleReleased) != 0 || !a.Quota.Exceeded || !b.QuotaResetAt.IsZero() {
 			t.Fatalf("pre-429 verify unexpectedly released credential quota: released=%v aQuota=%+v bReset=%v", staleReleased, a.Quota, b.QuotaResetAt)
 		}
-		if probe := b.Clone(); len(ApplyAccountGroupQuotaCooldown(staleA, []*Auth{probe}, model, true, t4, CredentialResultPolicy{})) != 1 || !probe.Quota.Exceeded {
-			t.Fatalf("rejected pre-429 verify should not block propagation onto clean probe: %+v", probe.Quota)
+		if !b.Quota.Exceeded || b.Quota.Reason != "credential_quota" {
+			t.Fatalf("rejected pre-429 verify should leave B holding the shared quota: %+v", b.Quota)
 		}
 
-		// Post-429 OperatorVerify on clean B releases A, stamps B's fence, and blocks stale propagation.
+		// B now holds the shared quota and has observed results up to t3, so only a verify started after that releases it.
+		// Post-429 OperatorVerify on B releases A, stamps B's fence, and blocks stale propagation.
 		_, released := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
 			AuthID:            b.ID,
 			Provider:          "claude",
@@ -5956,13 +5957,13 @@ func TestAccountGroupRecoveryBeforeQuotaPropagationCompletes(t *testing.T) {
 			Success:           true,
 			OperatorVerify:    true,
 			CompletedResponse: true,
-			StartedAt:         t2,
+			StartedAt:         t4,
 			ObservedAt:        t5,
 		}, t5, CredentialResultPolicy{})
 		if len(released) != 1 || released[0] != a {
 			t.Fatalf("post-429 credential verify released = %v, want [a]", released)
 		}
-		if a.Quota.Exceeded || !b.QuotaResetAt.Equal(t2) || !b.CredentialObservedAt.Equal(t5) {
+		if a.Quota.Exceeded || !b.QuotaResetAt.Equal(t4) || !b.CredentialObservedAt.Equal(t5) {
 			t.Fatalf("unexpected post-verify state: aQuota=%+v bReset=%v bObs=%v", a.Quota, b.QuotaResetAt, b.CredentialObservedAt)
 		}
 		if recooled := ApplyAccountGroupQuotaCooldown(staleA, []*Auth{b}, model, true, t5, CredentialResultPolicy{}); len(recooled) != 0 || b.Quota.Exceeded {
