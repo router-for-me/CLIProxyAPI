@@ -332,7 +332,10 @@ func TestHandlerModelRouterCanTargetPluginExecutorWithoutChangingModel(t *testin
 		}
 		return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetExecutor, Target: targetPluginID}, true
 	}
-	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	manager := coreauth.NewManager(nil, nil, nil)
+	snapshot := &sdkconfig.PayloadConfig{}
+	manager.SetPayloadProvider(func() *sdkconfig.PayloadConfig { return snapshot })
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	handler.SetModelRouterHost(host)
 
 	body, _, errMsg := handler.ExecuteWithAuthManager(context.Background(), "claude", originalModel, []byte(fmt.Sprintf(`{"model":%q}`, originalModel)), "")
@@ -344,6 +347,9 @@ func TestHandlerModelRouterCanTargetPluginExecutorWithoutChangingModel(t *testin
 	}
 	if host.lastPluginID != targetPluginID {
 		t.Fatalf("plugin id = %q, want %q", host.lastPluginID, targetPluginID)
+	}
+	if host.lastOptions.PayloadSnapshot != snapshot {
+		t.Fatal("direct plugin route did not receive the payload snapshot")
 	}
 	if host.lastRequest.Model != originalModel {
 		t.Fatalf("executor model = %q, want original model", host.lastRequest.Model)

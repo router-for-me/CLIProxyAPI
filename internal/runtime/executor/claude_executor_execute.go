@@ -300,8 +300,8 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	stripEmptyAnthropicTextBlocksDoc(doc, baseURL)
 	stripPromptCacheOptionsDoc(doc)
 	// User rules match the fully prepared business body and are applied only once.
-	touchedPayloadPaths := helps.ApplyPayloadConfigWithTrackedPathsDoc(
-		e.cfg, baseModel, to.String(), from.String(), "", doc, stripTranslatedDefaultMaxTokens(from, originalPayload, originalTranslated),
+	touchedPayloadPaths := helps.PayloadFor(e.cfg, opts.PayloadSnapshot).ApplyTrackedDoc(
+		baseModel, to.String(), from.String(), "", doc, stripTranslatedDefaultMaxTokens(from, originalPayload, originalTranslated),
 		helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers,
 		"diagnostics", "betas",
 	)

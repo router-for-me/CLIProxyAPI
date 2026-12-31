@@ -1589,6 +1589,11 @@ func TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredent
 		t.Run(fmt.Sprintf("buffering=%t", buffering), func(t *testing.T) {
 			var authACreates, authBCreates atomic.Int32
 			var authA429Next atomic.Bool
+			checkSnapshot := func(payload []byte, want int32) {
+				if got := ojson.GetBytesNoCopy(payload, "metadata.snapshot").Int(); got != int64(want) {
+					t.Errorf("payload snapshot = %d, want %d", got, want)
+				}
+			}
 
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -1615,6 +1620,7 @@ func TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredent
 					}
 					if authHeader == "Bearer key-a" {
 						turn := authACreates.Add(1)
+						checkSnapshot(payload, turn)
 						if authA429Next.Load() {
 							if buffering {
 								_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp-a-buffered","status":"in_progress","output":[]}}`))
@@ -1629,6 +1635,7 @@ func TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredent
 						continue
 					}
 					turn := authBCreates.Add(1)
+					checkSnapshot(payload, turn+1)
 					respID := fmt.Sprintf("resp-b-%d", turn)
 					_ = c.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.created","response":{"id":%q,"status":"in_progress","output":[]}}`, respID)))
 					_ = c.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"status":"completed","output":[{"id":"msg-b-%d","type":"message","role":"assistant","content":[{"type":"output_text","text":"from-b"}]}]}}`, respID, turn)))
@@ -1650,6 +1657,13 @@ func TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredent
 			manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
 
 			modelName := "codex-same-session-create-429-" + strings.ReplaceAll(t.Name(), "/", "-")
+			var loads atomic.Int32
+			manager.SetPayloadProvider(func() *config.PayloadConfig {
+				return &config.PayloadConfig{Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: modelName}},
+					Params: map[string]any{"metadata.snapshot": loads.Add(1)},
+				}}}
+			})
 			authAID := "auth-a-" + modelName
 			authBID := "auth-b-" + modelName
 			for _, spec := range []struct {
@@ -1772,6 +1786,9 @@ func TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredent
 			}
 			if authACreates.Load() != 2 || authBCreates.Load() != 2 {
 				t.Fatalf("after turn 3: authACreates=%d authBCreates=%d, want 2 and 2", authACreates.Load(), authBCreates.Load())
+			}
+			if got := loads.Load(); got != 3 {
+				t.Fatalf("provider called %d times for three turns with one failover", got)
 			}
 		})
 	}

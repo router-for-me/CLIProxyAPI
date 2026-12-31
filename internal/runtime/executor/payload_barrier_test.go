@@ -146,6 +146,24 @@ func TestPayloadBarrierAIStudio(t *testing.T) {
 	}
 }
 
+func TestAIStudioPayloadSnapshotOverridesStaticRules(t *testing.T) {
+	models := []config.PayloadModelRule{{Name: "*"}}
+	cfg := &config.Config{Payload: config.PayloadConfig{
+		Filter: []config.PayloadFilterRule{{Models: models, Params: []string{"contents"}}},
+	}}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, PayloadSnapshot: &config.PayloadConfig{
+		Override: []config.PayloadRule{{Models: models, Params: map[string]any{"generationConfig.maxOutputTokens": 42}}},
+	}}
+	req := cliproxyexecutor.Request{Model: "gemini-3.1-pro-preview", Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)}
+	body, _, err := NewAIStudioExecutor(cfg, "aistudio", nil).translateRequest(t.Context(), req, opts, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ojson.GetBytes(body, "contents").Exists() || ojson.GetBytes(body, "generationConfig.maxOutputTokens").Int() != 42 {
+		t.Fatalf("unexpected runtime payload: %s", body)
+	}
+}
+
 func TestPayloadBarrierXAIWebsocketRetry(t *testing.T) {
 	cfg := &config.Config{Payload: config.PayloadConfig{
 		Override: []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "*"}}, Params: map[string]any{"store": false, "instructions": "configured"}}},

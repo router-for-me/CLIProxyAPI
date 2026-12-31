@@ -489,7 +489,7 @@ func (e *GoogleUltraExecutor) buildInteractionsRequestBody(ctx context.Context, 
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
 	// Payload configuration is the final semantic barrier before serialization.
-	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, targetName, "interactions", opts.SourceFormat.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
+	helps.PayloadFor(e.cfg, opts.PayloadSnapshot).ApplyDoc("", targetName, "interactions", opts.SourceFormat.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	if replay != nil && doc.Get("model").String() != targetName {
 		replay.Disable()
 		if !bytes.Equal(payload, req.Payload) {

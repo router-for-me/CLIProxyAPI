@@ -525,7 +525,12 @@ func TestExecuteStreamWithAuthManager_RetriesAfterDroppedBootstrapPayload(t *tes
 		close(chunks)
 		return &coreexecutor.StreamResult{Chunks: chunks}, nil
 	}}
-	handler, _ := registerBootstrapExecutor(t, executor)
+	handler, manager := registerBootstrapExecutor(t, executor)
+	var loads atomic.Int32
+	manager.SetPayloadProvider(func() *sdkconfig.PayloadConfig {
+		loads.Add(1)
+		return &sdkconfig.PayloadConfig{}
+	})
 	var intercepted []string
 	handler.SetPluginHost(&handlerInterceptorTestHost{interceptStreamChunk: func(_ context.Context, req pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
 		if req.ChunkIndex >= 0 {
@@ -549,6 +554,9 @@ func TestExecuteStreamWithAuthManager_RetriesAfterDroppedBootstrapPayload(t *tes
 	}
 	if executor.Calls() != 2 {
 		t.Fatalf("stream attempts = %d, want 2", executor.Calls())
+	}
+	if loads.Load() != 1 {
+		t.Fatalf("payload provider called %d times across bootstrap retry", loads.Load())
 	}
 	if strings.Join(intercepted, ",") != "drop,ok" {
 		t.Fatalf("intercepted payloads = %v, want [drop ok] without double interception", intercepted)

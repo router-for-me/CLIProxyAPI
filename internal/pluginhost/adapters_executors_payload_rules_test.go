@@ -103,6 +103,24 @@ func TestExecutorAdapterAppliesPayloadRulesAfterTranslation(t *testing.T) {
 	}
 }
 
+func TestExecutorAdapterUsesPayloadSnapshot(t *testing.T) {
+	host := New()
+	host.runtimeConfig = payloadRulesConfig("openai", "", map[string]any{"static": true})
+	adapter := newCurrentExecutorAdapterForTest(host, "payload-plugin", &fakeExecutor{
+		identifier: "plugin-provider",
+	}, []sdktranslator.Format{sdktranslator.FormatOpenAI}, []sdktranslator.Format{sdktranslator.FormatOpenAI})
+	rules := payloadRulesConfig("openai", "", map[string]any{"runtime": true})
+	prepared, err := adapter.prepareExecutorCall(t.Context(), coreexecutor.Request{
+		Model: "claude-model", Payload: []byte(`{"model":"claude-model"}`),
+	}, coreexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, PayloadSnapshot: &rules.Payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := prepared.req.Payload; !ojson.GetBytes(body, "runtime").Bool() || ojson.GetBytes(body, "static").Exists() {
+		t.Fatalf("unexpected plugin payload: %s", body)
+	}
+}
+
 func TestExecutorAdapterAppliesPayloadRulesToStreams(t *testing.T) {
 	host := New()
 	host.runtimeConfig = payloadRulesConfig("openai", "", map[string]any{"max_tokens": 64})

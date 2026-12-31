@@ -18,8 +18,8 @@ import (
 // If a matching selector can write a protected field, omit optional server-private
 // state before payload evaluation. Body predicates can depend on earlier rules;
 // do not speculate about their outcome or evaluate the rules twice.
-func CopilotPayloadMayWrite(cfg *config.Config, model, requested, from, to string, headers http.Header, sourceModelIDs []string, fields ...string) bool {
-	if cfg == nil {
+func (v payloadView) CopilotMayWrite(model, requested, from, to string, headers http.Header, sourceModelIDs []string, fields ...string) bool {
+	if v.rules == nil {
 		return false
 	}
 	var models []string
@@ -42,7 +42,7 @@ func CopilotPayloadMayWrite(cfg *config.Config, model, requested, from, to strin
 		}
 		return false
 	}
-	p := &cfg.Payload
+	p := v.rules
 	for _, rules := range [][]config.PayloadRule{p.Default, p.DefaultRaw, p.Override, p.OverrideRaw} {
 		for _, rule := range rules {
 			if matches(rule.Models, maps.Keys(rule.Params), payloadRuleTargetsPath) {
@@ -63,15 +63,15 @@ func CopilotPayloadMayWrite(cfg *config.Config, model, requested, from, to strin
 	return false
 }
 
-// ApplyCopilotPayloadConfigDoc applies user payload configuration on doc for a
+// ApplyCopilotDoc applies user payload configuration on doc for a
 // Copilot request while resolving flattened Grok tool names during Codex tool
 // integer normalization when grok is non-nil.
-func ApplyCopilotPayloadConfigDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, grok *CopilotGrokResponses, sourceModelIDs ...string) bool {
+func (v payloadView) ApplyCopilotDoc(targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, grok *CopilotGrokResponses, sourceModelIDs ...string) bool {
 	var hooks payloadRuleHooks
 	if grok != nil {
 		hooks.resolveCodexToolName = grok.CanonicalToolName
 	}
-	_, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, sourceModelIDs, hooks)
+	_, mutated := v.applyDoc(targetExecutor, model, protocol, fromProtocol, root, doc, original, originalToolsState{}, requestedModel, requestPath, headers, nil, sourceModelIDs, hooks)
 	return mutated
 }
 

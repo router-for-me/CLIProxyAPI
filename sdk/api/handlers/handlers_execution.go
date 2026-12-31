@@ -373,6 +373,7 @@ func (h *BaseAPIHandler) preparePluginExecutorRequest(ctx context.Context, entry
 		opts := grant.options
 		opts.ResponseFormat = sdktranslator.FromString(responseProtocol)
 		grant.lifecycle.completion.Model = modelName
+		h.AuthManager.PinPayloadSnapshot(ctx, &opts)
 		return req, opts, grant.lifecycle, nil
 	}
 	reqMeta := requestExecutionMetadata(ctx)
@@ -410,6 +411,9 @@ func (h *BaseAPIHandler) preparePluginExecutorRequest(ctx context.Context, entry
 	lifecycle := h.newRequestLifecycleTracker(ctx, entryProtocol, modelName, originalRequestedModel, stream, opts.Metadata, execOptions.SkipInterceptorPluginID)
 	opts.CompactionHooks = h.compactionHooks(lifecycle.requestID(), originalRequestedModel, execOptions.SkipInterceptorPluginID)
 	req, opts, interceptErr := h.applyRequestInterceptorsBeforeAuth(ctx, entryProtocol, originalRequestedModel, lifecycle.requestID(), req, opts, execOptions.SkipInterceptorPluginID)
+	if interceptErr == nil {
+		h.AuthManager.PinPayloadSnapshot(ctx, &opts)
+	}
 	return req, opts, lifecycle, interceptErr
 }
 

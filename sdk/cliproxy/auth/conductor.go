@@ -266,6 +266,8 @@ type Manager struct {
 	selector                  Selector
 	hook                      *hookChain
 	resultPolicy              atomic.Pointer[resultPolicyHolder]
+	payloadProvider           atomic.Pointer[payloadProvider]
+	noPayloadProvider         payloadProvider
 	mu                        sync.RWMutex
 	selectorMu                sync.Mutex
 	configCooldownMu          sync.Mutex
@@ -421,6 +423,48 @@ func (m *Manager) AntigravitySuppressionOwnerID() uint64 {
 		return candidate
 	}
 	return m.antigravitySuppressionOwner.Load()
+}
+
+type payloadProvider struct {
+	owner *Manager
+	load  func() *internalconfig.PayloadConfig
+}
+
+// SetPayloadProvider registers a non-blocking, concurrency-safe source of
+// immutable, sanitized rules. A nil result pins the current configured rules;
+// an empty snapshot disables user rules. Passing nil removes the provider.
+func (m *Manager) SetPayloadProvider(provider func() *internalconfig.PayloadConfig) {
+	if m == nil {
+		return
+	}
+	if provider == nil {
+		m.payloadProvider.Store(nil)
+		return
+	}
+	m.payloadProvider.Store(&payloadProvider{load: func() *internalconfig.PayloadConfig {
+		if rules := provider(); rules != nil {
+			return rules
+		}
+		if cfg := m.runtimeConfigSnapshot(); cfg != nil {
+			return &cfg.Payload
+		}
+		return nil
+	}})
+}
+
+// PinPayloadSnapshot binds the rules to an execution, including plugin routes
+// that bypass the manager's Execute methods.
+func (m *Manager) PinPayloadSnapshot(ctx context.Context, opts *cliproxyexecutor.Options) {
+	if m == nil || opts == nil || opts.PayloadSnapshot != nil {
+		return
+	}
+	provider := m.payloadProvider.Load()
+	if session := continuitySessionFromContext(ctx); session != nil {
+		provider = session.requestPayloadProvider(m, provider)
+	}
+	if provider != nil {
+		opts.PayloadSnapshot = provider.load()
+	}
 }
 
 // SetResultPolicy sets an execution result policy invoked before in-memory quota mutations and persistence.

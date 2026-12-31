@@ -15,6 +15,52 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
+func TestPayloadSnapshotPreflightAndFinalization(t *testing.T) {
+	models := []config.PayloadModelRule{{Name: "*"}}
+	cfg := &config.Config{Payload: config.PayloadConfig{
+		Override: []config.PayloadRule{{Models: models, Params: map[string]any{"static": true}}},
+	}}
+	rules := &config.PayloadConfig{
+		Default:     []config.PayloadRule{{Models: models, Params: map[string]any{"existing": true, "missing": true}}},
+		DefaultRaw:  []config.PayloadRule{{Models: models, Params: map[string]any{"raw": "[1]"}}},
+		Override:    []config.PayloadRule{{Models: models, Params: map[string]any{"model": "updated"}}},
+		OverrideRaw: []config.PayloadRule{{Models: models, Params: map[string]any{"count": "42"}}},
+		Replace:     []config.PayloadReplaceRule{{Models: models, Target: config.PayloadReplaceTarget{Paths: []string{"text"}}, Replacements: []config.PayloadReplacement{{"x": "xx"}}}},
+		Filter:      []config.PayloadFilterRule{{Models: models, Params: []string{"items.0"}}},
+	}
+	req := cliproxyexecutor.Request{Model: "test"}
+	opts := cliproxyexecutor.Options{PayloadSnapshot: rules}
+	if full, tools := NeedsOriginalPayloadSnapshot(cfg, "codex", req.Model, "codex", req, opts, nil); !full || tools {
+		t.Fatalf("snapshot selection = (%t, %t), want full original", full, tools)
+	}
+	view := PayloadFor(cfg, opts.PayloadSnapshot)
+	if !view.CopilotMayWrite(req.Model, "", "openai", "codex", nil, nil, "model") {
+		t.Fatal("model override was missed during preflight")
+	}
+	original := []byte(`{"existing":false}`)
+	finalize := NewPayloadFinalizer(cfg, "codex", req.Model, "codex", "", original, req, opts)
+	opts.PayloadSnapshot = &config.PayloadConfig{}
+	body := []byte(`{"model":"test","count":0,"items":[1,2],"text":"x"}`)
+	doc := ojson.NewDoc(body)
+	finalize.FinalizeDoc(doc)
+	direct := ojson.NewDoc(body)
+	view.ApplyCopilotDoc("copilot", req.Model, "codex", "openai", "", direct, original, "", "", nil, nil)
+	for _, out := range [][]byte{finalize(body), doc.Bytes(), direct.Bytes()} {
+		got := ojson.NewDoc(out)
+		if got.Get("existing").Exists() || got.Get("static").Exists() || !got.Get("missing").Bool() ||
+			got.Get("raw.0").Int() != 1 || got.Get("count").Int() != 42 || got.Get("model").String() != "updated" ||
+			got.Get("items").Raw != "[2]" || got.Get("text").String() != "xx" {
+			t.Fatalf("expected the snapshot exactly once without static rules: %s", out)
+		}
+	}
+	cfg.DisableImageGeneration = config.DisableImageGenerationAll
+	empty := NewPayloadFinalizer(cfg, "openai", req.Model, "openai", "", nil, req, opts)
+	out := empty([]byte(`{"tools":[{"type":"image_generation"}]}`))
+	if ojson.GetBytes(out, "static").Exists() || ojson.GetBytes(out, "tools.0").Exists() {
+		t.Fatalf("empty snapshot must suppress static rules but not built-ins: %s", out)
+	}
+}
+
 func TestPayloadFinalizerDefaultsUseOriginalAndNormalizeBeforeRules(t *testing.T) {
 	cfg := &config.Config{Payload: config.PayloadConfig{
 		Default:  []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "alias", Protocol: "openai", FromProtocol: "claude", Headers: map[string]string{"X-Test": "yes"}}}, Params: map[string]any{"missing": "user default", "present": "not applied"}}},

@@ -93,7 +93,9 @@ func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 	requestedModel := PayloadRequestedModel(opts, req.Model)
 	requestPath := PayloadRequestPath(opts)
 	headers := opts.Headers.Clone()
-	hasMatchingAny, hasMatchingDefault := payloadRuleMatchSummary(cfg, model, protocol, opts.SourceFormat.String(), requestedModel, headers, sourceModels...)
+	view := PayloadFor(cfg, opts.PayloadSnapshot)
+	fromProtocol := opts.SourceFormat.String()
+	hasMatchingAny, hasMatchingDefault := view.matchSummary(model, protocol, fromProtocol, requestedModel, headers, sourceModels...)
 	var source []byte
 	var toolsState originalToolsState
 	if hasMatchingDefault {
@@ -127,7 +129,7 @@ func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 							probe.filteredPaths = append(probe.filteredPaths, filteredPath)
 						}
 					}
-					_, probe.mutated = applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cfg, executor, model, protocol, opts.SourceFormat.String(), root, probe.doc, source, toolsState, requestedModel, requestPath, headers, auth, sourceModels, hooks)
+					_, probe.mutated = view.applyDoc(executor, model, protocol, fromProtocol, root, probe.doc, source, toolsState, requestedModel, requestPath, headers, auth, sourceModels, hooks)
 					if formatCallback != nil {
 						formatCallback(strings.Clone(strings.TrimSpace(probe.doc.Get(buildPayloadPath(root, "response_format")).String())))
 					}
@@ -136,7 +138,7 @@ func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 			}
 		}
 		doc := ojson.NewDoc(body)
-		_, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cfg, executor, model, protocol, opts.SourceFormat.String(), root, doc, source, toolsState, requestedModel, requestPath, headers, auth, sourceModels, payloadRuleHooks{})
+		_, mutated := view.applyDoc(executor, model, protocol, fromProtocol, root, doc, source, toolsState, requestedModel, requestPath, headers, auth, sourceModels, payloadRuleHooks{})
 		out := body
 		if mutated {
 			out = doc.Bytes()

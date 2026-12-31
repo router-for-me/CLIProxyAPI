@@ -913,7 +913,7 @@ func (e *AIStudioExecutor) translateRequest(ctx context.Context, req cliproxyexe
 		_ = doc.Delete("tools")
 		_ = doc.Delete("safetySettings")
 	}
-	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
+	helps.PayloadFor(e.cfg, opts.PayloadSnapshot).ApplyDoc("", baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	payload = doc.Bytes()
 	return payload, translatedPayload{
 		payload:              payload,

@@ -55,7 +55,7 @@ func ApplyPayloadConfigWithRequest(cfg *config.Config, model, protocol, fromProt
 // ApplyPayloadConfigWithRequestDoc applies payload config in place on doc using source protocol and request header gates.
 // Source model IDs can also be matched alongside the upstream and requested names.
 func ApplyPayloadConfigWithRequestDoc(cfg *config.Config, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header, sourceModelIDs ...string) {
-	applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, "", model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, sourceModelIDs)
+	PayloadFor(cfg, nil).ApplyDoc("", model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, sourceModelIDs...)
 }
 
 // ApplyPayloadConfigWithRequestForExecutor applies payload config with explicit target executor context.
@@ -67,7 +67,7 @@ func ApplyPayloadConfigWithRequestForExecutor(cfg *config.Config, targetExecutor
 // ApplyPayloadConfigWithRequestForExecutorDoc applies payload config in place on doc with explicit target executor context.
 // Source model IDs can also be matched alongside the upstream and requested names.
 func ApplyPayloadConfigWithRequestForExecutorDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header, sourceModelIDs ...string) {
-	_, _ = applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, sourceModelIDs)
+	PayloadFor(cfg, nil).ApplyDoc(targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, sourceModelIDs...)
 }
 
 func isCodexTargetExecutor(targetExecutor string) bool {
@@ -208,7 +208,7 @@ func ApplyPayloadConfigWithTrackedPathsForExecutorDoc(cfg *config.Config, target
 }
 
 func applyPayloadConfigWithTrackedPathsForExecutorDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, trackedPaths ...string) (map[string]bool, bool) {
-	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, nil, trackedPaths...)
+	return PayloadFor(cfg, nil).applyDoc(targetExecutor, model, protocol, fromProtocol, root, doc, original, originalToolsState{}, requestedModel, requestPath, headers, nil, nil, payloadRuleHooks{}, trackedPaths...)
 }
 
 type payloadRuleHooks struct {
@@ -316,20 +316,33 @@ func payloadRulesMatchStaticSummary(rules config.PayloadConfig, protocol, fromPr
 	return false, false
 }
 
-func payloadRuleMatchSummary(cfg *config.Config, model, protocol, fromProtocol, requestedModel string, headers http.Header, sourceModelIDs ...string) (hasMatchingAny bool, hasMatchingDefault bool) {
-	if !HasConfiguredPayloadRules(cfg) {
+// payloadView keeps built-in request settings separate from the selected rules.
+type payloadView struct {
+	cfg   *config.Config
+	rules *config.PayloadConfig
+}
+
+// PayloadFor selects the execution snapshot, falling back to the executor's rules.
+func PayloadFor(cfg *config.Config, snapshot *config.PayloadConfig) payloadView {
+	if snapshot == nil && cfg != nil {
+		snapshot = &cfg.Payload
+	}
+	return payloadView{cfg: cfg, rules: snapshot}
+}
+
+func (v payloadView) matchSummary(model, protocol, fromProtocol, requestedModel string, headers http.Header, sourceModelIDs ...string) (hasMatchingAny bool, hasMatchingDefault bool) {
+	if !v.hasRules() {
 		return false, false
 	}
 	candidates := payloadModelCandidates(model, requestedModel, sourceModelIDs...)
-	return payloadRulesMatchStaticSummary(cfg.Payload, protocol, fromProtocol, headers, candidates)
+	return payloadRulesMatchStaticSummary(*v.rules, protocol, fromProtocol, headers, candidates)
 }
 
-// HasConfiguredPayloadRules reports whether cfg defines any payload rule group.
-func HasConfiguredPayloadRules(cfg *config.Config) bool {
-	if cfg == nil {
+func (v payloadView) hasRules() bool {
+	rules := v.rules
+	if rules == nil {
 		return false
 	}
-	rules := cfg.Payload
 	return len(rules.Default) != 0 ||
 		len(rules.DefaultRaw) != 0 ||
 		len(rules.Override) != 0 ||
@@ -343,7 +356,7 @@ func HasConfiguredPayloadRules(cfg *config.Config) bool {
 // payload (for Default/DefaultRaw existence checks) or only lightweight
 // original tools metadata (for Codex automatic image_generation retraction).
 func NeedsOriginalPayloadSnapshot(cfg *config.Config, executor, model, protocol string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, auth *cliproxyauth.Auth, sourceModels ...string) (needsFullOriginal bool, needsToolsSnapshot bool) {
-	hasMatchingAny, hasMatchingDefault := payloadRuleMatchSummary(cfg, model, protocol, opts.SourceFormat.String(), PayloadRequestedModel(opts, req.Model), opts.Headers, sourceModels...)
+	hasMatchingAny, hasMatchingDefault := PayloadFor(cfg, opts.PayloadSnapshot).matchSummary(model, protocol, opts.SourceFormat.String(), PayloadRequestedModel(opts, req.Model), opts.Headers, sourceModels...)
 	if !hasMatchingAny {
 		return false, false
 	}
@@ -354,15 +367,19 @@ func NeedsOriginalPayloadSnapshot(cfg *config.Config, executor, model, protocol 
 	return false, needsTools
 }
 
-func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, trackedPaths ...string) (map[string]bool, bool) {
-	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, auth, sourceModelIDs, payloadRuleHooks{}, trackedPaths...)
+// ApplyDoc applies the selected rules to a translated request.
+func (v payloadView) ApplyDoc(targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, sourceModelIDs ...string) {
+	v.applyDoc(targetExecutor, model, protocol, fromProtocol, root, doc, original, originalToolsState{}, requestedModel, requestPath, headers, nil, sourceModelIDs, payloadRuleHooks{})
 }
 
-func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, hooks payloadRuleHooks, trackedPaths ...string) (map[string]bool, bool) {
-	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, originalToolsState{}, requestedModel, requestPath, headers, auth, sourceModelIDs, hooks, trackedPaths...)
+// ApplyTrackedDoc also reports which tracked paths were touched by user rules.
+func (v payloadView) ApplyTrackedDoc(model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, trackedPaths ...string) map[string]bool {
+	touched, _ := v.applyDoc("", model, protocol, fromProtocol, root, doc, original, originalToolsState{}, requestedModel, requestPath, headers, nil, nil, payloadRuleHooks{}, trackedPaths...)
+	return touched
 }
 
-func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, originalTools originalToolsState, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, hooks payloadRuleHooks, trackedPaths ...string) (map[string]bool, bool) {
+func (v payloadView) applyDoc(targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, originalTools originalToolsState, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, hooks payloadRuleHooks, trackedPaths ...string) (map[string]bool, bool) {
+	cfg := v.cfg
 	payloadConfigEvaluations.Add(1)
 	touched := make(map[string]bool)
 	if doc == nil || doc.Len() == 0 {
@@ -370,16 +387,13 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 	}
 	mutated := false
 	model = strings.TrimSpace(model)
-	var rules config.PayloadConfig
+	rules := v.rules
 	var hasPayloadRules bool
 	var candidates []string
 	modelPath := buildPayloadPath(root, "model")
-	if cfg != nil {
-		rules = cfg.Payload
-		if HasConfiguredPayloadRules(cfg) {
-			candidates = payloadModelCandidates(model, requestedModel, sourceModelIDs...)
-			hasPayloadRules, _ = payloadRulesMatchStaticSummary(rules, protocol, fromProtocol, headers, candidates)
-		}
+	if v.hasRules() {
+		candidates = payloadModelCandidates(model, requestedModel, sourceModelIDs...)
+		hasPayloadRules, _ = payloadRulesMatchStaticSummary(*rules, protocol, fromProtocol, headers, candidates)
 	}
 	extraCodexUAs := codexExtraUserAgents(cfg)
 	deferCodexIntNorm := IsCodexUserAgent(headers, extraCodexUAs...) &&
@@ -387,7 +401,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 		root == "" &&
 		hasPayloadRules &&
 		len(candidates) > 0 &&
-		payloadRulesMayWriteModel(rules, protocol, fromProtocol, headers, candidates, root, modelPath)
+		payloadRulesMayWriteModel(*rules, protocol, fromProtocol, headers, candidates, root, modelPath)
 	if !deferCodexIntNorm && IsCodexUserAgent(headers, extraCodexUAs...) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, model) {
 		if NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, CodexToolIntegerNormalizationOptions{
 			ResolveToolName: hooks.resolveCodexToolName,
@@ -419,7 +433,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 			}
 		}
 	}
-	if cfg == nil {
+	if rules == nil {
 		return touched, mutated
 	}
 

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -168,6 +169,7 @@ const (
 type continuitySessionContextKey struct{}
 
 type continuitySession struct {
+	payload               atomic.Pointer[payloadProvider]
 	requestIDMu           sync.Mutex
 	requestID             string
 	traceID               string
@@ -185,6 +187,29 @@ type continuitySession struct {
 	lastStreamProviders   []string
 	lastStreamModel       string
 	lastStreamOpts        cliproxyexecutor.Options
+}
+
+// Keep the same snapshot across stream bootstrap retries and in-place
+// WebSocket failover, even when the handler rebuilds the execution options.
+func (s *continuitySession) requestPayloadProvider(m *Manager, provider *payloadProvider) *payloadProvider {
+	pinned := s.payload.Load()
+	if pinned == nil {
+		pinned = &m.noPayloadProvider
+		if provider != nil {
+			pinned = &payloadProvider{owner: m, load: sync.OnceValue(provider.load)}
+		}
+		if !s.payload.CompareAndSwap(nil, pinned) {
+			pinned = s.payload.Load()
+		}
+	}
+	if pinned == &m.noPayloadProvider {
+		return nil
+	}
+	// A caller may pass the same context to a different SDK instance.
+	if pinned.owner != m {
+		return provider
+	}
+	return pinned
 }
 
 func (s *continuitySession) setLastStreamContext(providers []string, model string, opts cliproxyexecutor.Options) {

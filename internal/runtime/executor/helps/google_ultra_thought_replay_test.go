@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature/signaturetest"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -25,6 +26,13 @@ func TestGoogleUltraThoughtReplayScope(t *testing.T) {
 	original := prepare(ctx, req, opts, "account-1", "credential-1", "model-1")
 	if original == nil {
 		t.Fatal("stable authenticated session was not recognized")
+	}
+	filtered := opts
+	filtered.PayloadSnapshot = &config.PayloadConfig{Filter: []config.PayloadFilterRule{{
+		Models: []config.PayloadModelRule{{Name: "model-1"}}, Params: []string{"model"},
+	}}}
+	if prepare(ctx, req, filtered, "account-1", "credential-1", "model-1") != nil {
+		t.Fatal("replay allowed despite a runtime model filter")
 	}
 	opts.Metadata[cliproxyexecutor.ExecutionSessionMetadataKey] = "connection-two"
 	if next := prepare(ctx, req, opts, "account-1", "credential-1", "model-1"); next == nil || next.scope != original.scope {

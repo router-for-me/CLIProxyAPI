@@ -85,13 +85,13 @@ func (c *GoogleUltraThoughtReplayCache) Prepare(ctx context.Context, cfg *config
 	}
 	// A model-changing payload rule can change the effective signature namespace.
 	// Do not predict its eventual value or evaluate the payload rules twice.
-	if cfg != nil {
+	if rules := PayloadFor(cfg, opts.PayloadSnapshot).rules; rules != nil {
 		protocol, from := sdktranslator.FormatInteractions.String(), opts.SourceFormat.String()
 		candidates := payloadModelCandidates(model, PayloadRequestedModel(opts, req.Model))
-		if payloadRulesMayWriteModel(cfg.Payload, protocol, from, opts.Headers, candidates, "", "model") {
+		if payloadRulesMayWriteModel(*rules, protocol, from, opts.Headers, candidates, "", "model") {
 			return nil
 		}
-		for _, rule := range cfg.Payload.Filter {
+		for _, rule := range rules.Filter {
 			for _, path := range rule.Params {
 				if !payloadRuleTargetsPath(strings.TrimSpace(path), "model") {
 					continue

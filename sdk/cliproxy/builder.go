@@ -67,6 +67,8 @@ type Builder struct {
 	// resultPolicy intercepts execution results before quota mutation and persistence.
 	resultPolicy coreauth.ResultPolicy
 
+	payloadProvider func() *config.PayloadConfig
+
 	// executorWrapper optionally wraps every built-in executor before registration.
 	executorWrapper ExecutorWrapper
 
@@ -223,6 +225,15 @@ func (b *Builder) WithPostAuthHook(hook coreauth.PostAuthHook) *Builder {
 	return b
 }
 
+// WithPayloadProvider supplies read-only rules for each execution without
+// reloading the service configuration. The provider must be concurrency-safe,
+// non-blocking, and return an immutable, sanitized snapshot. A nil result uses
+// the configured rules; an empty snapshot disables all user-defined rules.
+func (b *Builder) WithPayloadProvider(provider func() *config.PayloadConfig) *Builder {
+	b.payloadProvider = provider
+	return b
+}
+
 // WithResultPolicy sets an execution result policy invoked before in-memory quota mutations and persistence.
 func (b *Builder) WithResultPolicy(policy coreauth.ResultPolicy) *Builder {
 	b.resultPolicy = policy
@@ -325,6 +336,9 @@ func (b *Builder) Build() (*Service, error) {
 		coreManager.SetPluginScheduler(pluginHost)
 		coreManager.SetPluginAuthRefresher(pluginHost)
 		coreManager.SetHomePluginExecutorResolver(pluginHost)
+	}
+	if b.payloadProvider != nil {
+		coreManager.SetPayloadProvider(b.payloadProvider)
 	}
 	if b.resultPolicy != nil {
 		coreManager.SetResultPolicy(b.resultPolicy)

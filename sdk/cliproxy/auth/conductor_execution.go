@@ -501,6 +501,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if errCont != nil {
 		return cliproxyexecutor.Response{}, errCont
 	}
+	m.PinPayloadSnapshot(ctx, &opts)
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, false)
 		if pinnedThread && errHome != nil && !isRequestStopError(errHome) {
@@ -696,6 +697,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	if errOwner != nil {
 		return cliproxyexecutor.Response{}, errOwner
 	}
+	m.PinPayloadSnapshot(ctx, &opts)
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
 		return resp, unwrapExecutionBoundaryError(errHome)
@@ -786,6 +788,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = m.withRequestCredentialTrackingForProviders(ctx, normalized, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
+	m.PinPayloadSnapshot(ctx, &opts)
 	if m.HomeEnabled() {
 		if unlockSession := m.lockHomeWebsocketSession(ctx, opts); unlockSession != nil {
 			defer unlockSession()
@@ -5144,6 +5147,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 	if errCtx := baseCtx.Err(); errCtx != nil {
 		return auth, errCtx
 	}
+	m.PinPayloadSnapshot(baseCtx, &opts)
 	baseCtx = m.WithAuthTransport(baseCtx, auth)
 	execCtx := syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
 	executionSeq := m.nextExecutionSeq()
