@@ -104,3 +104,56 @@ func TestTemporarilyBlockedAuthStillPreventsCooldownReport(t *testing.T) {
 		}
 	}
 }
+
+// retainedLoginClaudeAuth is briefly blocked for another reason when its refresh token is rejected.
+// The access token is still valid, so the credential serves again once the short block ends.
+func retainedLoginClaudeAuth(t *testing.T, id string, now, blockedUntil time.Time) *Auth {
+	t.Helper()
+	lastError := &Error{Message: "upstream unavailable", HTTPStatus: http.StatusServiceUnavailable}
+	auth := &Auth{
+		ID: id, Provider: "claude", Status: StatusError, Unavailable: true, NextRetryAfter: blockedUntil,
+		Metadata: map[string]any{"access_token": "still-valid", "expired": now.Add(time.Hour).Format(time.RFC3339)},
+		ModelStates: map[string]*ModelState{deadLoginTestModel: {
+			Status: StatusError, Unavailable: true, NextRetryAfter: blockedUntil, LastError: lastError,
+		}},
+	}
+	refreshErr := &Error{Message: "token refresh failed with status 400: invalid_grant", HTTPStatus: http.StatusBadRequest}
+	if decision := ApplyCredentialRefreshFailure(auth, refreshErr, now, RefreshFailureOptions{}); !decision.RetainAccess {
+		t.Fatalf("refresh failure must retain the valid access token, got %+v", decision)
+	}
+	return auth
+}
+
+func TestRetainedAccessTokenIsNotADeadLogin(t *testing.T) {
+	now := time.Now()
+	for path, err := range deadLoginPaths(t, []*Auth{
+		coolingClaudeAuth("dl-long", now.Add(3*time.Hour)),
+		retainedLoginClaudeAuth(t, "dl-retained", now, now.Add(time.Minute)),
+	}) {
+		var cooldown *modelCooldownError
+		if err == nil || errors.As(err, &cooldown) {
+			t.Errorf("%s: the credential usable in a minute must not be hidden behind the long cooldown, got %v", path, err)
+		}
+	}
+}
+
+func TestDeadLoginsDoNotMakeRecoverablePoolTerminal(t *testing.T) {
+	now := time.Now()
+	blocked := coolingClaudeAuth("dl-blocked-2", now.Add(time.Minute))
+	blocked.ModelStates[deadLoginTestModel].Quota = QuotaState{}
+	for path, err := range deadLoginPaths(t, []*Auth{
+		deadLoginClaudeAuth("dl-dead-1"),
+		deadLoginClaudeAuth("dl-dead-2"),
+		coolingClaudeAuth("dl-cooling", now.Add(20*time.Minute)),
+		blocked,
+	}) {
+		var terminal *terminalAuthError
+		if err == nil || errors.As(err, &terminal) {
+			t.Errorf("%s: a pool with recoverable credentials must not report a terminal login failure, got %v", path, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "unauthorized (2)") {
+			t.Errorf("%s: the dead logins must stay in the blocking reasons, got %v", path, err)
+		}
+	}
+}

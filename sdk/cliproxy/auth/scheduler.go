@@ -725,16 +725,13 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	var latestAuthID string
 	var latestAuthErr error
 
+	shards := make([]*modelScheduler, 0, len(providers))
 	for _, providerKey := range providers {
 		if providerState := s.providers[providerKey]; providerState != nil {
-			if shard := providerState.ensureModelLocked(canonicalModelLookupKey(model), now); shard != nil {
-				if _, cooling, _, _ := shard.availabilitySummaryLocked(predicate); cooling > 0 {
-					predicate = withoutDeadLoginEntries(predicate)
-					break
-				}
-			}
+			shards = append(shards, providerState.ensureModelLocked(canonicalModelLookupKey(model), now))
 		}
 	}
+	predicate = withoutDeadLoginEntries(predicate, now, shards...)
 
 	allClaude := true
 	var earliestClaudeTime time.Time
@@ -1615,11 +1612,8 @@ func (m *modelScheduler) readyCountAtPriorityLocked(preferWebsocket bool, priori
 // unavailableErrorLocked returns the correct unavailable or cooldown error for the shard.
 func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicate func(*scheduledAuth) bool) error {
 	now := time.Now()
+	predicate = withoutDeadLoginEntries(predicate, now, m)
 	total, cooldownCount, unauthorizedCount, earliest := m.availabilitySummaryLocked(predicate)
-	if cooldownCount > 0 && cooldownCount < total {
-		predicate = withoutDeadLoginEntries(predicate)
-		total, cooldownCount, unauthorizedCount, earliest = m.availabilitySummaryLocked(predicate)
-	}
 	_, _, _, authErr, _, _ := m.candidateErrorsLocked(model, predicate)
 	lastCandidateErr, _, _ := m.latestCandidateErrorWithTimeLocked(model, predicate)
 	if total == 0 {

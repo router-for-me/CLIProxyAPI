@@ -936,12 +936,10 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 
 	availableByPriority, cooldownCount, earliest := collectAvailableByPriorityForRequest(ctx, auths, model, now, clientHeaders...)
 	if len(availableByPriority) == 0 {
-		if cooldownCount > 0 {
-			auths = withoutDeadLogins(auths, func(candidate *Auth) bool {
-				_, reason, _ := isAuthBlockedForModelForRequest(ctx, candidate, model, now, clientHeaders...)
-				return reason == blockReasonCooldown
-			})
-		}
+		auths = withoutDeadLogins(auths, cooldownCount, now, func(candidate *Auth) bool {
+			_, reason, _ := isAuthBlockedForModelForRequest(ctx, candidate, model, now, clientHeaders...)
+			return reason == blockReasonCooldown
+		})
 		if cooldownCount == len(auths) && !earliest.IsZero() {
 			providerForError := provider
 			if providerForError == "mixed" {
