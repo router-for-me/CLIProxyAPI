@@ -1467,30 +1467,28 @@ func (m *Manager) accountGroupQuotaForCopyLocked(group, modelKey string, credent
 	return entry.cooldown.Clone(), cloneError(entry.lastErr), entry.statusMessage, entry.recordedSeq, entry.observedAt, true
 }
 
+// quotaStrictlyOlderThanRelease reports whether a quota recorded at quotaSeq/quotaObs predates a release at releaseSeq/observedAt/startedAt. The quota survives only when a clock both carry places it at or after the release; with no shared clock it is no evidence of an observation after the release, so the release wins. A release with no watermark at all proves nothing and never wins.
 func quotaStrictlyOlderThanRelease(quotaSeq uint64, quotaObs time.Time, releaseSeq uint64, observedAt, startedAt time.Time) bool {
-	if releaseSeq > 0 && quotaSeq > 0 {
-		if quotaSeq >= releaseSeq {
-			return false
-		}
-		if !observedAt.IsZero() && !quotaObs.IsZero() && !observedAt.After(quotaObs) {
-			return false
-		}
-		if !startedAt.IsZero() && !quotaObs.IsZero() && !startedAt.After(quotaObs) {
-			return false
-		}
-		return true
-	}
-	if quotaObs.IsZero() {
+	if releaseSeq == 0 && observedAt.IsZero() && startedAt.IsZero() {
 		return false
 	}
-	if !observedAt.IsZero() && !observedAt.After(quotaObs) {
+	if releaseSeq > 0 && quotaSeq > 0 && quotaSeq >= releaseSeq {
 		return false
 	}
-	if !startedAt.IsZero() && !startedAt.After(quotaObs) {
-		return false
+	if !quotaObs.IsZero() {
+		if !observedAt.IsZero() && !observedAt.After(quotaObs) {
+			return false
+		}
+		if !startedAt.IsZero() && !startedAt.After(quotaObs) {
+			return false
+		}
 	}
-	// A quota known only by its observation time cannot be ordered against a release known only by its sequence, so it is no evidence of an observation after the release and the release wins.
-	return !observedAt.IsZero() || !startedAt.IsZero() || releaseSeq > 0
+	return true
+}
+
+// quotaSharesClockWithRelease reports whether a quota and a release carry a common clock, a sequence on both or a quota time and a release time, by which they can be ordered.
+func quotaSharesClockWithRelease(quotaSeq uint64, quotaObs time.Time, releaseSeq uint64, observedAt, startedAt time.Time) bool {
+	return (quotaSeq > 0 && releaseSeq > 0) || (!quotaObs.IsZero() && (!observedAt.IsZero() || !startedAt.IsZero()))
 }
 
 func peerQuotaProvesNewerThanRelease(quotaSeq uint64, quotaObs time.Time, releaseSeq uint64, observedAt, startedAt time.Time, strictAfter bool) bool {
@@ -1512,35 +1510,25 @@ func peerQuotaProvesNewerThanRelease(quotaSeq uint64, quotaObs time.Time, releas
 	return !quotaStrictlyOlderThanRelease(quotaSeq, quotaObs, releaseSeq, observedAt, startedAt)
 }
 
-func accountGroupReleaseWatermarks(reporter *Auth, modelKey string, credentialScope bool, executionSeq uint64, observedAt time.Time) (uint64, time.Time) {
-	releaseSeq := executionSeq
-	releaseObservedAt := observedAt
-	if reporter == nil {
-		return releaseSeq, releaseObservedAt
+// accountGroupReleaseWatermarks returns the sequence and observation time a release is ordered by. A release that carries its own watermark is ordered by it alone, because the reporter's earlier reset says nothing about when this release happened; only a release with none falls back to the reset fence the reporter recorded for it.
+func accountGroupReleaseWatermarks(reporter *Auth, modelKey string, credentialScope bool, executionSeq uint64, observedAt, startedAt time.Time) (uint64, time.Time) {
+	if reporter == nil || executionSeq > 0 || !observedAt.IsZero() || !startedAt.IsZero() {
+		return executionSeq, observedAt
 	}
 	if credentialScope || modelKey == "" {
-		if releaseSeq == 0 {
-			releaseSeq = reporter.quotaResetSeq
-		}
-		if releaseObservedAt.IsZero() && executionSeq == 0 {
-			releaseObservedAt = reporter.QuotaResetAt
-		}
-		return releaseSeq, releaseObservedAt
+		return reporter.quotaResetSeq, reporter.QuotaResetAt
 	}
-	if reporterState := existingModelState(reporter, modelKey); reporterState != nil {
+	reporterState := existingModelState(reporter, modelKey)
+	if reporterState == nil {
+		return 0, time.Time{}
+	}
+	releaseSeq := reporterState.quotaResetSeq
+	releaseObservedAt := laterTime(reporterState.QuotaResetAt, reporterState.QuotaResetFenceAt)
+	if shadow := reporterState.credentialQuotaShadow; shadow != nil {
 		if releaseSeq == 0 {
-			if reporterState.quotaResetSeq > 0 {
-				releaseSeq = reporterState.quotaResetSeq
-			} else if reporterState.credentialQuotaShadow != nil && reporterState.credentialQuotaShadow.quotaResetSeq > 0 {
-				releaseSeq = reporterState.credentialQuotaShadow.quotaResetSeq
-			}
+			releaseSeq = shadow.quotaResetSeq
 		}
-		if releaseObservedAt.IsZero() && executionSeq == 0 {
-			releaseObservedAt = laterTime(reporterState.QuotaResetAt, reporterState.QuotaResetFenceAt)
-			if shadow := reporterState.credentialQuotaShadow; shadow != nil {
-				releaseObservedAt = laterTime(releaseObservedAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
-			}
-		}
+		releaseObservedAt = laterTime(releaseObservedAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
 	}
 	return releaseSeq, releaseObservedAt
 }
@@ -1582,9 +1570,11 @@ func accountGroupQuotaSupersedesRelease(group string, reporter *Auth, peers []*A
 		} else {
 			entry = groupState.modelEntry(modelKey)
 		}
+		// A reset sweep (strictAfter) is stamped with the time it runs, not the time of the reset, so a retained quota sharing no clock with it is not shown to be older and survives.
 		if entry != nil && entry.cooldown.Exceeded && entry.cooldown.NextRecoverAt.After(now) &&
 			!accountGroupQuotaFencedByRecoveryFences(groupFences, modelKey, credentialScope, entry.recordedSeq, entry.observedAt) &&
-			!quotaStrictlyOlderThanRelease(entry.recordedSeq, entry.observedAt, releaseSeq, observedAt, startedAt) {
+			((strictAfter && !quotaSharesClockWithRelease(entry.recordedSeq, entry.observedAt, releaseSeq, observedAt, startedAt)) ||
+				!quotaStrictlyOlderThanRelease(entry.recordedSeq, entry.observedAt, releaseSeq, observedAt, startedAt)) {
 			return true
 		}
 	}
@@ -2346,7 +2336,7 @@ func ApplyAccountGroupQuotaRelease(reporter *Auth, peers []*Auth, model string, 
 	if !credentialScope && modelKey == "" {
 		return nil
 	}
-	releaseSeq, releaseObservedAt := accountGroupReleaseWatermarks(reporter, modelKey, credentialScope, executionSeq, observedAt)
+	releaseSeq, releaseObservedAt := accountGroupReleaseWatermarks(reporter, modelKey, credentialScope, executionSeq, observedAt, startedAt)
 	if accountGroupQuotaSupersedesRelease(group, reporter, peers, nil, modelKey, credentialScope, releaseSeq, releaseObservedAt, startedAt, now, false) {
 		return nil
 	}
@@ -2937,7 +2927,7 @@ func (m *Manager) releaseAccountGroupSiblingQuota(ctx context.Context, reporter 
 	}
 	now := time.Now()
 	group := accountGroupKey(reporter)
-	releaseSeq, releaseObservedAt := accountGroupReleaseWatermarks(reporter, "", true, executionSeq, observedAt)
+	releaseSeq, releaseObservedAt := accountGroupReleaseWatermarks(reporter, "", true, executionSeq, observedAt, startedAt)
 	m.updateAccountGroupSiblings(ctx, reporter, now, nil, true, func(sibling *Auth, seq uint64) bool {
 		if m.accountGroupQuotaSupersedesReleaseLocked(group, reporter, "", true, releaseSeq, releaseObservedAt, startedAt, now, false) {
 			return false
@@ -2955,7 +2945,7 @@ func (m *Manager) releaseAccountGroupSiblingModelQuota(ctx context.Context, repo
 	}
 	now := time.Now()
 	group := accountGroupKey(reporter)
-	releaseSeq, releaseObservedAt := accountGroupReleaseWatermarks(reporter, modelKey, false, executionSeq, observedAt)
+	releaseSeq, releaseObservedAt := accountGroupReleaseWatermarks(reporter, modelKey, false, executionSeq, observedAt, startedAt)
 	targetModels := []string{modelKey}
 	if routeKey := canonicalModelKey(routeModel); routeKey != "" && !sameCanonicalModelKey(routeKey, modelKey) {
 		targetModels = append(targetModels, routeKey)

@@ -272,3 +272,54 @@ func TestAccountGroupRetainedModelQuotaReleaseIgnoresModelCase(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountGroupTimestampOnlyVerificationReleasesSequenceOnlyQuota(t *testing.T) {
+	const model = "claude-review-sequence-quota"
+	for name, credentialScope := range map[string]bool{"credential": true, "model": false} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			a, b := reviewQuotaPair(now.Add(-time.Hour))
+			failure := reviewQuotaFailure(a.ID, model, credentialScope)
+			failure.ExecutionSeq = 1
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, failure, now, CredentialResultPolicy{})
+			if !reviewQuotaExceeded(a, model, credentialScope) || !reviewQuotaExceeded(b, model, credentialScope) {
+				t.Fatalf("setup: want the sequence-only quota on both logins")
+			}
+
+			verifiedAt := now.Add(time.Second)
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID: a.ID, Provider: "claude", Model: model, StartedAt: verifiedAt, ObservedAt: verifiedAt,
+				Success: true, OperatorVerify: true, CompletedResponse: true,
+			}, verifiedAt, CredentialResultPolicy{})
+			if reviewQuotaExceeded(a, model, credentialScope) || reviewQuotaExceeded(b, model, credentialScope) {
+				t.Fatalf("timestamp-only verification left the sequence-only quota: a=%v b=%v", reviewQuotaExceeded(a, model, credentialScope), reviewQuotaExceeded(b, model, credentialScope))
+			}
+		})
+	}
+}
+
+func TestAccountGroupTimestampOnlyVerificationIgnoresEarlierResetSequence(t *testing.T) {
+	const model = "claude-review-reset-sequence"
+	for name, credentialScope := range map[string]bool{"credential": true, "model": false} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			a, b := reviewQuotaPair(now.Add(-time.Hour))
+			ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, 1, now)
+			failure := reviewQuotaFailure(a.ID, model, credentialScope)
+			failure.ExecutionSeq = 2
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, failure, now.Add(time.Second), CredentialResultPolicy{})
+			if !reviewQuotaExceeded(a, model, credentialScope) || !reviewQuotaExceeded(b, model, credentialScope) {
+				t.Fatalf("setup: want the post-reset quota on both logins")
+			}
+
+			verifiedAt := now.Add(2 * time.Second)
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID: a.ID, Provider: "claude", Model: model, StartedAt: verifiedAt, ObservedAt: verifiedAt,
+				Success: true, OperatorVerify: true, CompletedResponse: true,
+			}, verifiedAt, CredentialResultPolicy{})
+			if reviewQuotaExceeded(a, model, credentialScope) || reviewQuotaExceeded(b, model, credentialScope) {
+				t.Fatalf("timestamp-only verification after a reset left the quota: a=%v b=%v", reviewQuotaExceeded(a, model, credentialScope), reviewQuotaExceeded(b, model, credentialScope))
+			}
+		})
+	}
+}
