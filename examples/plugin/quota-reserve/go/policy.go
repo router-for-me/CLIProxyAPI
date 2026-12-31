@@ -26,9 +26,8 @@ type config struct {
 }
 
 type window struct {
-	used          float64
-	reset         int64
-	earliestReset int64
+	used  float64
+	reset int64
 }
 
 type account struct {
@@ -66,6 +65,8 @@ func (p *policy) configure(cfg config) error {
 }
 
 // readWindow converts provider-specific counters to a percentage and a Unix reset time.
+// It ignores Codex relative resets: duplex turns inherit connection-wide headers,
+// so the record does not show when the delay was observed.
 func readWindow(u *pluginapi.UsageRecord, prefix string, now int64) window {
 	h := u.ResponseHeaders
 	usedKey, resetKey, scale := "-Used-Percent", "-Reset-At", 1.0
@@ -77,23 +78,11 @@ func readWindow(u *pluginapi.UsageRecord, prefix string, now int64) window {
 	if err != nil || math.IsNaN(used) || used < 0 || used > 100 {
 		return window{}
 	}
-	text := h.Get(prefix + resetKey)
-	var reset, earliestReset int64
-	if text == "" && u.Provider == "codex" && !u.RequestedAt.IsZero() {
-		seconds, errSeconds := strconv.ParseInt(h.Get(prefix+"-Reset-After-Seconds"), 10, 64)
-		if errSeconds != nil || seconds <= 0 || seconds > maxWindowSeconds {
-			return window{}
-		}
-		reset = u.RequestedAt.Add(u.Latency).Unix() + seconds
-		earliestReset = u.RequestedAt.Unix() + seconds
-	} else {
-		reset, err = strconv.ParseInt(text, 10, 64)
-		earliestReset = reset
-	}
-	if err != nil || reset < earliestReset || reset <= now || reset > now+maxWindowSeconds {
+	reset, err := strconv.ParseInt(h.Get(prefix+resetKey), 10, 64)
+	if err != nil || reset <= now || reset > now+maxWindowSeconds {
 		return window{}
 	}
-	return window{used: used, reset: reset, earliestReset: earliestReset}
+	return window{used: used, reset: reset}
 }
 
 func (p *policy) observe(u pluginapi.UsageRecord, now int64) {
@@ -130,11 +119,9 @@ func (w *window) merge(sample window, now int64) {
 		return
 	}
 	switch {
-	case w.reset <= now || sample.earliestReset > w.reset:
+	case w.reset <= now || sample.reset > w.reset:
 		*w = sample
-	case sample.reset >= w.earliestReset:
-		w.earliestReset = max(w.earliestReset, sample.earliestReset)
-		w.reset = min(w.reset, sample.reset)
+	case sample.reset == w.reset:
 		w.used = max(w.used, sample.used)
 	}
 }

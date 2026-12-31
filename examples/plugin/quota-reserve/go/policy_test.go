@@ -116,61 +116,36 @@ func TestReconfigureValidatesBeforeReplacingPolicy(t *testing.T) {
 	}
 }
 
-func TestCodexRelativeReset(t *testing.T) {
+// Duplex turns inherit connection-wide headers, so a relative reset has no reliable start time.
+func TestCodexInheritedRelativeResetDoesNotRenewBlock(t *testing.T) {
 	p := newPolicy(t)
 	u := pluginapi.UsageRecord{
-		Provider: "codex", AuthIndex: "shared", RequestedAt: time.Unix(100, 0),
-		ResponseHeaders: http.Header{"X-Codex-Primary-Reset-After-Seconds": {"400"}},
-	}
-	report := func(used string, latency time.Duration) {
-		u.Latency = latency
-		u.ResponseHeaders.Set("X-Codex-Primary-Used-Percent", used)
-		p.observe(u, 140)
-	}
-	report("50", 30*time.Second)
-	report("90", time.Second)
-	if got := p.admit("shared", "", "req", 150).ResponseHeaders.Get("Retry-After"); got != "351" {
-		t.Fatalf("estimated reset: Retry-After = %q, want 351", got)
-	}
-	p.observe(sample("codex", "X-Codex-Primary", "50", 500), 140)
-	report("10", 30*time.Second)
-	if got := p.admit("shared", "", "req", 150).ResponseHeaders.Get("Retry-After"); got != "350" {
-		t.Fatalf("absolute reset: Retry-After = %q, want 350", got)
-	}
-	p.observe(u, 540)
-	if p.admit("shared", "", "req", 540).Terminate {
-		t.Fatal("late callback resurrected expired quota")
-	}
-}
-
-func TestCodexEstimatedWindowRollover(t *testing.T) {
-	previous := pluginapi.UsageRecord{
-		Provider: "codex", AuthIndex: "shared", RequestedAt: time.Unix(100, 0), Latency: 30 * time.Second,
+		Provider: "codex", AuthIndex: "shared", RequestedAt: time.Unix(100, 0), Latency: time.Second,
 		ResponseHeaders: http.Header{
 			"X-Codex-Primary-Used-Percent":        {"90"},
 			"X-Codex-Primary-Reset-After-Seconds": {"400"},
 		},
 	}
-	for _, kind := range []string{"absolute", "relative"} {
-		t.Run(kind, func(t *testing.T) {
-			guard := newPolicy(t)
-			guard.observe(previous, 130)
-			if !guard.admit("shared", "", "before", 499).Terminate {
-				t.Fatal("previous window did not reserve quota")
-			}
-			next := sample("codex", "X-Codex-Primary", "1", 18500)
-			if kind == "relative" {
-				next.RequestedAt = time.Unix(501, 0)
-				next.Latency = time.Second
-				next.ResponseHeaders.Del("X-Codex-Primary-Reset-At")
-				next.ResponseHeaders.Set("X-Codex-Primary-Reset-After-Seconds", "17999")
-			}
-			guard.observe(next, 502)
-			guard.observe(previous, 503)
-			if guard.admit("shared", "", "after", 504).Terminate {
-				t.Fatal("previous peak carried into the new window")
-			}
-		})
+	p.observe(u, 101)
+	u.RequestedAt = time.Unix(502, 0)
+	p.observe(u, 503)
+	if got := p.admit("shared", "", "req", 504); got.Terminate {
+		t.Fatalf("inherited headers renewed an expired window: Retry-After = %q", got.ResponseHeaders.Get("Retry-After"))
+	}
+}
+
+func TestCodexInheritedAbsoluteResetExpires(t *testing.T) {
+	p := newPolicy(t)
+	u := sample("codex", "X-Codex-Primary", "90", 501)
+	u.ResponseHeaders.Set("X-Codex-Primary-Reset-After-Seconds", "400")
+	p.observe(u, 101)
+	if got := p.admit("shared", "", "req", 150).ResponseHeaders.Get("Retry-After"); got != "351" {
+		t.Fatalf("Retry-After = %q, want 351", got)
+	}
+	u.RequestedAt, u.Latency = time.Unix(502, 0), time.Second
+	p.observe(u, 503)
+	if p.admit("shared", "", "req", 504).Terminate {
+		t.Fatal("inherited headers renewed an expired window")
 	}
 }
 
