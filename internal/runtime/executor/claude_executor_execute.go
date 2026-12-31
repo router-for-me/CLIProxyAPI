@@ -11,6 +11,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	claudegemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/gemini"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -19,8 +20,8 @@ import (
 
 func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if errExpand := expandClaudeResponsesCompaction(&req, &opts); errExpand != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := expandClaudeResponsesCompaction(ctx, &req, &opts); errExpand != nil {
+		return resp, compactionExpandError(errExpand)
 	}
 	if claudeResponsesCompactionRequested(req, opts) {
 		return e.executeClaudeCompaction(ctx, auth, req, opts)
@@ -69,23 +70,35 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	wirePolicy, wireSettings := resolveClaudeWirePolicy(e.cfg, auth, apiKey, claudeCodeDetection.Confirmed)
 	confirmedClaudeCode := isEffectiveConfirmedClaudeCode(claudeCodeDetection, wirePolicy)
 	ctx = e.pinResponsesSystemItemPlacement(ctx, auth, from, upstreamModel, wirePolicy, wireSettings)
+	ctx = e.pinResponsesInlineAdditionalTools(ctx, auth, from, baseURL, upstreamModel, wirePolicy)
 	claudeSessionID := ""
+	datePinSessionID := ""
+	if fp.ProfileClaudeCodeCLI || wirePolicy.Cloak {
+		datePinSessionID = helps.ClaudeDatePinSessionIDForRequestWithContext(ctx, incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata)
+	}
 	if fp.ProfileClaudeCodeCLI {
-		claudeSessionID = helps.ClaudeAgentSessionUUIDForRequest(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata)
+		claudeSessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, auth, apiKey, opts.Metadata, req.Metadata)
 	}
 
 	continuityCtx := &helps.ClaudeContinuityContext{}
 	ctx = helps.WithClaudeContinuityContext(ctx, continuityCtx)
 	ctx = helps.WithIncomingHeaders(ctx, incomingHeaders)
 	ctx = helps.WithClaudeExecutionMetadata(ctx, helps.ClaudeRequestHasExecutionMetadata(opts.Metadata, req.Metadata))
+	ctx = helps.WithClaudeExplicitSession(ctx, helps.ClaudeHasExplicitSessionIdentity(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata))
 	if claudeSessionID != "" {
 		ctx = helps.WithClaudeSessionID(ctx, claudeSessionID)
+	}
+	if datePinSessionID != "" {
+		ctx = helps.WithClaudeDatePinSessionID(ctx, datePinSessionID)
 	}
 
 	webSearchSessionKey, webSearchTTL, webSearchLimit := e.claudeWebSearchResultCacheScope(ctx, auth, from, req, opts, originalPayload)
 	ctx = helps.WithClaudeWebSearchResultRestore(ctx, webSearchSessionKey, webSearchTTL)
 
 	isCompat := helps.APIKeyModelIsCompat(req)
+	if isCompat && responseFormat == sdktranslator.FormatGemini {
+		ctx = claudegemini.WithCompatThoughtSignature(ctx, true)
+	}
 	originalTranslated, body, err := helps.TranslateRequestPairReturningError(ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, upstreamStream, isCompat)
 	if err != nil {
 		return resp, err
@@ -94,7 +107,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	helps.SetStringIfDifferentDoc(doc, "model", upstreamModel)
 	helps.NormalizeClaudeToolChoiceDoc(e.upstreamRequestLogProvider(), upstreamModel, doc)
 
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
+	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
 		return resp, err
 	}
 	helps.RestoreClaudeWebSearchResultsContextDoc(ctx, doc, webSearchSessionKey, webSearchTTL)
@@ -131,11 +144,25 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if !isProbeOrHelper {
 		isProbeOrHelper = isClaudeProbeOrHelperRequestDoc(doc)
 	}
+	passthroughFirstParty := confirmedClaudeCode && !cloaked && !wirePolicy.ExplicitNever && !wirePolicy.Uncloak && fp.ProfileClaudeCodeCLI && isAnthropicUpstreamBase(baseURL)
+	if passthroughFirstParty && !isProbeOrHelper && !claudeCodeDetection.HelperProfile {
+		if errBilling := completeClaudePassthroughBillingTurnFieldsDoc(ctx, e.cfg, auth, incomingHeaders, doc, cchSigning, claudeCodeDetection.Entrypoint, isProbeOrHelper); errBilling != nil {
+			return resp, errBilling
+		}
+	}
 	if continuityCtx.Initialized {
 		diagnosticsState = claudeDiagnosticsRequestState{
-			key:      continuityCtx.Key,
-			sequence: continuityCtx.Sequence,
-			promptID: continuityCtx.PromptID,
+			key:                   continuityCtx.Key,
+			sequence:              continuityCtx.Sequence,
+			promptID:              continuityCtx.PromptID,
+			promptIndex:           continuityCtx.PromptIndex,
+			turnIndex:             continuityCtx.TurnIndex,
+			hasCounters:           true,
+			requestHash:           continuityCtx.RequestHash,
+			sentPreviousMessageID: continuityCtx.PreviousMessageID,
+			sentPreviousRequestID: continuityCtx.PreviousRequestID,
+			isReplay:              continuityCtx.IsReplay,
+			replayBaseSequence:    continuityCtx.ReplayBaseSequence,
 		}
 	}
 	contextManagementState := claudeCodeContextManagementState{
@@ -144,13 +171,16 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	if contextManagementState.eligible {
 		contextManagementState.automaticallyInjected = injectClaudeCodeContextManagementDoc(doc)
-		if fp.InjectDiagnostics && !isProbeOrHelper {
-			if continuityCtx.Initialized {
-				diagnosticsState = injectClaudeDiagnosticsWithStateDoc(doc, continuityCtx.Key, continuityCtx.Sequence, continuityCtx.PreviousMessageID, continuityCtx.PromptID)
-			} else {
-				diagnosticsState = injectClaudeDiagnosticsDoc(doc, auth, claudeSessionID)
-			}
+	}
+	diagnosticsEligible := isAnthropicUpstreamBase(baseURL) && fp.InjectDiagnostics && !isProbeOrHelper && !claudeCodeDetection.HelperProfile && (cloaked || (passthroughFirstParty && !doc.Get("diagnostics").Exists()))
+	placeSynthesizedDiagnosticsBeforeStream := false
+	if diagnosticsEligible {
+		if continuityCtx.Initialized {
+			diagnosticsState = injectClaudeDiagnosticsWithContinuityDoc(doc, *continuityCtx)
+		} else {
+			diagnosticsState = injectClaudeDiagnosticsDoc(doc, auth, claudeSessionID)
 		}
+		placeSynthesizedDiagnosticsBeforeStream = !cloaked && diagnosticsState.key != ""
 	}
 
 	ensureModelMaxTokensDoc(doc, baseModel)
@@ -170,6 +200,10 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if cpaOwnsCacheControl {
 		ensureCacheControlDoc(doc)
 	}
+
+	// Capture caller-declared explicit TTLs before 4-block eviction can remove an
+	// early caller breakpoint (e.g. tools[0] with explicit ttl:"5m").
+	preEvictHas5m, preEvictHas1h := detectClaudeExplicitCacheTTLsDoc(doc)
 
 	// Enforce Anthropic's cache_control block limit (max 4 breakpoints per request).
 	// Cloaking and ensureCacheControl may push the total over 4 when the client
@@ -191,17 +225,14 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	// probes omit both 1h cache and extended-cache-ttl.
 	isSubagent := isClaudeSubagentRequestDoc(incomingHeaders, doc)
 	subagent1h := isSubagent && claudeSubagentRequests1hDoc(incomingHeaders, doc)
-	if cpaOwnsCacheControl && fp.ProfileClaudeCodeCLI && (!isSubagent || subagent1h) && !isProbeOrHelper {
-		upgradeClaudeCacheControlTTLDoc(doc, claudeCacheControlTTL1h)
-	} else if (isProbeOrHelper || (isSubagent && !subagent1h)) && !explicitCacheMode {
-		stripClaudeCacheControlTTLDoc(doc)
-	}
+	applyClaudeCacheControlTTLPolicyDoc(doc, cpaOwnsCacheControl, cloaked, fp, wireSettings, isSubagent, subagent1h, isProbeOrHelper, explicitCacheMode, preEvictHas5m, preEvictHas1h)
 
 	// Normalize TTL values to prevent ordering violations under prompt-caching-scope-2026-01-05.
 	// A 1h-TTL block must not appear after a 5m-TTL block in evaluation order (tools→system→messages).
 	if !explicitCacheMode {
 		normalizeCacheControlTTLDoc(doc)
 	}
+	normalizeCacheControlScopeDoc(doc)
 	// Set the built-in transport default before the explicit payload barrier.
 	// Native non-stream Haiku helper requests omit stream rather than sending
 	// false, so preserve that measured wire shape when the transport agrees.
@@ -233,10 +264,26 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			helps.ObfuscateSensitiveWordsDoc(doc, matcher)
 		}
 	}
+	var stabilizedProfile *helps.ClaudeDeviceProfile
+	if confirmedClaudeCode && !cloaked && !wirePolicy.ExplicitNever && !wirePolicy.Uncloak && helps.ClaudeDeviceProfileStabilizationEnabled(e.cfg) {
+		resolvedProfile, errProfile := helps.ResolveClaudeDeviceProfileRequired(ctx, auth, apiKey, incomingHeaders, e.cfg)
+		if errProfile != nil {
+			return resp, errProfile
+		}
+		stabilizedProfile = &resolvedProfile
+		stabilizedProfile.UserAgent = helps.ClaudeUserAgentWithEntrypoint(stabilizedProfile.UserAgent, claudeCodeDetection.Entrypoint)
+		if errRewrite := rewriteClaudeBillingHeaderIdentityDoc(doc, *stabilizedProfile, cchSigning); errRewrite != nil {
+			return resp, errRewrite
+		}
+	}
 	cchBilling := ""
 	if cchSigning {
 		if !claudeCodeDetection.HelperProfile || claudeBodyNeedsBillingFallbackDoc(doc) {
-			cchBilling = claudeCCHFallbackBillingHeaderDoc(ctx, e.cfg, doc, claudeCodeDetection.Entrypoint)
+			fallbackEntrypoint := claudeCodeDetection.Entrypoint
+			if cloaked {
+				fallbackEntrypoint = wireSettings.effectiveEntrypoint()
+			}
+			cchBilling = claudeCCHFallbackBillingHeaderDoc(ctx, e.cfg, auth, doc, fallbackEntrypoint)
 		}
 		err = ensureClaudeBillingHeaderCCHPlaceholderDoc(doc, cchBilling)
 		if err != nil {
@@ -249,6 +296,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	applyClaudePreservedThinkingBindingDoc(doc)
 	// Keep built-in cleanup before the final user payload rules.
+	stripEmptyAnthropicTextBlocksDoc(doc, baseURL)
 	stripPromptCacheOptionsDoc(doc)
 	// User rules match the fully prepared business body and are applied only once.
 	touchedPayloadPaths := helps.ApplyPayloadConfigWithTrackedPathsDoc(
@@ -257,10 +305,15 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		"diagnostics", "betas",
 	)
 	if touchedPayloadPaths["diagnostics"] {
-		diagnosticsState = claudeDiagnosticsRequestState{}
+		diagnosticsState.skipMessageIDCommit = true
 	}
 	extraBetas, _ = extractAndRemoveBetasDoc(doc)
 	bodyForUpstream := doc.Bytes()
+	if cloaked {
+		bodyForUpstream = helps.OrderClaudeTopLevelKeysBytes(bodyForUpstream)
+	} else if placeSynthesizedDiagnosticsBeforeStream {
+		bodyForUpstream = helps.MoveClaudeTopLevelKeyBeforeBytes(bodyForUpstream, "diagnostics", "stream")
+	}
 	body = bodyForUpstream
 	bodyForTranslation := bodyForUpstream
 	advisorState.FilterUnknownIDsFromFinalBody(bodyForUpstream)
@@ -275,11 +328,11 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		return resp, errMidSystem
 	}
 	reporter.SetTranslatedReasoningEffort(bodyForUpstream, to.String())
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyForUpstream))
+	httpReq, err := http.NewRequestWithContext(withClaudeBodyCacheFinalized(ctx, true), http.MethodPost, url, bytes.NewReader(bodyForUpstream))
 	if err != nil {
 		return resp, err
 	}
-	if errHeaders := applyClaudeHeadersWithNativeProfile(
+	if errHeaders := applyClaudeHeadersWithDeviceProfile(
 		httpReq,
 		auth,
 		apiKey,
@@ -290,6 +343,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		incomingHeaders,
 		confirmedClaudeCode && !cloaked,
 		claudeCodeDetection.HelperProfile,
+		stabilizedProfile,
 		claudeSessionID,
 	); errHeaders != nil {
 		return resp, errHeaders
@@ -314,7 +368,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, err := doClaudeUpstreamRequest(httpClient, httpReq)
+	httpResp, err := doClaudeUpstreamRequest(httpClient, httpReq, bodyForUpstream, e.cfg)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, wrapClaudeFastRequestError(fastRequest, 0, err)

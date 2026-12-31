@@ -9,6 +9,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 const (
@@ -184,16 +185,16 @@ func (pr *pendingRequest) cancelWithError(cause error) {
 		msg := Message{Type: MessageTypeError, Payload: map[string]any{"error": cause.Error()}}
 		select {
 		case pr.ch <- msg:
+			close(pr.ch)
 		default:
-			select {
-			case <-pr.ch:
-			default:
-			}
-			select {
-			case pr.ch <- msg:
-			default:
-			}
+			// Preserve all already-buffered data messages instead of evicting the
+			// oldest frame; deliver the terminal error once the consumer frees a slot.
+			go func(ch chan Message, errMsg Message) {
+				defer close(ch)
+				ch <- errMsg
+			}(pr.ch, msg)
 		}
+		return
 	}
 	close(pr.ch)
 }
@@ -341,6 +342,11 @@ func (s *session) send(ctx context.Context, msg Message) error {
 		return fmt.Errorf("set write deadline: %w", err)
 	}
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
+	if observer := usage.UpstreamObserverFromContext(ctx); observer != nil && msg.Type == MessageTypeHTTPReq {
+		method, _ := msg.Payload["method"].(string)
+		target, _ := msg.Payload["url"].(string)
+		observer.ObserveRelay(method, target)
+	}
 	if err := s.conn.WriteJSON(msg); err != nil {
 		return fmt.Errorf("write json: %w", err)
 	}

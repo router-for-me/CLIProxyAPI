@@ -18,11 +18,28 @@ import (
 )
 
 type convertAntigravityGeminiParams struct {
-	SawResponse     bool
-	SawFinishReason bool
-	ModelVersion    string
-	ResponseID      string
-	UsageMetadata   []byte
+	SawResponse         bool
+	SawFinishReason     bool
+	ModelVersion        string
+	ResponseID          string
+	UsageMetadata       []byte
+	ToolNameMap         map[string]string
+	ToolNameMapResolved bool
+}
+
+// toolNameMap resolves the sanitized-to-original tool name map at most once per stream,
+// caching a nil result when no tool required renaming.
+func (p *convertAntigravityGeminiParams) toolNameMap(originalRequestRawJSON []byte) map[string]string {
+	if p == nil {
+		return util.DisambiguatedToolNameMap(originalRequestRawJSON)
+	}
+	if !p.ToolNameMapResolved {
+		if p.ToolNameMap == nil {
+			p.ToolNameMap = util.DisambiguatedToolNameMap(originalRequestRawJSON)
+		}
+		p.ToolNameMapResolved = true
+	}
+	return p.ToolNameMap
 }
 
 // observe records the metadata required to synthesize a faithful terminal chunk
@@ -32,16 +49,8 @@ func (p *convertAntigravityGeminiParams) observe(rawJSON []byte) {
 		p.SawResponse = translatorcommon.HasAntigravityResponsePayload(rawJSON)
 	}
 	if !p.SawFinishReason {
-		for _, path := range []string{"response.candidates", "candidates"} {
-			for _, candidate := range ojson.GetBytesNoCopy(rawJSON, path).Array() {
-				if candidate.Get("finishReason").String() != "" {
-					p.SawFinishReason = true
-					break
-				}
-			}
-			if p.SawFinishReason {
-				break
-			}
+		if _, ok := translatorcommon.AntigravityTerminalFinishReason(rawJSON); ok {
+			p.SawFinishReason = true
 		}
 	}
 	if p.ModelVersion == "" {
@@ -51,9 +60,14 @@ func (p *convertAntigravityGeminiParams) observe(rawJSON []byte) {
 		p.ResponseID = firstStringValue(rawJSON, "response.responseId", "responseId")
 	}
 	// Keep the latest usage snapshot. FilterSSEUsageMetadata renames non-terminal
-	// usage to cpaUsageMetadata, so both spellings must be tracked.
-	for _, path := range []string{"response.usageMetadata", "response.cpaUsageMetadata", "usageMetadata", "cpaUsageMetadata"} {
-		if usage := ojson.GetBytesNoCopy(rawJSON, path); usage.Exists() {
+	// usage to cpaUsageMetadata, so both camelCase and snake_case spellings must be tracked.
+	for _, path := range []string{
+		"response.usageMetadata", "response.usage_metadata",
+		"response.cpaUsageMetadata", "response.cpa_usage_metadata",
+		"usageMetadata", "usage_metadata",
+		"cpaUsageMetadata", "cpa_usage_metadata",
+	} {
+		if usage := ojson.GetBytesNoCopy(rawJSON, path); usage.IsObject() {
 			p.UsageMetadata = append(p.UsageMetadata[:0], usage.Raw...)
 			break
 		}
@@ -140,7 +154,7 @@ func ConvertAntigravityResponseToGemini(ctx context.Context, _ string, originalR
 
 	if alt, ok := ctx.Value("alt").(string); ok {
 		var chunk []byte
-		nameMap := util.DisambiguatedToolNameMap(originalRequestRawJSON)
+		nameMap := state.toolNameMap(originalRequestRawJSON)
 		if alt == "" {
 			if response := util.GetGJSONBytesNoCopy(rawJSON, "response"); response.Exists() {
 				chunk = geminiResponseBytes(rawJSON, response)

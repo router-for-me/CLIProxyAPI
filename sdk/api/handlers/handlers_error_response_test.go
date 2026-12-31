@@ -946,3 +946,421 @@ func TestWriteErrorResponse_ContextCanceledUses499(t *testing.T) {
 		t.Fatalf("status = %d, want %d", recorder.Code, clienterror.StatusClientClosedRequest)
 	}
 }
+
+type explicitSchedulerRejectStubError struct {
+	base       *coreauth.Error
+	body       string
+	retryAfter string
+}
+
+func (e *explicitSchedulerRejectStubError) Error() string                      { return e.body }
+func (e *explicitSchedulerRejectStubError) Unwrap() error                      { return e.base }
+func (e *explicitSchedulerRejectStubError) StatusCode() int                    { return e.base.HTTPStatus }
+func (e *explicitSchedulerRejectStubError) IsExplicitSchedulerRejection() bool { return true }
+func (e *explicitSchedulerRejectStubError) SafeResponseHeaders() http.Header {
+	if e.retryAfter == "" {
+		return nil
+	}
+	return http.Header{"Retry-After": []string{e.retryAfter}}
+}
+
+func TestEnrichAuthSelectionError_LeavesExplicitSchedulerRejectionUntouched(t *testing.T) {
+	err := &explicitSchedulerRejectStubError{
+		base: &coreauth.Error{
+			Code:       "auth_unavailable",
+			Message:    "Plan quota exhausted",
+			HTTPStatus: http.StatusTooManyRequests,
+		},
+		body:       `{"error":{"code":"usage_limit_reached","type":"usage_limit_reached","message":"Plan quota exhausted"}}`,
+		retryAfter: "3600",
+	}
+
+	if isAuthSelectionUnavailable(err) {
+		t.Fatal("isAuthSelectionUnavailable() = true, want false for explicit scheduler rejection")
+	}
+	out := enrichAuthSelectionError(err, []string{"codex"}, "synthetic-quota-model")
+	if out != err {
+		t.Fatalf("enrichAuthSelectionError() modified explicit scheduler rejection: got %T (%v)", out, out)
+	}
+}
+
+type issue8832TOSStubError struct {
+	status     int
+	msg        string
+	appealURL  string
+	appealText string
+}
+
+func (e issue8832TOSStubError) Error() string                { return e.msg }
+func (e issue8832TOSStubError) StatusCode() int              { return e.status }
+func (e issue8832TOSStubError) IsTerminalTOSViolation() bool { return true }
+func (e issue8832TOSStubError) ErrorCode() string            { return "tos_violation" }
+func (e issue8832TOSStubError) TOSAppealMetadata() map[string]string {
+	if e.appealURL == "" && e.appealText == "" {
+		return nil
+	}
+	return map[string]string{
+		"tos_appeal_url":      e.appealURL,
+		"tos_appeal_url_text": e.appealText,
+	}
+}
+
+func TestBuildErrorResponseBodyWithError_SessionAuthUnavailablePreservesCode(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		msg    string
+	}{
+		{
+			name:   "local_429_bound_auth_unavailable",
+			status: http.StatusTooManyRequests,
+			msg:    "bound session credential is unavailable",
+		},
+		{
+			name:   "home_503_bound_auth_unavailable",
+			status: http.StatusServiceUnavailable,
+			msg:    "bound Home session credential is unavailable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			authErr := &coreauth.Error{
+				Code:       "session_auth_unavailable",
+				Message:    tc.msg,
+				Retryable:  false,
+				HTTPStatus: tc.status,
+			}
+			body := BuildErrorResponseBodyWithError(tc.status, authErr.Error(), authErr)
+			var payload struct {
+				Error struct {
+					Type      string `json:"type"`
+					Code      string `json:"code"`
+					Message   string `json:"message"`
+					Retryable *bool  `json:"retryable"`
+				} `json:"error"`
+			}
+			if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+				t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+			}
+			if payload.Error.Code != "session_auth_unavailable" {
+				t.Fatalf("code = %q, want session_auth_unavailable (body=%s)", payload.Error.Code, string(body))
+			}
+			if payload.Error.Type == "rate_limit_error" {
+				t.Fatalf("type = %q, must not be rate_limit_error (body=%s)", payload.Error.Type, string(body))
+			}
+			if payload.Error.Type != "server_error" {
+				t.Fatalf("type = %q, want server_error (body=%s)", payload.Error.Type, string(body))
+			}
+			if payload.Error.Retryable == nil || *payload.Error.Retryable {
+				t.Fatalf("retryable = %v, want false (body=%s)", payload.Error.Retryable, string(body))
+			}
+			if !strings.Contains(payload.Error.Message, tc.msg) {
+				t.Fatalf("message = %q, want to contain %q", payload.Error.Message, tc.msg)
+			}
+		})
+	}
+}
+
+func TestBuildErrorResponseBodyWithError_TOSViolationNonJSONPreservesCodeAndAppeal(t *testing.T) {
+	const appealURL = "https://forms.gle/test-appeal-8832"
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "typed_executor_oauth_tos_error",
+			err: issue8832TOSStubError{
+				status:     http.StatusForbidden,
+				msg:        "account suspended for violating Google Terms of Service",
+				appealURL:  appealURL,
+				appealText: "Submit appeal",
+			},
+		},
+		{
+			name: "coreauth_tos_error_with_metadata",
+			err: &coreauth.Error{
+				Code:       "tos_violation",
+				Message:    "account suspended",
+				HTTPStatus: http.StatusForbidden,
+				Metadata: map[string]string{
+					"tos_appeal_url":      appealURL,
+					"tos_appeal_url_text": "Submit appeal",
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := BuildErrorResponseBodyWithError(http.StatusForbidden, tc.err.Error(), tc.err)
+			var payload struct {
+				Error struct {
+					Type      string `json:"type"`
+					Code      string `json:"code"`
+					Message   string `json:"message"`
+					AppealURL string `json:"appeal_url"`
+					Retryable *bool  `json:"retryable"`
+				} `json:"error"`
+			}
+			if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+				t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+			}
+			if payload.Error.Type != "permission_error" {
+				t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+			}
+			if payload.Error.Code != "tos_violation" {
+				t.Fatalf("code = %q, want tos_violation (body=%s)", payload.Error.Code, string(body))
+			}
+			if payload.Error.Retryable == nil || *payload.Error.Retryable {
+				t.Fatalf("retryable = %v, want false (body=%s)", payload.Error.Retryable, string(body))
+			}
+			if payload.Error.AppealURL != appealURL {
+				t.Fatalf("appeal_url = %q, want %q (body=%s)", payload.Error.AppealURL, appealURL, string(body))
+			}
+			if !strings.Contains(payload.Error.Message, appealURL) {
+				t.Fatalf("message = %q, want to include appeal URL %q", payload.Error.Message, appealURL)
+			}
+		})
+	}
+
+	t.Run("redacts_plt_token_in_appeal_url", func(t *testing.T) {
+		const (
+			rawAppeal      = "https://accounts.google.com/appeal?plt=SECRET_APPEAL_PLT_8832&hl=en"
+			redactedAppeal = "https://accounts.google.com/appeal?plt=[REDACTED]&hl=en"
+		)
+		err := issue8832TOSStubError{
+			status:     http.StatusForbidden,
+			msg:        "account suspended for TOS violation",
+			appealURL:  rawAppeal,
+			appealText: "Submit appeal",
+		}
+		body := BuildErrorResponseBodyWithError(http.StatusForbidden, err.Error(), err)
+		if strings.Contains(string(body), "SECRET_APPEAL_PLT_8832") {
+			t.Fatalf("public error body leaked raw plt token: %s", string(body))
+		}
+		var payload struct {
+			Error struct {
+				AppealURL string `json:"appeal_url"`
+				Message   string `json:"message"`
+			} `json:"error"`
+		}
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.AppealURL != redactedAppeal {
+			t.Fatalf("appeal_url = %q, want %q", payload.Error.AppealURL, redactedAppeal)
+		}
+		if !strings.Contains(payload.Error.Message, redactedAppeal) {
+			t.Fatalf("message = %q, want to include redacted appeal URL %q", payload.Error.Message, redactedAppeal)
+		}
+	})
+}
+
+func TestWriteErrorResponse_DevinContentPolicyUses403UnauthorizedClient(t *testing.T) {
+	const devinPolicyMsg = "devin upstream error (permission_denied): Your request was blocked by our content policy. Please remove sensitive or unsafe content from your prompt, memories, and other settings and try again."
+
+	t.Run("write_error_response_returns_403_and_unauthorized_client", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+		handler := NewBaseAPIHandlers(nil, nil)
+		handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
+			StatusCode: http.StatusForbidden,
+			Error:      errors.New(devinPolicyMsg),
+		})
+
+		if recorder.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusForbidden)
+		}
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(recorder.Body.Bytes(), &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, recorder.Body.String())
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, recorder.Body.String())
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, recorder.Body.String())
+		}
+		if payload.Error.Message != devinPolicyMsg {
+			t.Fatalf("message = %q, want %q", payload.Error.Message, devinPolicyMsg)
+		}
+	})
+
+	t.Run("build_error_response_body_without_error_cause_uses_unauthorized_client", func(t *testing.T) {
+		body := BuildErrorResponseBody(http.StatusForbidden, devinPolicyMsg)
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, string(body))
+		}
+	})
+
+	t.Run("response_body_only_error_uses_unauthorized_client", func(t *testing.T) {
+		err := responseBodyOnlyTestError{
+			status: http.StatusForbidden,
+			body:   []byte(devinPolicyMsg),
+		}
+		body := BuildErrorResponseBodyWithError(http.StatusForbidden, "Forbidden", err)
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, string(body))
+		}
+	})
+
+	t.Run("other_403_paths_remain_insufficient_quota", func(t *testing.T) {
+		cases := []struct {
+			name string
+			msg  string
+		}{
+			{
+				name: "generic_forbidden",
+				msg:  "model access is not allowed for this account",
+			},
+			{
+				name: "devin_mcp_config_permission_denied",
+				msg:  "devin upstream error (permission_denied): Unable to process request due to an MCP configuration issue.",
+			},
+			{
+				name: "non_devin_provider_content_policy_permission_denied",
+				msg:  "permission_denied: Your request was blocked by our content policy.",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				body := BuildErrorResponseBodyWithError(http.StatusForbidden, tc.msg, errors.New(tc.msg))
+				var payload ErrorResponse
+				if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+					t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+				}
+				if payload.Error.Type != "permission_error" {
+					t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+				}
+				if payload.Error.Code != "insufficient_quota" {
+					t.Fatalf("code = %q, want insufficient_quota (body=%s)", payload.Error.Code, string(body))
+				}
+			})
+		}
+	})
+}
+
+func TestWriteErrorResponse_CloudflareSignatureBlockUses403UnauthorizedClient(t *testing.T) {
+	const cf1010Msg = "error code: 1010"
+
+	t.Run("write_error_response_returns_403_and_unauthorized_client", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+		handler := NewBaseAPIHandlers(nil, nil)
+		handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
+			StatusCode: http.StatusForbidden,
+			Error:      errors.New(cf1010Msg),
+		})
+
+		if recorder.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusForbidden)
+		}
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(recorder.Body.Bytes(), &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, recorder.Body.String())
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, recorder.Body.String())
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, recorder.Body.String())
+		}
+		if payload.Error.Message != cf1010Msg {
+			t.Fatalf("message = %q, want %q", payload.Error.Message, cf1010Msg)
+		}
+	})
+
+	t.Run("build_error_response_body_without_error_cause_uses_unauthorized_client", func(t *testing.T) {
+		body := BuildErrorResponseBody(http.StatusForbidden, cf1010Msg)
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, string(body))
+		}
+	})
+
+	t.Run("response_body_only_error_uses_unauthorized_client", func(t *testing.T) {
+		err := responseBodyOnlyTestError{
+			status: http.StatusForbidden,
+			body:   []byte(cf1010Msg),
+		}
+		body := BuildErrorResponseBodyWithError(http.StatusForbidden, "Forbidden", err)
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, string(body))
+		}
+	})
+
+	t.Run("wrapped_auth_error_uses_unauthorized_client", func(t *testing.T) {
+		err := &coreauth.Error{
+			Code:       coreauth.ErrorCodeRequestScoped,
+			HTTPStatus: http.StatusForbidden,
+			Message:    cf1010Msg,
+		}
+		body := BuildErrorResponseBodyWithError(http.StatusForbidden, err.Error(), err)
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, string(body))
+		}
+	})
+
+	t.Run("non_1010_403_paths_remain_insufficient_quota", func(t *testing.T) {
+		cases := []struct {
+			name string
+			msg  string
+		}{
+			{name: "prefix_collision_10100", msg: "error code: 10100"},
+			{name: "unrelated_prose", msg: "account disabled: error code: 1010"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				body := BuildErrorResponseBodyWithError(http.StatusForbidden, tc.msg, errors.New(tc.msg))
+				var payload ErrorResponse
+				if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+					t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+				}
+				if payload.Error.Code != "insufficient_quota" {
+					t.Fatalf("code = %q, want insufficient_quota (body=%s)", payload.Error.Code, string(body))
+				}
+			})
+		}
+	})
+}

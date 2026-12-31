@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
-	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -24,6 +23,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -666,7 +666,7 @@ func (h *Handler) registerAuthFromFileWithID(ctx context.Context, path string, d
 		if existing, ok := h.authManager.GetByID(trimmedID); ok && existing != nil {
 			auth.CreatedAt = existing.CreatedAt
 			if !coreauth.CredentialsChanged(existing, auth) {
-				if auth.LastRefreshedAt.IsZero() {
+				if auth.LastRefreshedAt.IsZero() || existing.LastRefreshedAt.After(auth.LastRefreshedAt) {
 					auth.LastRefreshedAt = existing.LastRefreshedAt
 				}
 				auth.NextRefreshAfter = existing.NextRefreshAfter
@@ -744,16 +744,21 @@ func (h *Handler) buildAuthFromFileData(path string, data []byte) (*coreauth.Aut
 	}
 	auth.ID = authID
 	auth.FileName = filepath.Base(path)
+	if resolvedKind := coreauth.ResolveFileAuthKind(auth); resolvedKind != "" {
+		if auth.Attributes == nil {
+			auth.Attributes = make(map[string]string)
+		}
+		auth.Attributes[coreauth.AttributeAuthKind] = resolvedKind
+	}
 	if hasLastRefresh {
 		auth.LastRefreshedAt = lastRefresh
 	}
 	if h != nil && h.authManager != nil {
 		if existing, ok := h.authManager.GetByID(authID); ok {
 			auth.CreatedAt = existing.CreatedAt
-			if !coreauth.CredentialsChanged(existing, auth) {
-				if !hasLastRefresh {
-					auth.LastRefreshedAt = existing.LastRefreshedAt
-				}
+			credChanged := coreauth.CredentialsChanged(existing, auth)
+			auth.LastRefreshedAt = coreauth.ReconcileLastRefreshedAt(existing, auth, credChanged)
+			if !credChanged {
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 			}
 			auth.Runtime = existing.Runtime
@@ -840,16 +845,9 @@ func (h *Handler) buildAuthsFromFileDataV8(path string, data []byte) ([]*coreaut
 			return nil, nil, fmt.Errorf("failed to read auth file: %w", errRead)
 		}
 	}
-	metadata, errParseMeta := parseV8AuthMetadataObject(data)
-	if errParseMeta != nil {
-		return nil, nil, fmt.Errorf("%w: %w", errInvalidAuthFile, errParseMeta)
-	}
-	coreauth.NormalizeCredentialMetadata(metadata)
-	if errWeight := coreauth.ValidateAuthWeight(&coreauth.Auth{Metadata: metadata}); errWeight != nil {
-		return nil, nil, fmt.Errorf("%w: %w", errInvalidAuthFile, errWeight)
-	}
-	if _, errExcluded := synthesizer.ExtractExcludedModelsFromMetadata(metadata); errExcluded != nil {
-		return nil, nil, fmt.Errorf("%w: %w", errInvalidAuthFile, errExcluded)
+	metadata, _, errMetadata := sdkAuth.DecodeOAuthFileMetadata(data, true)
+	if errMetadata != nil {
+		return nil, nil, fmt.Errorf("%w: %w", errInvalidAuthFile, errMetadata)
 	}
 
 	provider, _ := metadata["type"].(string)
@@ -934,6 +932,9 @@ func (h *Handler) buildAuthsFromFileDataV8(path string, data []byte) ([]*coreaut
 		if errWeight := coreauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
 			return nil, nil, fmt.Errorf("%w: %w", errInvalidAuthFile, errWeight)
 		}
+		if resolvedKind := coreauth.ResolveFileAuthKind(auth); resolvedKind != "" {
+			auth.Attributes[coreauth.AttributeAuthKind] = resolvedKind
+		}
 	}
 	auth.ID = authID
 	auth.FileName = defaultFileName
@@ -947,35 +948,24 @@ func (h *Handler) preserveExistingAuthFields(auth *coreauth.Auth, lastRefresh ti
 	if auth == nil {
 		return
 	}
-	if hasLastRefresh {
-		auth.LastRefreshedAt = lastRefresh
+	if auth.LastRefreshedAt.IsZero() {
+		if ts := auth.EffectiveLastRefreshedAt(); !ts.IsZero() {
+			auth.LastRefreshedAt = ts
+		} else if hasLastRefresh && !coreauth.IsPluginVirtualAuth(auth) {
+			auth.LastRefreshedAt = lastRefresh
+		}
 	}
 	if h != nil && h.authManager != nil && strings.TrimSpace(auth.ID) != "" {
 		if existing, ok := h.authManager.GetByID(auth.ID); ok && existing != nil {
 			auth.CreatedAt = existing.CreatedAt
-			if !coreauth.CredentialsChanged(existing, auth) {
-				if !hasLastRefresh {
-					auth.LastRefreshedAt = existing.LastRefreshedAt
-				}
+			credChanged := coreauth.CredentialsChanged(existing, auth)
+			auth.LastRefreshedAt = coreauth.ReconcileLastRefreshedAt(existing, auth, credChanged)
+			if !credChanged {
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 			}
 			auth.Runtime = existing.Runtime
 		}
 	}
-}
-
-func parseV8AuthMetadataObject(data []byte) (map[string]any, error) {
-	if len(bytes.TrimSpace(data)) == 0 || !ojson.ValidBytes(data) {
-		return nil, fmt.Errorf("invalid JSON payload")
-	}
-	parsed := ojson.ParseBytes(data)
-	if !parsed.IsObject() {
-		return nil, fmt.Errorf("auth file payload must be a JSON object")
-	}
-	if metadata, ok := parsed.Value().(map[string]any); ok && metadata != nil {
-		return metadata, nil
-	}
-	return make(map[string]any), nil
 }
 
 func (h *Handler) reconcileV8UploadedAuths(ctx context.Context, dst string, auths []*coreauth.Auth) error {

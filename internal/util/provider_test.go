@@ -3,7 +3,9 @@ package util_test
 import (
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
@@ -57,5 +59,41 @@ func TestMaskSensitiveHeaderValueMasksCookiesAndSecrets(t *testing.T) {
 
 	if got := util.MaskSensitiveHeaderValue("X-Request-Id", "req-plain-123"); got != "req-plain-123" {
 		t.Fatalf("MaskSensitiveHeaderValue(X-Request-Id) = %q, want unchanged", got)
+	}
+}
+
+func TestResolveAutoModel_PrefersExplicitlyRegisteredAutoModel(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	now := time.Now().Unix()
+	compatClientID := t.Name() + "-compat"
+	newerClientID := t.Name() + "-newer"
+
+	reg.RegisterClient(compatClientID, "openai-compatible-router", []*registry.ModelInfo{
+		{ID: "a-first", Created: now},
+		{ID: "auto", Created: now},
+	})
+	reg.RegisterClient(newerClientID, "codex", []*registry.ModelInfo{
+		{ID: "gpt-newer-auto-test", Created: now + 60},
+	})
+	t.Cleanup(func() {
+		reg.UnregisterClient(compatClientID)
+		reg.UnregisterClient(newerClientID)
+	})
+
+	if got := util.ResolveAutoModel("auto"); got != "auto" {
+		t.Fatalf("ResolveAutoModel(%q) = %q, want %q when explicitly registered", "auto", got, "auto")
+	}
+
+	// Transient suspension of the explicit "auto" client must stay bound to "auto"
+	// instead of silently falling back to another provider.
+	reg.SuspendClientModel(compatClientID, "auto", "cooldown")
+	if got := util.ResolveAutoModel("auto"); got != "auto" {
+		t.Fatalf("ResolveAutoModel(%q) while suspended = %q, want %q", "auto", got, "auto")
+	}
+
+	// Once the explicit "auto" registration is removed, global fallback resumes.
+	reg.UnregisterClient(compatClientID)
+	if got := util.ResolveAutoModel("auto"); got != "gpt-newer-auto-test" {
+		t.Fatalf("ResolveAutoModel(%q) after unregister = %q, want %q", "auto", got, "gpt-newer-auto-test")
 	}
 }

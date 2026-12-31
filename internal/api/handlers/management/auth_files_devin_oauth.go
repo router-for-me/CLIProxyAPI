@@ -44,6 +44,10 @@ func (h *Handler) devinCallbackURL() (string, error) {
 
 // RequestDevinToken starts the same callback/status flow used by the other WebUI providers.
 func (h *Handler) RequestDevinToken(c *gin.Context) {
+	h.requestDevinToken(c, false)
+}
+
+func (h *Handler) requestDevinToken(c *gin.Context, alwaysTrackOutcome bool) {
 	redirectURI, errRedirect := h.devinCallbackURL()
 	if errRedirect != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
@@ -73,11 +77,15 @@ func (h *Handler) RequestDevinToken(c *gin.Context) {
 	if cfg != nil {
 		authDir = cfg.AuthDir
 	}
-	go h.completeDevinOAuth(ctx, authDir, state, pkceCodes.CodeVerifier, authSvc)
+	go h.completeDevinOAuthWithOutcome(ctx, authDir, state, pkceCodes.CodeVerifier, authSvc, alwaysTrackOutcome)
 	c.JSON(http.StatusOK, respPayload)
 }
 
 func (h *Handler) completeDevinOAuth(ctx context.Context, authDir, state, codeVerifier string, authSvc devinOAuthService) {
+	h.completeDevinOAuthWithOutcome(ctx, authDir, state, codeVerifier, authSvc, false)
+}
+
+func (h *Handler) completeDevinOAuthWithOutcome(ctx context.Context, authDir, state, codeVerifier string, authSvc devinOAuthService, alwaysTrackOutcome bool) {
 	sessionProxyURL := GetOAuthSessionProxyURL(state)
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
@@ -130,7 +138,7 @@ func (h *Handler) completeDevinOAuth(ctx context.Context, authDir, state, codeVe
 		}
 		return
 	}
-	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "devin", sessionProxyURL, record, "Failed to save authentication tokens", false); !okSaved {
+	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "devin", sessionProxyURL, record, "Failed to save authentication tokens", alwaysTrackOutcome); !okSaved {
 		return
 	}
 	log.Info("Devin authentication successful")

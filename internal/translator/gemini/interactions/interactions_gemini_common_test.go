@@ -858,11 +858,29 @@ func TestConvertGeminiRequestToInteractionsFunctionCall(t *testing.T) {
 	if got := ojson.GetBytesNoCopy(out, "input.0.type").String(); got != "function_call" {
 		t.Fatalf("input.0.type = %q, want function_call", got)
 	}
+	if got := ojson.GetBytesNoCopy(out, "input.0.id").String(); got != "call_1" {
+		t.Fatalf("input.0.id = %q, want call_1; out=%s", got, string(out))
+	}
+	if ojson.GetBytesNoCopy(out, "input.0.call_id").Exists() {
+		t.Fatalf("input.0 must not emit call_id on function_call; out=%s", string(out))
+	}
 	if got := ojson.GetBytesNoCopy(out, "input.0.name").String(); got != "lookup" {
 		t.Fatalf("input.0.name = %q, want lookup", got)
 	}
+	if got := ojson.GetBytesNoCopy(out, "input.0.id").String(); got != "call_1" {
+		t.Fatalf("input.0.id = %q, want call_1; out=%s", got, string(out))
+	}
+	if ojson.GetBytesNoCopy(out, "input.0.call_id").Exists() {
+		t.Fatalf("input.0.call_id must not exist on function_call; out=%s", string(out))
+	}
 	if got := ojson.GetBytesNoCopy(out, "input.1.type").String(); got != "function_result" {
 		t.Fatalf("input.1.type = %q, want function_result", got)
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.1.call_id").String(); got != "call_1" {
+		t.Fatalf("input.1.call_id = %q, want call_1; out=%s", got, string(out))
+	}
+	if ojson.GetBytesNoCopy(out, "input.1.id").Exists() {
+		t.Fatalf("input.1.id must not exist on function_result; out=%s", string(out))
 	}
 }
 
@@ -941,21 +959,33 @@ func TestConvertInteractionsRequestToGeminiFunctionResultPreservesCallID(t *test
 
 func TestConvertGeminiRequestToInteractionsFunctionCallPreservesID(t *testing.T) {
 	out, _ := ConvertGeminiRequestToInteractions("gemini-3.5-flash", []byte(`{"model":"gemini-3.5-flash","contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"lookup","id":"call_1","response":{"ok":true}}}]}]}`), false)
-	if got := ojson.GetBytesNoCopy(out, "input.0.call_id").String(); got != "call_1" {
-		t.Fatalf("input.0.call_id = %q, want call_1", got)
+	if got := ojson.GetBytesNoCopy(out, "input.0.id").String(); got != "call_1" {
+		t.Fatalf("input.0.id = %q, want call_1; out=%s", got, string(out))
+	}
+	if ojson.GetBytesNoCopy(out, "input.0.call_id").Exists() {
+		t.Fatalf("input.0.call_id must not exist on function_call; out=%s", string(out))
 	}
 	if got := ojson.GetBytesNoCopy(out, "input.1.call_id").String(); got != "call_1" {
-		t.Fatalf("input.1.call_id = %q, want call_1", got)
+		t.Fatalf("input.1.call_id = %q, want call_1; out=%s", got, string(out))
+	}
+	if ojson.GetBytesNoCopy(out, "input.1.id").Exists() {
+		t.Fatalf("input.1.id must not exist on function_result; out=%s", string(out))
 	}
 }
 
 func TestConvertGeminiRequestToInteractionsFunctionCallPreservesCallID(t *testing.T) {
 	out, _ := ConvertGeminiRequestToInteractions("gemini-3.5-flash", []byte(`{"model":"gemini-3.5-flash","contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","call_id":"call_request_1","args":{"q":"x"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"lookup","call_id":"call_request_1","response":{"ok":true}}}]}]}`), false)
-	if got := ojson.GetBytesNoCopy(out, "input.0.call_id").String(); got != "call_request_1" {
-		t.Fatalf("input.0.call_id = %q, want call_request_1", got)
+	if got := ojson.GetBytesNoCopy(out, "input.0.id").String(); got != "call_request_1" {
+		t.Fatalf("input.0.id = %q, want call_request_1; out=%s", got, string(out))
+	}
+	if ojson.GetBytesNoCopy(out, "input.0.call_id").Exists() {
+		t.Fatalf("input.0.call_id must not exist on function_call; out=%s", string(out))
 	}
 	if got := ojson.GetBytesNoCopy(out, "input.1.call_id").String(); got != "call_request_1" {
-		t.Fatalf("input.1.call_id = %q, want call_request_1", got)
+		t.Fatalf("input.1.call_id = %q, want call_request_1; out=%s", got, string(out))
+	}
+	if ojson.GetBytesNoCopy(out, "input.1.id").Exists() {
+		t.Fatalf("input.1.id must not exist on function_result; out=%s", string(out))
 	}
 }
 
@@ -2935,4 +2965,1742 @@ func TestConvertInteractionsResponseToGemini_SynthesizedTotalTokenCountIncludesT
 			}
 		})
 	}
+}
+
+func TestConvertGeminiResponseToInteractionsStream_PreservesUpstreamResponseID(t *testing.T) {
+	t.Run("bare_responseId_preserved_and_cloned", func(t *testing.T) {
+		var param any
+		frame1 := []byte(`{"responseId":"resp_stream_1","candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]}}]}`)
+		buf := make([]byte, len(frame1))
+		copy(buf, frame1)
+
+		events := ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, buf, &param)
+		// Overwrite caller buffer to verify the stored interaction ID is cloned.
+		for i := range buf {
+			buf[i] = 'X'
+		}
+		frame2 := []byte(`{"responseId":"resp_stream_1","candidates":[{"content":{"role":"model","parts":[{"text":" world"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}`)
+		events = append(events, ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, frame2, &param)...)
+
+		created := findEventPayload(events, "interaction.created")
+		if got := ojson.GetBytesNoCopy(created, "interaction.id").String(); got != "resp_stream_1" {
+			t.Fatalf("interaction.created id = %q, want resp_stream_1; payload=%s", got, string(created))
+		}
+		statusUpdate := findEventPayload(events, "interaction.status_update")
+		if got := ojson.GetBytesNoCopy(statusUpdate, "interaction_id").String(); got != "resp_stream_1" {
+			t.Fatalf("interaction.status_update interaction_id = %q, want resp_stream_1; payload=%s", got, string(statusUpdate))
+		}
+		completed := findCompletedPayload(events)
+		if got := ojson.GetBytesNoCopy(completed, "interaction.id").String(); got != "resp_stream_1" {
+			t.Fatalf("interaction.completed id = %q, want resp_stream_1; payload=%s", got, string(completed))
+		}
+	})
+
+	t.Run("vertex_response_envelope_unwrapped_stream_and_nonstream", func(t *testing.T) {
+		raw := []byte(`{"response":{"responseId":"resp_vertex_1","candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"totalTokenCount":3}}}`)
+
+		var param any
+		events := ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, raw, &param)
+		created := findEventPayload(events, "interaction.created")
+		if got := ojson.GetBytesNoCopy(created, "interaction.id").String(); got != "resp_vertex_1" {
+			t.Fatalf("stream wrapped interaction.created id = %q, want resp_vertex_1; payload=%s", got, string(created))
+		}
+		completed := findCompletedPayload(events)
+		if got := ojson.GetBytesNoCopy(completed, "interaction.id").String(); got != "resp_vertex_1" {
+			t.Fatalf("stream wrapped interaction.completed id = %q, want resp_vertex_1; payload=%s", got, string(completed))
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.usage.total_tokens").Int(); got != 3 {
+			t.Fatalf("stream wrapped total_tokens = %d, want 3; payload=%s", got, string(completed))
+		}
+
+		nonStream := convertGeminiResponseToInteractionsNonStreamDirect("gemini-3.5-flash", nil, nil, raw)
+		if got := ojson.GetBytesNoCopy(nonStream, "id").String(); got != "resp_vertex_1" {
+			t.Fatalf("non-stream wrapped id = %q, want resp_vertex_1; payload=%s", got, string(nonStream))
+		}
+		if got := ojson.GetBytesNoCopy(nonStream, "steps.0.content.0.text").String(); got != "ok" {
+			t.Fatalf("non-stream wrapped text = %q, want ok; payload=%s", got, string(nonStream))
+		}
+	})
+
+	t.Run("missing_responseId_falls_back_to_generated_id", func(t *testing.T) {
+		var param any
+		events := ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`), &param)
+		created := findEventPayload(events, "interaction.created")
+		got := ojson.GetBytesNoCopy(created, "interaction.id").String()
+		if !strings.HasPrefix(got, "interaction_") {
+			t.Fatalf("fallback interaction.id = %q, want interaction_ prefix", got)
+		}
+	})
+}
+
+func TestConvertGeminiResponseToInteractions_TerminalStatusMapping(t *testing.T) {
+	tests := []struct {
+		name            string
+		partsJSON       string
+		finishFieldName string
+		finishReason    string
+		wantStatus      string
+	}{
+		{
+			name:            "text_stop",
+			partsJSON:       `[{"text":"hello"}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "STOP",
+			wantStatus:      "completed",
+		},
+		{
+			name:            "function_call_stop",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "STOP",
+			wantStatus:      "requires_action",
+		},
+		{
+			name:            "function_call_empty_finish_reason",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "",
+			wantStatus:      "requires_action",
+		},
+		{
+			name:            "text_max_tokens",
+			partsJSON:       `[{"text":"truncated"}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "MAX_TOKENS",
+			wantStatus:      "incomplete",
+		},
+		{
+			name:            "text_snake_case_max_tokens",
+			partsJSON:       `[{"text":"truncated"}]`,
+			finishFieldName: "finish_reason",
+			finishReason:    "MAX_TOKENS",
+			wantStatus:      "incomplete",
+		},
+		{
+			name:            "function_call_max_tokens_overrides_requires_action",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "MAX_TOKENS",
+			wantStatus:      "incomplete",
+		},
+		{
+			name:            "text_safety",
+			partsJSON:       `[{"text":"blocked"}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "SAFETY",
+			wantStatus:      "failed",
+		},
+		{
+			name:            "function_call_malformed_function_call",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "MALFORMED_FUNCTION_CALL",
+			wantStatus:      "failed",
+		},
+		{
+			name:            "function_call_image_prohibited_content",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "IMAGE_PROHIBITED_CONTENT",
+			wantStatus:      "failed",
+		},
+		{
+			name:            "function_call_other_finish_reason_not_requires_action",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "OTHER",
+			wantStatus:      "completed",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run("non_stream/"+tc.name, func(t *testing.T) {
+			raw := []byte(`{"responseId":"resp_1","candidates":[{"content":{"role":"model","parts":` + tc.partsJSON + `},"` + tc.finishFieldName + `":"` + tc.finishReason + `"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`)
+			out := convertGeminiResponseToInteractionsNonStreamDirect("gemini-3.5-flash", nil, nil, raw)
+			if got := ojson.GetBytesNoCopy(out, "status").String(); got != tc.wantStatus {
+				t.Fatalf("non-stream status = %q, want %q; payload=%s", got, tc.wantStatus, string(out))
+			}
+		})
+
+		t.Run("stream/"+tc.name, func(t *testing.T) {
+			var param any
+			chunk := []byte(`{"responseId":"resp_1","candidates":[{"content":{"role":"model","parts":` + tc.partsJSON + `},"` + tc.finishFieldName + `":"` + tc.finishReason + `"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`)
+			events := ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, chunk, &param)
+			if tc.finishReason == "" {
+				events = append(events, ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, []byte("[DONE]"), &param)...)
+			}
+			completed := findCompletedPayload(events)
+			if len(completed) == 0 {
+				t.Fatalf("interaction.completed not found; events=%s", eventTypes(events))
+			}
+			if got := ojson.GetBytesNoCopy(completed, "interaction.status").String(); got != tc.wantStatus {
+				t.Fatalf("stream interaction.status = %q, want %q; payload=%s", got, tc.wantStatus, string(completed))
+			}
+		})
+	}
+
+	t.Run("stream/split_function_call_finish_and_usage", func(t *testing.T) {
+		var param any
+		callFrame := []byte(`{"responseId":"resp_split_fc","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]}}]}`)
+		finishFrame := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}]}`)
+		usageFrame := []byte(`{"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}`)
+
+		events := ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, callFrame, &param)
+		events = append(events, ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, finishFrame, &param)...)
+		events = append(events, ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, usageFrame, &param)...)
+
+		completed := findCompletedPayload(events)
+		if len(completed) == 0 {
+			t.Fatalf("interaction.completed not found; events=%s", eventTypes(events))
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.id").String(); got != "resp_split_fc" {
+			t.Fatalf("interaction.id = %q, want resp_split_fc; payload=%s", got, string(completed))
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.status").String(); got != "requires_action" {
+			t.Fatalf("interaction.status = %q, want requires_action; payload=%s", got, string(completed))
+		}
+	})
+}
+
+func TestConvertInteractionsRequestToGemini_FunctionResultNormalizedToObject(t *testing.T) {
+	tests := []struct {
+		name        string
+		resultField string
+		wantRaw     string
+	}{
+		{
+			name:        "plain string result wrapped under result",
+			resultField: `,"result":"Task started in background"`,
+			wantRaw:     `{"result":"Task started in background"}`,
+		},
+		{
+			name:        "array result wrapped under result",
+			resultField: `,"result":[{"type":"text","text":"ok"}]`,
+			wantRaw:     `{"result":[{"type":"text","text":"ok"}]}`,
+		},
+		{
+			name:        "number result wrapped under result",
+			resultField: `,"result":42`,
+			wantRaw:     `{"result":42}`,
+		},
+		{
+			name:        "boolean result wrapped under result",
+			resultField: `,"result":true`,
+			wantRaw:     `{"result":true}`,
+		},
+		{
+			name:        "null result wrapped under result",
+			resultField: `,"result":null`,
+			wantRaw:     `{"result":null}`,
+		},
+		{
+			name:        "object result preserved",
+			resultField: `,"result":{"ok":true}`,
+			wantRaw:     `{"ok":true}`,
+		},
+		{
+			name:        "missing result wrapped as empty string under result",
+			resultField: "",
+			wantRaw:     `{"result":""}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{
+				"model": "gemini-3.5-flash",
+				"input": [
+					{"type": "user_input", "content": [{"type": "text", "text": "Run the status check tool."}]},
+					{"type": "function_call", "id": "call_1", "name": "check_status", "arguments": {}},
+					{"type": "function_result", "call_id": "call_1", "name": "check_status"` + tt.resultField + `}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToGemini("gemini-3.5-flash", input, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToGemini error: %v", errConvert)
+			}
+			resp := ojson.GetBytesNoCopy(out, "contents.2.parts.0.functionResponse.response")
+			if !resp.Exists() || !resp.IsObject() {
+				t.Fatalf("functionResponse.response = %s (type=%s), want JSON object. Output: %s", resp.Raw, resp.Type, string(out))
+			}
+			if resp.Raw != tt.wantRaw {
+				t.Fatalf("functionResponse.response = %s, want %s. Output: %s", resp.Raw, tt.wantRaw, string(out))
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsRequestToGemini_NativeFunctionResponseNormalizedToObject(t *testing.T) {
+	tests := []struct {
+		name          string
+		responseField string
+		wantRaw       string
+	}{
+		{
+			name:          "plain string response wrapped under result",
+			responseField: `,"response":"plain output"`,
+			wantRaw:       `{"result":"plain output"}`,
+		},
+		{
+			name:          "array response wrapped under result",
+			responseField: `,"response":[1,2]`,
+			wantRaw:       `{"result":[1,2]}`,
+		},
+		{
+			name:          "null response wrapped under result",
+			responseField: `,"response":null`,
+			wantRaw:       `{"result":null}`,
+		},
+		{
+			name:          "missing response wrapped as empty string under result",
+			responseField: "",
+			wantRaw:       `{"result":""}`,
+		},
+		{
+			name:          "object response preserved",
+			responseField: `,"response":{"ok":true}`,
+			wantRaw:       `{"ok":true}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{
+				"model": "gemini-3.5-flash",
+				"input": [
+					{"role": "user", "parts": [{"text": "lookup"}]},
+					{"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "call_1", "args": {}}}]},
+					{"role": "user", "parts": [{"functionResponse": {"name": "lookup", "id": "call_1"` + tt.responseField + `}}]}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToGemini("gemini-3.5-flash", input, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToGemini error: %v", errConvert)
+			}
+			part := ojson.GetBytesNoCopy(out, "contents.2.parts.0")
+			resp := part.Get("functionResponse.response")
+			if !resp.Exists() || !resp.IsObject() {
+				t.Fatalf("functionResponse.response = %s (type=%s), want JSON object. Output: %s", resp.Raw, resp.Type, string(out))
+			}
+			if resp.Raw != tt.wantRaw {
+				t.Fatalf("functionResponse.response = %s, want %s. Output: %s", resp.Raw, tt.wantRaw, string(out))
+			}
+			if got := part.Get("functionResponse.name").String(); got != "lookup" {
+				t.Fatalf("functionResponse.name = %q, want lookup", got)
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsResponseToGemini_FunctionResultNormalizedToObject(t *testing.T) {
+	tests := []struct {
+		name        string
+		resultField string
+		wantRaw     string
+	}{
+		{
+			name:        "plain string result wrapped under result",
+			resultField: `,"result":"plain output"`,
+			wantRaw:     `{"result":"plain output"}`,
+		},
+		{
+			name:        "JSON-encoded scalar string stays string under result",
+			resultField: `,"result":"123"`,
+			wantRaw:     `{"result":"123"}`,
+		},
+		{
+			name:        "JSON-encoded array string stays string under result",
+			resultField: `,"result":"[1,2]"`,
+			wantRaw:     `{"result":"[1,2]"}`,
+		},
+		{
+			name:        "JSON-encoded object string unwrapped",
+			resultField: `,"result":"{\"ok\":true}"`,
+			wantRaw:     `{"ok":true}`,
+		},
+		{
+			name:        "array result wrapped under result",
+			resultField: `,"result":[1,2]`,
+			wantRaw:     `{"result":[1,2]}`,
+		},
+		{
+			name:        "null result wrapped under result",
+			resultField: `,"result":null`,
+			wantRaw:     `{"result":null}`,
+		},
+		{
+			name:        "missing result wrapped as empty string under result",
+			resultField: "",
+			wantRaw:     `{"result":""}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := []byte(`{
+				"id": "i1",
+				"model": "gemini-3.5-flash",
+				"steps": [
+					{"type": "function_result", "call_id": "call_1", "name": "check_status"` + tt.resultField + `}
+				]
+			}`)
+			out := ConvertInteractionsResponseToGeminiNonStream(context.Background(), "gemini-3.5-flash", nil, nil, raw, nil)
+			resp := ojson.GetBytesNoCopy(out, "candidates.0.content.parts.0.functionResponse.response")
+			if !resp.Exists() || !resp.IsObject() {
+				t.Fatalf("functionResponse.response = %s (type=%s), want JSON object. Output: %s", resp.Raw, resp.Type, string(out))
+			}
+			if resp.Raw != tt.wantRaw {
+				t.Fatalf("functionResponse.response = %s, want %s. Output: %s", resp.Raw, tt.wantRaw, string(out))
+			}
+		})
+	}
+}
+
+func TestConvertGeminiRequestToInteractionsToolConfig(t *testing.T) {
+	tests := []struct {
+		name            string
+		payload         string
+		wantChoiceRaw   string
+		wantChoiceEmpty bool
+		wantTemp        float64
+		checkTemp       bool
+	}{
+		{
+			name:          "AUTO string mode",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}`,
+			wantChoiceRaw: `"auto"`,
+		},
+		{
+			name:          "ANY string mode",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"ANY"}}}`,
+			wantChoiceRaw: `"any"`,
+		},
+		{
+			name:          "NONE string mode",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"NONE"}}}`,
+			wantChoiceRaw: `"none"`,
+		},
+		{
+			name:          "VALIDATED string mode with whitespace",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":" validated "}}}`,
+			wantChoiceRaw: `"validated"`,
+		},
+		{
+			name:          "ProtoJSON integer mode 1 (AUTO)",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":1}}}`,
+			wantChoiceRaw: `"auto"`,
+		},
+		{
+			name:          "ProtoJSON integer mode 2 (ANY)",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":2}}}`,
+			wantChoiceRaw: `"any"`,
+		},
+		{
+			name:          "ProtoJSON integer mode 3 (NONE)",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":3}}}`,
+			wantChoiceRaw: `"none"`,
+		},
+		{
+			name:          "ProtoJSON integer mode 4 (VALIDATED)",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":4}}}`,
+			wantChoiceRaw: `"validated"`,
+		},
+		{
+			name:          "ANY with allowedFunctionNames",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["getWeather"," searchDocs ","",123]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"any","tools":["getWeather","searchDocs"]}}`,
+		},
+		{
+			name:          "VALIDATED with snake_case tool_config and allowed_function_names",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tool_config":{"function_calling_config":{"mode":"VALIDATED","allowed_function_names":["toolA","toolB"]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"validated","tools":["toolA","toolB"]}}`,
+		},
+		{
+			name:          "mixed camel/snake path AUTO with whitelist",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"function_calling_config":{"mode":"AUTO","allowed_function_names":["readFile"]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"auto","tools":["readFile"]}}`,
+		},
+		{
+			name:          "mixed snake/camel path NONE ignores whitelist",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tool_config":{"functionCallingConfig":{"mode":"NONE","allowedFunctionNames":["readFile"]}}}`,
+			wantChoiceRaw: `"none"`,
+		},
+		{
+			name:            "MODE_UNSPECIFIED without whitelist omits tool_choice",
+			payload:         `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"MODE_UNSPECIFIED"}}}`,
+			wantChoiceEmpty: true,
+		},
+		{
+			name:            "numeric 0 without whitelist omits tool_choice",
+			payload:         `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":0}}}`,
+			wantChoiceEmpty: true,
+		},
+		{
+			name:          "omitted mode with whitelist defaults to auto",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"allowedFunctionNames":["lookup"]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"auto","tools":["lookup"]}}`,
+		},
+		{
+			name:          "MODE_UNSPECIFIED with whitelist defaults to auto",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"MODE_UNSPECIFIED","allowedFunctionNames":["lookup"]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"auto","tools":["lookup"]}}`,
+		},
+		{
+			name:            "unknown mode with whitelist does not infer mode",
+			payload:         `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"UNKNOWN_MODE","allowedFunctionNames":["lookup"]}}}`,
+			wantChoiceEmpty: true,
+		},
+		{
+			name:            "non-integer numeric mode is rejected",
+			payload:         `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":2.5}}}`,
+			wantChoiceEmpty: true,
+		},
+		{
+			name:          "empty whitelist falls back to plain mode string",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["", "   "]}}}`,
+			wantChoiceRaw: `"any"`,
+		},
+		{
+			name:          "native toolConfig overrides existing generationConfig.toolChoice while preserving sibling fields",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"temperature":0.4,"toolChoice":"none"},"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["lookup"]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"any","tools":["lookup"]}}`,
+			wantTemp:      0.4,
+			checkTemp:     true,
+		},
+		{
+			name:          "unspecified toolConfig preserves existing generationConfig.toolChoice",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"temperature":0.7,"toolChoice":"none"},"toolConfig":{"functionCallingConfig":{"mode":"MODE_UNSPECIFIED"}}}`,
+			wantChoiceRaw: `"none"`,
+			wantTemp:      0.7,
+			checkTemp:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", []byte(tt.payload), false)
+			if err != nil {
+				t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+			}
+			got := ojson.GetBytesNoCopy(out, "generation_config.tool_choice")
+			if tt.wantChoiceEmpty {
+				if got.Exists() {
+					t.Fatalf("generation_config.tool_choice = %s, want omitted. Output: %s", got.Raw, string(out))
+				}
+			} else if got.Raw != tt.wantChoiceRaw {
+				t.Fatalf("generation_config.tool_choice = %s, want %s. Output: %s", got.Raw, tt.wantChoiceRaw, string(out))
+			}
+			if tt.checkTemp {
+				if temp := ojson.GetBytesNoCopy(out, "generation_config.temperature").Float(); temp != tt.wantTemp {
+					t.Fatalf("generation_config.temperature = %v, want %v. Output: %s", temp, tt.wantTemp, string(out))
+				}
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsRequestToGeminiToolChoiceConfig(t *testing.T) {
+	tests := []struct {
+		name          string
+		payload       string
+		wantMode      string
+		wantAllowed   []string
+		wantDeclNames []string
+		checkDecls    bool
+		wantHasSearch bool
+	}{
+		{
+			name:     "string validated mode",
+			payload:  `{"model":"gemini-3.5-flash","generation_config":{"tool_choice":"validated"},"input":"hi"}`,
+			wantMode: "VALIDATED",
+		},
+		{
+			name:        "allowed_tools any with multiple tools",
+			payload:     `{"model":"gemini-3.5-flash","generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["toolA","toolB"]}}},"input":"hi"}`,
+			wantMode:    "ANY",
+			wantAllowed: []string{"toolA", "toolB"},
+		},
+		{
+			name:        "camelCase allowedTools validated",
+			payload:     `{"model":"gemini-3.5-flash","tool_choice":{"allowedTools":{"mode":"validated","tools":["toolA"]}},"input":"hi"}`,
+			wantMode:    "VALIDATED",
+			wantAllowed: []string{"toolA"},
+		},
+		{
+			name:     "allowed_tools none drops whitelist",
+			payload:  `{"model":"gemini-3.5-flash","generation_config":{"tool_choice":{"allowed_tools":{"mode":"none","tools":["toolA"]}}},"input":"hi"}`,
+			wantMode: "NONE",
+		},
+		{
+			name:          "allowed_tools auto filters functionDeclarations and strips unauthorized builtin tools",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"google_search"},{"type":"function","name":"toolA","parameters":{"type":"object"}},{"type":"function","name":"toolB","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["toolA"]}}},"input":"hi"}`,
+			wantMode:      "AUTO",
+			wantDeclNames: []string{"toolA"},
+			checkDecls:    true,
+			wantHasSearch: false,
+		},
+		{
+			name:          "allowed_tools auto with zero matches fails closed to NONE",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"function","name":"toolB","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["missingTool"]}}},"input":"hi"}`,
+			wantMode:      "NONE",
+			wantDeclNames: nil,
+			checkDecls:    true,
+		},
+		{
+			name:          "allowed_tools auto with empty tools fails closed to NONE",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"function","name":"toolA","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":[]}}},"input":"hi"}`,
+			wantMode:      "NONE",
+			wantDeclNames: nil,
+			checkDecls:    true,
+		},
+		{
+			name:          "allowed_tools auto with url_context strips unauthorized google_search",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"google_search"},{"type":"url_context"}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["url_context"]}}},"input":"hi"}`,
+			wantMode:      "",
+			wantDeclNames: nil,
+			checkDecls:    true,
+			wantHasSearch: false,
+		},
+		{
+			name:          "allowed_tools any with function only strips unauthorized google_search",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"google_search"},{"type":"function","name":"toolA","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["toolA"]}}},"input":"hi"}`,
+			wantMode:      "ANY",
+			wantAllowed:   []string{"toolA"},
+			wantDeclNames: []string{"toolA"},
+			checkDecls:    true,
+			wantHasSearch: false,
+		},
+		{
+			name:     "generation_config.tool_choice takes precedence over top-level tool_choice",
+			payload:  `{"model":"gemini-3.5-flash","tool_choice":{"allowed_tools":{"mode":"any","tools":["primary"]}},"generation_config":{"tool_choice":"none"},"input":"hi"}`,
+			wantMode: "NONE",
+		},
+		{
+			name:     "generation_config.toolChoice camelCase honored over top-level fallback",
+			payload:  `{"model":"gemini-3.5-flash","tool_choice":"any","generation_config":{"toolChoice":"none"},"input":"hi"}`,
+			wantMode: "NONE",
+		},
+		{
+			name:     "generationConfig.tool_choice honored over top-level fallback",
+			payload:  `{"model":"gemini-3.5-flash","tool_choice":"any","generationConfig":{"tool_choice":"validated"},"input":"hi"}`,
+			wantMode: "VALIDATED",
+		},
+		{
+			name:        "legacy OpenAI function object compatibility preserved",
+			payload:     `{"model":"gemini-3.5-flash","tool_choice":{"type":"function","function":{"name":"lookup"}},"input":"hi"}`,
+			wantMode:    "ANY",
+			wantAllowed: []string{"lookup"},
+		},
+		{
+			name:        "legacy Claude tool object compatibility preserved",
+			payload:     `{"model":"gemini-3.5-flash","tool_choice":{"type":"tool","name":"search"},"input":"hi"}`,
+			wantMode:    "ANY",
+			wantAllowed: []string{"search"},
+		},
+		{
+			name:          "allowed_tools any with built-in tool only omits functionCallingConfig",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"google_search"}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["google_search"]}}},"input":"hi"}`,
+			wantMode:      "",
+			wantDeclNames: nil,
+			checkDecls:    true,
+			wantHasSearch: true,
+		},
+		{
+			name:          "allowed_tools any with mixed built-in and function keeps only function in allowedFunctionNames",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"google_search"},{"type":"function","name":"toolA","parameters":{"type":"object"}},{"type":"function","name":"toolB","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["google_search","toolA"]}}},"input":"hi"}`,
+			wantMode:      "ANY",
+			wantAllowed:   []string{"toolA"},
+			wantDeclNames: []string{"toolA", "toolB"},
+			checkDecls:    true,
+			wantHasSearch: true,
+		},
+		{
+			name:          "allowed_tools auto with mixed built-in and function filters functions and preserves built-in",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"google_search"},{"type":"function","name":"toolA","parameters":{"type":"object"}},{"type":"function","name":"toolB","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["google_search","toolA"]}}},"input":"hi"}`,
+			wantMode:      "AUTO",
+			wantDeclNames: []string{"toolA"},
+			checkDecls:    true,
+			wantHasSearch: true,
+		},
+		{
+			name:          "allowed_tools auto with built-in only strips disallowed functions and keeps built-in",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"google_search"},{"type":"function","name":"toolA","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["google_search"]}}},"input":"hi"}`,
+			wantMode:      "",
+			wantDeclNames: nil,
+			checkDecls:    true,
+			wantHasSearch: true,
+		},
+		{
+			name:     "unknown allowed_tools mode is ignored",
+			payload:  `{"model":"gemini-3.5-flash","generation_config":{"tool_choice":{"allowed_tools":{"mode":"bogus","tools":["toolA"]}}},"input":"hi"}`,
+			wantMode: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := ConvertInteractionsRequestToGemini("gemini-3.5-flash", []byte(tt.payload), false)
+			if err != nil {
+				t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+			}
+			if ojson.GetBytesNoCopy(out, "generationConfig.toolChoice").Exists() {
+				t.Fatalf("generationConfig.toolChoice must not remain. Output: %s", string(out))
+			}
+			if ojson.GetBytesNoCopy(out, "generationConfig.tool_choice").Exists() {
+				t.Fatalf("generationConfig.tool_choice must not remain. Output: %s", string(out))
+			}
+			gotMode := ojson.GetBytesNoCopy(out, "toolConfig.functionCallingConfig.mode").String()
+			if gotMode != tt.wantMode {
+				t.Fatalf("toolConfig.functionCallingConfig.mode = %q, want %q. Output: %s", gotMode, tt.wantMode, string(out))
+			}
+			allowedNode := ojson.GetBytesNoCopy(out, "toolConfig.functionCallingConfig.allowedFunctionNames")
+			if len(tt.wantAllowed) == 0 {
+				if allowedNode.Exists() {
+					t.Fatalf("allowedFunctionNames = %s, want omitted. Output: %s", allowedNode.Raw, string(out))
+				}
+			} else {
+				arr := allowedNode.Array()
+				if len(arr) != len(tt.wantAllowed) {
+					t.Fatalf("allowedFunctionNames len = %d, want %d. Output: %s", len(arr), len(tt.wantAllowed), string(out))
+				}
+				for i, want := range tt.wantAllowed {
+					if arr[i].String() != want {
+						t.Fatalf("allowedFunctionNames[%d] = %q, want %q", i, arr[i].String(), want)
+					}
+				}
+			}
+			if tt.checkDecls {
+				var gotDecls []string
+				hasSearch := false
+				ojson.GetBytesNoCopy(out, "tools").ForEach(func(_, entry ojson.Result) bool {
+					if entry.Get("googleSearch").Exists() {
+						hasSearch = true
+					}
+					entry.Get("functionDeclarations").ForEach(func(_, decl ojson.Result) bool {
+						gotDecls = append(gotDecls, decl.Get("name").String())
+						return true
+					})
+					return true
+				})
+				if len(gotDecls) != len(tt.wantDeclNames) {
+					t.Fatalf("functionDeclarations = %v, want %v. Output: %s", gotDecls, tt.wantDeclNames, string(out))
+				}
+				for i, want := range tt.wantDeclNames {
+					if gotDecls[i] != want {
+						t.Fatalf("functionDeclarations[%d] = %q, want %q", i, gotDecls[i], want)
+					}
+				}
+				if hasSearch != tt.wantHasSearch {
+					t.Fatalf("hasSearch = %v, want %v. Output: %s", hasSearch, tt.wantHasSearch, string(out))
+				}
+			}
+		})
+	}
+
+	t.Run("allowed_tools preserves whitelisted file_search google_maps computer_use and url_context", func(t *testing.T) {
+		payload := []byte(`{
+			"model": "gemini-3.5-flash",
+			"tools": [
+				{"type": "google_search"},
+				{"type": "file_search", "file_search_store_names": ["fileSearchStores/s1"], "top_k": 5},
+				{"type": "google_maps", "enable_widget": true},
+				{"type": "computer_use", "environment": "browser", "excluded_predefined_functions": ["drag"]},
+				{"type": "url_context"}
+			],
+			"generation_config": {
+				"tool_choice": {
+					"allowed_tools": {"mode": "any", "tools": ["file_search", "url_context"]}
+				}
+			},
+			"input": "Find the document"
+		}`)
+		out, err := ConvertInteractionsRequestToGemini("gemini-3.5-flash", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "toolConfig.functionCallingConfig.mode").Exists() {
+			t.Fatalf("expected no functionCallingConfig mode for built-in only whitelist, got: %s", string(out))
+		}
+		toolsArr := ojson.GetBytesNoCopy(out, "tools").Array()
+		if len(toolsArr) != 2 {
+			t.Fatalf("tools len = %d, want 2 (fileSearch + urlContext). Output: %s", len(toolsArr), string(out))
+		}
+		if toolsArr[0].Get("type").String() != "file_search" || toolsArr[0].Get("file_search_store_names.0").String() != "fileSearchStores/s1" {
+			t.Fatalf("tools[0] = %s, want retained file_search tool with store names", toolsArr[0].Raw)
+		}
+		if !toolsArr[1].Get("urlContext").Exists() {
+			t.Fatalf("tools[1] = %s, want urlContext", toolsArr[1].Raw)
+		}
+	})
+}
+
+func TestGeminiInteractionsToolConfigRoundTrip(t *testing.T) {
+	for _, mode := range []string{"ANY", "VALIDATED"} {
+		t.Run(mode, func(t *testing.T) {
+			orig := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"alpha","parameters":{"type":"object"}},{"name":"beta","parameters":{"type":"object"}}]}],"toolConfig":{"functionCallingConfig":{"mode":"` + mode + `","allowedFunctionNames":["alpha","beta"]}}}`)
+			inter, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", orig, false)
+			if err != nil {
+				t.Fatalf("Gemini->Interactions error: %v", err)
+			}
+			back, err := ConvertInteractionsRequestToGemini("gemini-3.5-flash", inter, false)
+			if err != nil {
+				t.Fatalf("Interactions->Gemini error: %v", err)
+			}
+			if got := ojson.GetBytesNoCopy(back, "toolConfig.functionCallingConfig.mode").String(); got != mode {
+				t.Fatalf("round-trip mode = %q, want %q. Output: %s", got, mode, string(back))
+			}
+			allowed := ojson.GetBytesNoCopy(back, "toolConfig.functionCallingConfig.allowedFunctionNames").Array()
+			if len(allowed) != 2 || allowed[0].String() != "alpha" || allowed[1].String() != "beta" {
+				t.Fatalf("round-trip allowedFunctionNames = %s, want [alpha beta]", ojson.GetBytesNoCopy(back, "toolConfig.functionCallingConfig.allowedFunctionNames").Raw)
+			}
+			if ojson.GetBytesNoCopy(back, "generationConfig.toolChoice").Exists() {
+				t.Fatalf("generationConfig.toolChoice leaked in round-trip: %s", string(back))
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsRequestToGemini_FunctionParametersJsonSchema_Issue9166(t *testing.T) {
+	t.Run("maps Interactions function parameters to Gemini parametersJsonSchema preserving valid local $ref and $defs", func(t *testing.T) {
+		validSchema := `{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"object","properties":{"id":{"type":"string"}}}}}`
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"type":"function","name":"create_item","description":"Create an item","parameters":` + validSchema + `}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		decl := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations.0")
+		if decl.Get("parameters").Exists() {
+			t.Fatalf("expected mutually-exclusive Protobuf parameters omitted, got: %s", decl.Raw)
+		}
+		gotSchema := decl.Get("parametersJsonSchema")
+		if !gotSchema.Exists() {
+			t.Fatalf("expected parametersJsonSchema, got: %s", decl.Raw)
+		}
+		if gotSchema.Raw != validSchema {
+			t.Fatalf("parametersJsonSchema mutated valid local $ref/$defs:\ngot:  %s\nwant: %s", gotSchema.Raw, validSchema)
+		}
+	})
+
+	t.Run("strips dangling $ref and empty $defs on Interactions function tool", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"type":"function","name":"mcp__codex_app__automation_update","description":"Manage automations","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"},{"$ref":"#/$defs/__schema3"}],"$defs":{}}}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		decl := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations.0")
+		if decl.Get("parameters").Exists() {
+			t.Fatalf("expected parameters omitted, got: %s", decl.Raw)
+		}
+		schema := decl.Get("parametersJsonSchema")
+		if !schema.Exists() || schema.Get("type").String() != "object" {
+			t.Fatalf("expected object parametersJsonSchema, got: %s", decl.Raw)
+		}
+		if schema.Get("oneOf").Exists() || schema.Get("$defs").Exists() {
+			t.Fatalf("dangling oneOf/$defs leaked: %s", schema.Raw)
+		}
+	})
+
+	t.Run("normalizes functionDeclarations and function_declarations passthrough and mixed tools array", func(t *testing.T) {
+		validSchema := `{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"string"}}}`
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"functionDeclarations":[{"name":"camel_fn","parameters":` + validSchema + `}],"googleSearch":{}},{"function_declarations":[{"name":"snake_fn","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}}]},{"type":"url_context"}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		tools := ojson.GetBytesNoCopy(out, "tools").Array()
+		if len(tools) != 3 {
+			t.Fatalf("tools len = %d, want 3; out=%s", len(tools), string(out))
+		}
+		camelDecl := tools[0].Get("functionDeclarations.0")
+		if camelDecl.Get("parameters").Exists() || camelDecl.Get("parametersJsonSchema").Raw != validSchema {
+			t.Fatalf("camel_fn declaration mismatch: %s", camelDecl.Raw)
+		}
+		if !tools[0].Get("googleSearch").Exists() {
+			t.Fatalf("composite googleSearch lost on tools[0]: %s", tools[0].Raw)
+		}
+		snakeDecl := tools[1].Get("functionDeclarations.0")
+		if snakeDecl.Get("parameters").Exists() || snakeDecl.Get("parametersJsonSchema.oneOf").Exists() || snakeDecl.Get("parametersJsonSchema.$defs").Exists() {
+			t.Fatalf("snake_fn declaration mismatch: %s", snakeDecl.Raw)
+		}
+		if !tools[2].Get("urlContext").Exists() {
+			t.Fatalf("trailing url_context not normalized: %s", tools[2].Raw)
+		}
+	})
+
+	t.Run("Gemini to Interactions strips dangling $ref while preserving valid local $ref/$defs", func(t *testing.T) {
+		validSchema := `{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"string"}}}`
+		input := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"valid_fn","parameters_json_schema":` + validSchema + `},{"name":"broken_fn","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}}]}]}`)
+
+		out, err := ConvertGeminiRequestToInteractions("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tools.0.parameters").Raw; got != validSchema {
+			t.Fatalf("valid_fn parameters = %s, want %s", got, validSchema)
+		}
+		broken := ojson.GetBytesNoCopy(out, "tools.1.parameters")
+		if broken.Get("oneOf").Exists() || broken.Get("$defs").Exists() || broken.Get("type").String() != "object" {
+			t.Fatalf("broken_fn parameters not cleaned: %s", broken.Raw)
+		}
+	})
+
+	t.Run("preserves native Protobuf Schema passthrough on functionDeclarations while normalizing hybrid and numeric schemas", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"functionDeclarations":[{"name":"proto_fn","parameters":{"type":"OBJECT","properties":{"q":{"type":"STRING","nullable":true}}}},{"name":"hybrid_fn","parameters":{"type":"OBJECT","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"STRING"}}}},{"name":"numeric_dangling_fn","parameters":{"type":6,"properties":{"q":{"type":1,"minLength":"3"}},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}}]}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		decls := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations").Array()
+		if len(decls) != 3 {
+			t.Fatalf("decls len = %d, want 3; out=%s", len(decls), string(out))
+		}
+		if decls[0].Get("parametersJsonSchema").Exists() || decls[0].Get("parameters.type").String() != "OBJECT" || !decls[0].Get("parameters.properties.q.nullable").Bool() {
+			t.Fatalf("pure Protobuf functionDeclaration should stay on parameters: %s", decls[0].Raw)
+		}
+		if decls[1].Get("parameters").Exists() || decls[1].Get("parametersJsonSchema.type").String() != "object" || decls[1].Get("parametersJsonSchema.$defs.Item.type").String() != "string" {
+			t.Fatalf("hybrid declaration should normalize uppercase types on parametersJsonSchema: %s", decls[1].Raw)
+		}
+		p2 := decls[2].Get("parametersJsonSchema")
+		if decls[2].Get("parameters").Exists() || p2.Get("type").String() != "object" || p2.Get("properties.q.type").String() != "string" || p2.Get("properties.q.minLength").Int() != 3 || p2.Get("oneOf").Exists() || p2.Get("$defs").Exists() {
+			t.Fatalf("numeric + dangling ref declaration not normalized cleanly: %s", decls[2].Raw)
+		}
+	})
+
+	t.Run("skips explicit null parameter carriers and detects exclusiveMinimum/type-array hybrid schemas", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"functionDeclarations":[{"name":"proto_with_null_pjs","parameters":{"type":"OBJECT","properties":{"q":{"type":"STRING"}}},"parametersJsonSchema":null},{"name":"hybrid_json_constraints","parameters":{"type":"OBJECT","properties":{"amount":{"type":"NUMBER","exclusiveMinimum":0},"id":{"type":["string","null"]}}}}]}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		decls := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations").Array()
+		if len(decls) != 2 {
+			t.Fatalf("decls len = %d, want 2; out=%s", len(decls), string(out))
+		}
+		if decls[0].Get("parametersJsonSchema").Exists() || decls[0].Get("parameters.type").String() != "OBJECT" {
+			t.Fatalf("explicit null parametersJsonSchema must not drop valid Protobuf parameters: %s", decls[0].Raw)
+		}
+		if decls[1].Get("parameters").Exists() || decls[1].Get("parametersJsonSchema.type").String() != "object" || decls[1].Get("parametersJsonSchema.properties.amount.type").String() != "number" {
+			t.Fatalf("hybrid exclusiveMinimum/type-array declaration must normalize onto parametersJsonSchema: %s", decls[1].Raw)
+		}
+	})
+
+	t.Run("strips Interactions type discriminator from function_declarations and functionDeclarations wrappers", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"type":"function","function_declarations":[{"name":"snake_wrapped","parameters":{"type":"object"}}]},{"type":"function","functionDeclarations":[{"name":"camel_wrapped","parameters":{"type":"object"}}]}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		tools := ojson.GetBytesNoCopy(out, "tools").Array()
+		if len(tools) != 2 {
+			t.Fatalf("tools len = %d, want 2; out=%s", len(tools), string(out))
+		}
+		for i, tool := range tools {
+			if tool.Get("type").Exists() {
+				t.Fatalf("tools[%d] leaked Interactions type discriminator: %s", i, tool.Raw)
+			}
+			if !tool.Get("functionDeclarations.0.parametersJsonSchema").Exists() {
+				t.Fatalf("tools[%d] missing parametersJsonSchema: %s", i, tool.Raw)
+			}
+		}
+	})
+
+	t.Run("preserves Vertex Protobuf Schema with additionalProperties and falls back to camelCase builtin tool config when snake_case is null", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"functionDeclarations":[{"name":"vertex_proto","parameters":{"type":"OBJECT","additionalProperties":false,"properties":{"q":{"type":"STRING","nullable":true}}}}]},{"type":"google_search","google_search":null,"googleSearch":{"mode":"search"}}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		decl := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations.0")
+		if decl.Get("parametersJsonSchema").Exists() || decl.Get("parameters.type").String() != "OBJECT" || !decl.Get("parameters.properties.q.nullable").Bool() {
+			t.Fatalf("Vertex Protobuf schema with additionalProperties should stay on parameters: %s", decl.Raw)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tools.1.googleSearch.mode").String(); got != "search" {
+			t.Fatalf("googleSearch fallback mode = %q, want search; out=%s", got, string(out))
+		}
+	})
+}
+
+func TestConvertGeminiRequestToInteractionsFunctionCallIDPairing_Issue9396(t *testing.T) {
+	assertStepSchema := func(t *testing.T, out []byte) {
+		t.Helper()
+		for i, step := range ojson.GetBytesNoCopy(out, "input").Array() {
+			switch step.Get("type").String() {
+			case "function_call":
+				if step.Get("id").String() == "" {
+					t.Fatalf("input[%d] function_call missing non-empty id: %s", i, step.Raw)
+				}
+				if step.Get("call_id").Exists() {
+					t.Fatalf("input[%d] function_call must not have call_id: %s", i, step.Raw)
+				}
+			case "function_result":
+				if step.Get("call_id").String() == "" {
+					t.Fatalf("input[%d] function_result missing non-empty call_id: %s", i, step.Raw)
+				}
+				if step.Get("id").Exists() {
+					t.Fatalf("input[%d] function_result must not have id: %s", i, step.Raw)
+				}
+			}
+		}
+	}
+
+	t.Run("parallel_idless_duplicate_names_fifo_distinct", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"lookup","args":{"q":"first"}}},
+				{"functionCall":{"name":"lookup","args":{"q":"second"}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"lookup","response":{"v":1}}},
+				{"functionResponse":{"name":"lookup","response":{"v":2}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		id0 := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		id1 := ojson.GetBytesNoCopy(out, "input.1.id").String()
+		res0 := ojson.GetBytesNoCopy(out, "input.2.call_id").String()
+		res1 := ojson.GetBytesNoCopy(out, "input.3.call_id").String()
+		if id0 == id1 {
+			t.Fatalf("parallel function_call IDs must be distinct, both got %q; out=%s", id0, string(out))
+		}
+		if res0 != id0 || res1 != id1 {
+			t.Fatalf("FIFO pairing mismatch: calls=(%q,%q) results=(%q,%q); out=%s", id0, id1, res0, res1, string(out))
+		}
+	})
+
+	t.Run("explicit_call_id_inherited_by_idless_result", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"ext_call_1","args":{"q":"x"}}}]},
+			{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"ok":true}}}]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		if got := ojson.GetBytesNoCopy(out, "input.0.id").String(); got != "ext_call_1" {
+			t.Fatalf("input.0.id = %q, want ext_call_1", got)
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.1.call_id").String(); got != "ext_call_1" {
+			t.Fatalf("input.1.call_id = %q, want ext_call_1", got)
+		}
+	})
+
+	t.Run("idless_call_inherits_explicit_result_id", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"q":"x"}}}]},
+			{"role":"user","parts":[{"functionResponse":{"name":"lookup","id":"external_123","response":{"ok":true}}}]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		if got := ojson.GetBytesNoCopy(out, "input.0.id").String(); got != "external_123" {
+			t.Fatalf("input.0.id = %q, want external_123; out=%s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.1.call_id").String(); got != "external_123" {
+			t.Fatalf("input.1.call_id = %q, want external_123; out=%s", got, string(out))
+		}
+	})
+
+	t.Run("duplicate_name_parallel_idless_result_before_explicit_result", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"lookup","id":"A","args":{"q":"1"}}},
+				{"functionCall":{"name":"lookup","args":{"q":"2"}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"lookup","response":{"v":"for_idless"}}},
+				{"functionResponse":{"name":"lookup","id":"A","response":{"v":"for_A"}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		call0 := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		call1 := ojson.GetBytesNoCopy(out, "input.1.id").String()
+		res0 := ojson.GetBytesNoCopy(out, "input.2.call_id").String()
+		res1 := ojson.GetBytesNoCopy(out, "input.3.call_id").String()
+		if call0 != "A" || res1 != "A" {
+			t.Fatalf("explicit ID A must pair call0 and res1: call0=%q res1=%q; out=%s", call0, res1, string(out))
+		}
+		if call1 == "A" || call1 == "" || res0 != call1 {
+			t.Fatalf("idless call1 and res0 must share distinct synthesized ID: call1=%q res0=%q; out=%s", call1, res0, string(out))
+		}
+	})
+
+	t.Run("duplicate_name_parallel_mixed_distinct_one_sided_explicit_ids", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"lookup","args":{"q":"1"}}},
+				{"functionCall":{"name":"lookup","id":"A","args":{"q":"2"}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"lookup","response":{"v":"for_A"}}},
+				{"functionResponse":{"name":"lookup","id":"B","response":{"v":"for_idless"}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		call0 := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		call1 := ojson.GetBytesNoCopy(out, "input.1.id").String()
+		res0 := ojson.GetBytesNoCopy(out, "input.2.call_id").String()
+		res1 := ojson.GetBytesNoCopy(out, "input.3.call_id").String()
+		if call0 != "B" || res1 != "B" || call1 != "A" || res0 != "A" {
+			t.Fatalf("expected one-sided explicit IDs to pair cleanly: calls=(%q,%q) results=(%q,%q); out=%s", call0, call1, res0, res1, string(out))
+		}
+	})
+
+	t.Run("duplicate_name_parallel_preserves_fifo_when_single_side_has_explicit_id", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"lookup","args":{"q":"1"}}},
+				{"functionCall":{"name":"lookup","args":{"q":"2"}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"lookup","response":{"v":1}}},
+				{"functionResponse":{"name":"lookup","id":"ext_2","response":{"v":2}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		call0 := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		call1 := ojson.GetBytesNoCopy(out, "input.1.id").String()
+		res0 := ojson.GetBytesNoCopy(out, "input.2.call_id").String()
+		res1 := ojson.GetBytesNoCopy(out, "input.3.call_id").String()
+		if call0 != "call_1" || res0 != "call_1" || call1 != "ext_2" || res1 != "ext_2" {
+			t.Fatalf("expected positional FIFO pairing: calls=(%q,%q) results=(%q,%q); out=%s", call0, call1, res0, res1, string(out))
+		}
+	})
+
+	t.Run("nameless_result_pairs_with_named_idless_call_despite_unrelated_named_explicit_result", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"tool_a","args":{}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"response":{"v":"nameless_match"}}},
+				{"functionResponse":{"name":"tool_b","id":"orphan_b","response":{"v":"unrelated"}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		call0 := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		res0 := ojson.GetBytesNoCopy(out, "input.1.call_id").String()
+		res1 := ojson.GetBytesNoCopy(out, "input.2.call_id").String()
+		if call0 != "call_1" || res0 != "call_1" || res1 != "orphan_b" {
+			t.Fatalf("expected nameless result to pair with tool_a without being blocked by tool_b: call0=%q res0=%q res1=%q; out=%s", call0, res0, res1, string(out))
+		}
+	})
+
+	t.Run("duplicate_name_parallel_explicit_result_before_idless_result", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"lookup","args":{"q":"1"}}},
+				{"functionCall":{"name":"lookup","id":"A","args":{"q":"2"}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"lookup","id":"A","response":{"v":"for_A"}}},
+				{"functionResponse":{"name":"lookup","response":{"v":"for_idless"}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		call0 := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		call1 := ojson.GetBytesNoCopy(out, "input.1.id").String()
+		res0 := ojson.GetBytesNoCopy(out, "input.2.call_id").String()
+		res1 := ojson.GetBytesNoCopy(out, "input.3.call_id").String()
+		if call1 != "A" || res0 != "A" {
+			t.Fatalf("explicit ID A must pair call1 and res0: call1=%q res0=%q; out=%s", call1, res0, string(out))
+		}
+		if call0 == "A" || call0 == "" || res1 != call0 {
+			t.Fatalf("idless call0 and res1 must share distinct synthesized ID: call0=%q res1=%q; out=%s", call0, res1, string(out))
+		}
+	})
+
+	t.Run("different_names_reversed_results_preserve_order", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"weather","args":{"city":"NYC"}}},
+				{"functionCall":{"name":"time","args":{"tz":"UTC"}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"time","response":{"now":"12:00"}}},
+				{"functionResponse":{"name":"weather","response":{"temp":20}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		weatherID := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		timeID := ojson.GetBytesNoCopy(out, "input.1.id").String()
+		if ojson.GetBytesNoCopy(out, "input.2.name").String() != "time" || ojson.GetBytesNoCopy(out, "input.2.call_id").String() != timeID {
+			t.Fatalf("first result should remain time paired with %q; out=%s", timeID, string(out))
+		}
+		if ojson.GetBytesNoCopy(out, "input.3.name").String() != "weather" || ojson.GetBytesNoCopy(out, "input.3.call_id").String() != weatherID {
+			t.Fatalf("second result should remain weather paired with %q; out=%s", weatherID, string(out))
+		}
+	})
+
+	t.Run("avoids_collision_with_later_explicit_ids_on_call_or_result", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[{"functionCall":{"name":"first","args":{}}}]},
+			{"role":"user","parts":[{"functionResponse":{"name":"first","response":{"ok":true}}}]},
+			{"role":"model","parts":[
+				{"functionCall":{"name":"second","id":"call_1","args":{}}},
+				{"functionCall":{"name":"third","args":{}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"second","id":"call_1","response":{"ok":true}}},
+				{"functionResponse":{"name":"third","id":"call_2","response":{"ok":true}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		firstID := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		if firstID == "call_1" || firstID == "call_2" {
+			t.Fatalf("synthesized ID %q collided with later explicit IDs call_1/call_2; out=%s", firstID, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.1.call_id").String(); got != firstID {
+			t.Fatalf("first result call_id = %q, want %q", got, firstID)
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.2.id").String(); got != "call_1" {
+			t.Fatalf("second call id = %q, want call_1", got)
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.3.id").String(); got != "call_2" {
+			t.Fatalf("third call id = %q, want call_2 (inherited from result)", got)
+		}
+	})
+
+	t.Run("blank_id_falls_back_to_call_id", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"   ","call_id":"valid_fc","args":{}}}]},
+			{"role":"user","parts":[{"functionResponse":{"name":"lookup","id":"","call_id":"valid_fc","response":{"ok":true}}}]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		if got := ojson.GetBytesNoCopy(out, "input.0.id").String(); got != "valid_fc" {
+			t.Fatalf("input.0.id = %q, want valid_fc", got)
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.1.call_id").String(); got != "valid_fc" {
+			t.Fatalf("input.1.call_id = %q, want valid_fc", got)
+		}
+	})
+
+	t.Run("empty_text_with_null_function_call_does_not_emit_bogus_call", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"text":"","functionCall":null},
+				{"functionCall":{"name":"time","args":{}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"time","response":{"now":"12"}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		if got := ojson.GetBytesNoCopy(out, "input.#").Int(); got != 2 {
+			t.Fatalf("input len = %d, want 2 (no bogus function_call from empty text + null); out=%s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.0.name").String(); got != "time" {
+			t.Fatalf("input.0.name = %q, want time; out=%s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.0.id").String(); got != "call_1" {
+			t.Fatalf("input.0.id = %q, want call_1; out=%s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.1.call_id").String(); got != "call_1" {
+			t.Fatalf("input.1.call_id = %q, want call_1; out=%s", got, string(out))
+		}
+	})
+
+	t.Run("empty_text_placeholder_user_turn_does_not_split_tool_wave", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[{"functionCall":{"name":"time","args":{}}}]},
+			{"role":"user","parts":[{"text":""}]},
+			{"role":"function","parts":[{"functionResponse":{"name":"time","response":{"now":"12"}}}]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		if got := ojson.GetBytesNoCopy(out, "input.0.id").String(); got != "call_1" {
+			t.Fatalf("input.0.id = %q, want call_1; out=%s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.1.call_id").String(); got != "call_1" {
+			t.Fatalf("input.1.call_id = %q, want call_1; out=%s", got, string(out))
+		}
+	})
+
+	t.Run("snake_case_parts_and_null_function_call", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":null},
+				{"function_call":{"name":"lookup","args":{"q":"snake"}}}
+			]},
+			{"role":"user","parts":[
+				{"function_response":{"name":"lookup","response":{"ok":true}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		if got := ojson.GetBytesNoCopy(out, "input.#").Int(); got != 2 {
+			t.Fatalf("input len = %d, want 2; out=%s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.0.id").String(); got != "call_1" {
+			t.Fatalf("input.0.id = %q, want call_1", got)
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.1.call_id").String(); got != "call_1" {
+			t.Fatalf("input.1.call_id = %q, want call_1", got)
+		}
+	})
+
+	t.Run("results_split_across_consecutive_user_and_function_contents", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"f1","args":{}}},
+				{"functionCall":{"name":"f2","args":{}}}
+			]},
+			{"role":"function","parts":[{"functionResponse":{"name":"f1","response":{"v":1}}}]},
+			{"role":"user","parts":[{"functionResponse":{"name":"f2","response":{"v":2}}}]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		id0 := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		id1 := ojson.GetBytesNoCopy(out, "input.1.id").String()
+		if got := ojson.GetBytesNoCopy(out, "input.2.call_id").String(); got != id0 {
+			t.Fatalf("input.2.call_id = %q, want %q", got, id0)
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.3.call_id").String(); got != id1 {
+			t.Fatalf("input.3.call_id = %q, want %q", got, id1)
+		}
+	})
+
+	t.Run("thought_summary_with_signed_idless_function_call", func(t *testing.T) {
+		const sig = "sig_fc_idless"
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"thought":true,"text":"planning"},
+				{"thoughtSignature":"sig_fc_idless","functionCall":{"name":"lookup","args":{"q":"x"}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"lookup","response":{"ok":true}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		if got := ojson.GetBytesNoCopy(out, "input.#").Int(); got != 3 {
+			t.Fatalf("input len = %d, want 3 (thought, function_call, function_result); out=%s", got, string(out))
+		}
+		if ojson.GetBytesNoCopy(out, "input.0.type").String() != "thought" || ojson.GetBytesNoCopy(out, "input.0.signature").String() != sig {
+			t.Fatalf("expected merged thought step at input.0; out=%s", string(out))
+		}
+		if ojson.GetBytesNoCopy(out, "input.1.id").String() != "call_1" || ojson.GetBytesNoCopy(out, "input.2.call_id").String() != "call_1" {
+			t.Fatalf("expected paired call_1 across signed call and result; out=%s", string(out))
+		}
+	})
+
+	t.Run("deterministic_across_stream_modes", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}}}]},
+			{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"ok":true}}}]}
+		]}`)
+		nonStream, err1 := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		streamOut, err2 := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, true)
+		if err1 != nil || err2 != nil {
+			t.Fatalf("unexpected errors: %v / %v", err1, err2)
+		}
+		if ojson.GetBytesNoCopy(nonStream, "input.0.id").String() != ojson.GetBytesNoCopy(streamOut, "input.0.id").String() ||
+			ojson.GetBytesNoCopy(nonStream, "input.1.call_id").String() != ojson.GetBytesNoCopy(streamOut, "input.1.call_id").String() {
+			t.Fatalf("non-deterministic IDs between stream=false (%s) and stream=true (%s)", string(nonStream), string(streamOut))
+		}
+	})
+
+	t.Run("abandoned_wave_does_not_leak_into_later_same_name_wave", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"q":"abandoned"}}}]},
+			{"role":"user","parts":[{"text":"ignore that, try again"}]},
+			{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"q":"fresh"}}}]},
+			{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"ok":true}}}]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		abandonedID := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		freshCallID := ojson.GetBytesNoCopy(out, "input.2.id").String()
+		freshResID := ojson.GetBytesNoCopy(out, "input.3.call_id").String()
+		if abandonedID == freshCallID {
+			t.Fatalf("abandoned and fresh calls must have distinct IDs: %q; out=%s", abandonedID, string(out))
+		}
+		if freshResID != freshCallID {
+			t.Fatalf("fresh result call_id = %q, want fresh call id %q (not abandoned %q); out=%s", freshResID, freshCallID, abandonedID, string(out))
+		}
+	})
+
+	t.Run("orphan_idless_result_gets_non_empty_call_id", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"ok":true}}}]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		if got := ojson.GetBytesNoCopy(out, "input.#").Int(); got != 1 {
+			t.Fatalf("input len = %d, want 1 (must not fabricate function_call); out=%s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.0.call_id").String(); got != "call_1" {
+			t.Fatalf("input.0.call_id = %q, want call_1", got)
+		}
+	})
+
+	t.Run("round_trip_raw_sanitizer_and_reverse_to_gemini", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"lookup","args":{"q":"one"}}},
+				{"functionCall":{"name":"lookup","id":"explicit_2","args":{"q":"two"}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"lookup","response":{"v":1}}},
+				{"functionResponse":{"name":"lookup","response":{"v":2}}}
+			]}
+		]}`)
+		rawOut, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		// Check raw translator output BEFORE sanitizer.
+		assertStepSchema(t, rawOut)
+		rawID0 := ojson.GetBytesNoCopy(rawOut, "input.0.id").String()
+		rawID1 := ojson.GetBytesNoCopy(rawOut, "input.1.id").String()
+		if rawID1 != "explicit_2" || ojson.GetBytesNoCopy(rawOut, "input.2.call_id").String() != rawID0 || ojson.GetBytesNoCopy(rawOut, "input.3.call_id").String() != "explicit_2" {
+			t.Fatalf("unexpected raw translator pairing: %s", string(rawOut))
+		}
+
+		// Sanitizer must preserve the schema-compliant IDs intact.
+		sanitized := helps.SanitizeGeminiInteractionsUnsupportedInputIDs(rawOut, false)
+		assertStepSchema(t, sanitized)
+		if ojson.GetBytesNoCopy(sanitized, "input.0.id").String() != rawID0 ||
+			ojson.GetBytesNoCopy(sanitized, "input.1.id").String() != "explicit_2" ||
+			ojson.GetBytesNoCopy(sanitized, "input.2.call_id").String() != rawID0 ||
+			ojson.GetBytesNoCopy(sanitized, "input.3.call_id").String() != "explicit_2" {
+			t.Fatalf("sanitizer altered valid IDs: %s", string(sanitized))
+		}
+
+		// Reverse translation back to Gemini must preserve paired IDs.
+		backToGemini, err := ConvertInteractionsRequestToGemini("gemini-3.5-flash", sanitized, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(backToGemini, "contents.0.parts.0.functionCall.id").String() != rawID0 ||
+			ojson.GetBytesNoCopy(backToGemini, "contents.0.parts.1.functionCall.id").String() != "explicit_2" ||
+			ojson.GetBytesNoCopy(backToGemini, "contents.1.parts.0.functionResponse.id").String() != rawID0 ||
+			ojson.GetBytesNoCopy(backToGemini, "contents.1.parts.1.functionResponse.id").String() != "explicit_2" {
+			t.Fatalf("round-trip Gemini IDs mismatch: %s", string(backToGemini))
+		}
+	})
+}
+
+func TestConvertGeminiRequestToInteractionsFunctionCallIDPairing(t *testing.T) {
+	t.Run("parallel_id_less_same_name_and_interleaved_waves_fifo_paired", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "user", "parts": [{"text": "check files"}]},
+				{"role": "model", "parts": [
+					{"functionCall": {"name": "read_file", "args": {"path": "a.go"}}},
+					{"functionCall": {"name": "search", "args": {"q": "foo"}}},
+					{"functionCall": {"name": "read_file", "args": {"path": "b.go"}}}
+				]},
+				{"role": "user", "parts": [
+					{"functionResponse": {"name": "search", "response": {"hits": 2}}},
+					{"functionResponse": {"name": "read_file", "response": {"content": "A"}}},
+					{"functionResponse": {"name": "read_file", "response": {"content": "B"}}}
+				]},
+				{"role": "model", "parts": [
+					{"functionCall": {"name": "read_file", "args": {"path": "c.go"}}}
+				]},
+				{"role": "user", "parts": [
+					{"functionResponse": {"name": "read_file", "response": {"content": "C"}}}
+				]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		outRepeat, errRepeat := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errRepeat != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions repeat error: %v", errRepeat)
+		}
+		if string(out) != string(outRepeat) {
+			t.Fatalf("expected deterministic output across runs:\nfirst:  %s\nsecond: %s", string(out), string(outRepeat))
+		}
+
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 9 {
+			t.Fatalf("input len = %d, want 9; out=%s", len(steps), string(out))
+		}
+
+		wantCalls := []struct {
+			idx  int
+			name string
+			id   string
+		}{
+			{1, "read_file", "call_1"},
+			{2, "search", "call_2"},
+			{3, "read_file", "call_3"},
+			{7, "read_file", "call_4"},
+		}
+		for _, tc := range wantCalls {
+			step := steps[tc.idx]
+			if step.Get("type").String() != "function_call" || step.Get("name").String() != tc.name || step.Get("id").String() != tc.id {
+				t.Fatalf("steps[%d] = %s, want function_call name=%q id=%q", tc.idx, step.Raw, tc.name, tc.id)
+			}
+			if step.Get("call_id").Exists() {
+				t.Fatalf("steps[%d] must not include call_id: %s", tc.idx, step.Raw)
+			}
+		}
+
+		wantResults := []struct {
+			idx    int
+			name   string
+			callID string
+		}{
+			{4, "search", "call_2"},
+			{5, "read_file", "call_1"},
+			{6, "read_file", "call_3"},
+			{8, "read_file", "call_4"},
+		}
+		for _, tc := range wantResults {
+			step := steps[tc.idx]
+			if step.Get("type").String() != "function_result" || step.Get("name").String() != tc.name || step.Get("call_id").String() != tc.callID {
+				t.Fatalf("steps[%d] = %s, want function_result name=%q call_id=%q", tc.idx, step.Raw, tc.name, tc.callID)
+			}
+			if step.Get("id").Exists() {
+				t.Fatalf("steps[%d] must not include id: %s", tc.idx, step.Raw)
+			}
+		}
+	})
+
+	t.Run("explicit_call_id_inherited_by_id_less_response", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [{"functionCall": {"id": "fc_explicit_99", "name": "lookup", "args": {"q": "x"}}}]},
+				{"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": true}}}]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 2 {
+			t.Fatalf("input len = %d, want 2; out=%s", len(steps), string(out))
+		}
+		if steps[0].Get("id").String() != "fc_explicit_99" || steps[0].Get("call_id").Exists() {
+			t.Fatalf("steps[0] = %s, want id=fc_explicit_99 without call_id", steps[0].Raw)
+		}
+		if steps[1].Get("call_id").String() != "fc_explicit_99" || steps[1].Get("id").Exists() {
+			t.Fatalf("steps[1] = %s, want call_id=fc_explicit_99 without id", steps[1].Raw)
+		}
+	})
+
+	t.Run("mixed_explicit_and_id_less_avoids_synthetic_id_collision_and_out_of_order_explicit_response", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [
+					{"functionCall": {"id": "call_1", "name": "lookup", "args": {"q": "first"}}},
+					{"functionCall": {"name": "lookup", "args": {"q": "second"}}},
+					{"functionCall": {"id": "call_2", "name": "lookup", "args": {"q": "third"}}}
+				]},
+				{"role": "user", "parts": [
+					{"functionResponse": {"name": "lookup", "response": {"which": "second"}}},
+					{"functionResponse": {"id": "call_1", "name": "lookup", "response": {"which": "first"}}},
+					{"functionResponse": {"callId": "call_2", "response": {"which": "third"}}}
+				]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 6 {
+			t.Fatalf("input len = %d, want 6; out=%s", len(steps), string(out))
+		}
+		if steps[0].Get("id").String() != "call_1" || steps[1].Get("id").String() != "call_3" || steps[2].Get("id").String() != "call_2" {
+			t.Fatalf("call IDs = [%q, %q, %q], want [call_1, call_3, call_2]; out=%s",
+				steps[0].Get("id").String(), steps[1].Get("id").String(), steps[2].Get("id").String(), string(out))
+		}
+		if steps[3].Get("call_id").String() != "call_3" || steps[4].Get("call_id").String() != "call_1" || steps[5].Get("call_id").String() != "call_2" {
+			t.Fatalf("result call_ids = [%q, %q, %q], want [call_3, call_1, call_2]; out=%s",
+				steps[3].Get("call_id").String(), steps[4].Get("call_id").String(), steps[5].Get("call_id").String(), string(out))
+		}
+	})
+
+	t.Run("snake_case_blank_ids_and_orphan_response", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [
+					{"function_call": {"id": "   ", "name": "lookup", "args": {"q": "x"}}}
+				]},
+				{"role": "user", "parts": [
+					{"function_response": {"name": "unrelated_orphan", "response": {"ok": false}}},
+					{"function_response": {"id": "", "name": "lookup", "response": {"ok": true}}}
+				]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 3 {
+			t.Fatalf("input len = %d, want 3; out=%s", len(steps), string(out))
+		}
+		if steps[0].Get("id").String() != "call_1" || steps[0].Get("call_id").Exists() {
+			t.Fatalf("steps[0] = %s, want synthesized id=call_1 without call_id", steps[0].Raw)
+		}
+		if steps[1].Get("call_id").String() != "call_2" || steps[1].Get("id").Exists() {
+			t.Fatalf("steps[1] = %s, want fresh orphan call_id=call_2 without stealing lookup", steps[1].Raw)
+		}
+		if steps[2].Get("call_id").String() != "call_1" || steps[2].Get("id").Exists() {
+			t.Fatalf("steps[2] = %s, want paired call_id=call_1", steps[2].Raw)
+		}
+		sanitized := helps.SanitizeGeminiInteractionsUnsupportedInputIDs(out, false)
+		if string(sanitized) != string(out) {
+			t.Fatalf("expected sanitized output to match official schema output verbatim:\ngot:  %s\nwant: %s", string(sanitized), string(out))
+		}
+	})
+
+	t.Run("id_less_call_with_explicit_result_id_binds_and_does_not_poison_next_turn", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"q": "first"}}}]},
+				{"role": "user", "parts": [{"functionResponse": {"id": "call_1", "name": "lookup", "response": {"ok": 1}}}]},
+				{"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"q": "second"}}}]},
+				{"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": 2}}}]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 4 {
+			t.Fatalf("input len = %d, want 4; out=%s", len(steps), string(out))
+		}
+		if steps[0].Get("id").String() != "call_1" || steps[0].Get("call_id").Exists() {
+			t.Fatalf("turn 1 function_call = %s, want id=call_1 without call_id", steps[0].Raw)
+		}
+		if steps[1].Get("call_id").String() != "call_1" || steps[1].Get("id").Exists() {
+			t.Fatalf("turn 1 function_result = %s, want call_id=call_1 without id", steps[1].Raw)
+		}
+		if steps[2].Get("id").String() != "call_2" || steps[2].Get("call_id").Exists() {
+			t.Fatalf("turn 2 function_call = %s, want id=call_2 without call_id", steps[2].Raw)
+		}
+		if steps[3].Get("call_id").String() != "call_2" || steps[3].Get("id").Exists() {
+			t.Fatalf("turn 2 function_result = %s, want call_id=call_2 without id", steps[3].Raw)
+		}
+	})
+
+	t.Run("parallel_id_less_calls_with_mixed_id_less_and_explicit_results", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [
+					{"functionCall": {"name": "lookup", "args": {"q": "first"}}},
+					{"functionCall": {"name": "lookup", "args": {"q": "second"}}}
+				]},
+				{"role": "user", "parts": [
+					{"functionResponse": {"name": "lookup", "response": {"which": "first"}}},
+					{"functionResponse": {"id": "call_1", "name": "lookup", "response": {"which": "second"}}}
+				]},
+				{"role": "model", "parts": [
+					{"functionCall": {"name": "lookup", "args": {"q": "third"}}}
+				]},
+				{"role": "user", "parts": [
+					{"functionResponse": {"name": "lookup", "response": {"which": "third"}}}
+				]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 6 {
+			t.Fatalf("input len = %d, want 6; out=%s", len(steps), string(out))
+		}
+		if steps[0].Get("id").String() != "call_2" || steps[1].Get("id").String() != "call_1" {
+			t.Fatalf("wave 1 call IDs = [%q, %q], want [call_2, call_1]; out=%s",
+				steps[0].Get("id").String(), steps[1].Get("id").String(), string(out))
+		}
+		if steps[2].Get("call_id").String() != "call_2" || steps[3].Get("call_id").String() != "call_1" {
+			t.Fatalf("wave 1 result call_ids = [%q, %q], want [call_2, call_1]; out=%s",
+				steps[2].Get("call_id").String(), steps[3].Get("call_id").String(), string(out))
+		}
+		if steps[4].Get("id").String() != "call_3" || steps[5].Get("call_id").String() != "call_3" {
+			t.Fatalf("turn 2 pair = (%q, %q), want (call_3, call_3); out=%s",
+				steps[4].Get("id").String(), steps[5].Get("call_id").String(), string(out))
+		}
+	})
 }

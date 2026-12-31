@@ -64,7 +64,7 @@ func (e *MetaExecutor) prepareResponsesRequest(ctx context.Context, auth *clipro
 	}
 
 	doc := ojson.NewDoc(body)
-	if errThinking := helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); errThinking != nil {
+	if errThinking := helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier()); errThinking != nil {
 		return nil, errThinking
 	}
 
@@ -88,7 +88,14 @@ func (e *MetaExecutor) prepareResponsesRequest(ctx context.Context, auth *clipro
 	baseURL, _ := metaCreds(auth)
 	sanitizeOpenAIResponsesReasoningEncryptedContentForMetaBaseURLDoc(ctx, "meta executor", doc, baseURL)
 	helps.SanitizeMetaWebSearchToolsDoc(doc)
-	helps.NormalizeCodexToolIntegerTypesDoc(doc, opts.Headers)
+	if errInline := helps.InlineMetaToolRefsDoc(doc); errInline != nil {
+		return nil, errInline
+	}
+	var extraCodexUAs []string
+	if e.cfg != nil {
+		extraCodexUAs = e.cfg.Client.Codex.ExtraUserAgents
+	}
+	helps.NormalizeCodexToolIntegerTypesDoc(doc, opts.Headers, extraCodexUAs...)
 	helps.EnsureMetaMuseToolNamespaceDoc(doc)
 
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, e.Identifier(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
@@ -139,10 +146,20 @@ func extractMetaPromptCacheRetention(source []byte) string {
 func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if opts.Alt == "responses/compact" {
+		if opts.CompactionHooks != nil {
+			if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
+				return resp, compactionExpandError(errExpand)
+			}
+			baseModel := thinking.ParseSuffix(req.Model).ModelName
+			decision := helps.EvaluatePluginCompaction(ctx, "meta", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+			if decision.Handled {
+				return e.executeMetaCompactionWithDecision(ctx, auth, req, opts, decision)
+			}
+		}
 		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
 	}
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "meta"); errExpand != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
+		return resp, compactionExpandError(errExpand)
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeMetaCompaction(ctx, auth, req, opts)
@@ -175,7 +192,7 @@ func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	applyMetaAPIHeaders(httpReq, enriched, token, true, opts.Headers, prepared.effectiveModel)
 	e.recordMetaRequest(ctx, enriched, url, httpReq.Header.Clone(), prepared.body)
 
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, enriched, 0)
+	httpClient := helps.NewMetaHTTPClient(ctx, e.cfg, enriched, token, helps.MetaTransportLaneResponses, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
 	httpResp, errDo := httpClient.Do(httpReq)
 	if errDo != nil {
@@ -197,6 +214,9 @@ func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	}
 	reporter.ObserveResponseModel(data)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		if httpResp.StatusCode == http.StatusUnauthorized || httpResp.StatusCode == http.StatusForbidden {
+			helps.CloseMetaAuthIdleTransports(enriched, token)
+		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
 		return resp, wrapMetaUpstreamError(httpResp.StatusCode, data)
 	}
@@ -314,9 +334,24 @@ func (e *MetaExecutor) translateMetaCompleted(ctx context.Context, req cliproxye
 }
 
 func (e *MetaExecutor) executeMetaCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	decision := helps.EvaluatePluginCompaction(ctx, "meta", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+	return e.executeMetaCompactionWithDecision(ctx, auth, req, opts, decision)
+}
+
+func (e *MetaExecutor) executeMetaCompactionWithDecision(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, decision cliproxyexecutor.CompactionHookResponse) (cliproxyexecutor.Response, error) {
 	var resp cliproxyexecutor.Response
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	summaryPayload := helps.PrepareAntigravityCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel)
+	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
+		return resp, errReject
+	}
+	if helps.PluginCompactionHasTakeover(decision) {
+		return helps.BuildPluginCompactionResponse(ctx, nil, auth, "meta", req, opts, baseModel, decision)
+	}
+	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
+	if errPrep != nil {
+		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
+	}
 	summaryReq := cliproxyexecutor.Request{
 		Model:    req.Model,
 		Payload:  summaryPayload,
@@ -328,18 +363,19 @@ func (e *MetaExecutor) executeMetaCompaction(ctx context.Context, auth *cliproxy
 	summaryOpts.OriginalRequest = nil
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
+	summaryOpts.CompactionHooks = nil
 
 	summaryResp, errSummary := e.Execute(ctx, auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary
 	}
-	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummary(baseModel, summaryResp.Payload)
+	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, "meta", req.Model, baseModel, opts, decision, summaryResp.Payload)
 	if errBuild != nil {
 		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
 	}
 	return cliproxyexecutor.Response{
 		Payload: respPayload,
-		Headers: summaryResp.Headers,
+		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
 	}, nil
 }
 
@@ -368,8 +404,8 @@ func (e *MetaExecutor) executeMetaCompactionStream(ctx context.Context, auth *cl
 }
 
 func (e *MetaExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "meta"); errExpand != nil {
-		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
+		return cliproxyexecutor.Response{}, compactionExpandError(errExpand)
 	}
 	enriched, errAuth := e.ensureAuth(ctx, auth)
 	if errAuth != nil {

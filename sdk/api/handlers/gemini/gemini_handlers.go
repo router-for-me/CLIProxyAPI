@@ -161,7 +161,7 @@ func (h *GeminiAPIHandler) GeminiHandler(c *gin.Context) {
 
 	modelName := trimmedAction[:colonIdx]
 	method := trimmedAction[colonIdx+1:]
-	rawJSON, errRead := c.GetRawData()
+	rawJSON, errRead := handlers.ReadRawRequestBody(c)
 	if errRead != nil && c.Request != nil && c.Request.Body != nil {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(errRead, http.StatusBadRequest), handlers.ErrorResponse{
 			Error: handlers.ErrorDetail{
@@ -421,6 +421,7 @@ func (h *GeminiAPIHandler) forwardGeminiStream(c *gin.Context, flusher http.Flus
 			if errMsg.StatusCode > 0 {
 				status = errMsg.StatusCode
 			}
+			status, _ = h.ResolveCooldownStatusCode(status, errMsg.Error)
 			errText := http.StatusText(status)
 			if errMsg.Error != nil && errMsg.Error.Error() != "" {
 				errText = errMsg.Error.Error()

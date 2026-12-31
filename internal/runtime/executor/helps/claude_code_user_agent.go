@@ -76,6 +76,28 @@ func parseClaudeCodeUserAgent(userAgent string) (claudeCodeUserAgent, bool) {
 	return parsed, true
 }
 
+// ClaudeUserAgentWithEntrypoint returns userAgent with its "(external, <entrypoint>[, ...])"
+// entrypoint segment replaced by entrypoint. If entrypoint is empty or userAgent does not
+// follow the Claude Code User-Agent format, userAgent is returned unchanged.
+func ClaudeUserAgentWithEntrypoint(userAgent, entrypoint string) string {
+	entrypoint = strings.TrimSpace(entrypoint)
+	if entrypoint == "" {
+		return userAgent
+	}
+	trimmed := strings.TrimSpace(userAgent)
+	prefix, comment, ok := strings.Cut(trimmed, "(")
+	if !ok || !strings.HasSuffix(comment, ")") {
+		return userAgent
+	}
+	comment = strings.TrimSuffix(comment, ")")
+	fields := strings.Split(comment, ",")
+	if len(fields) < 2 || !strings.EqualFold(strings.TrimSpace(fields[0]), "external") {
+		return userAgent
+	}
+	fields[1] = " " + entrypoint
+	return prefix + "(" + strings.Join(fields, ",") + ")"
+}
+
 func validClaudeCodeUserAgentFieldName(name string) bool {
 	if name == "" {
 		return false

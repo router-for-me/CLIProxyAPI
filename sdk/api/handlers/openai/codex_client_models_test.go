@@ -386,5 +386,67 @@ func TestCodexClientModelsApplyPatchRouting(t *testing.T) {
 	assertPatch(t, handler.codexClientModelsResponse("0.153.4"), "gpt-5.5", nil)
 	withoutManager := NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(enabledCfg, nil))
 	assertPatch(t, withoutManager.codexClientModelsResponse("0.153.4"), "catalog-patch-synthetic", nil)
+}
 
+func TestOpenAIModelsPiOpenAIGrammarToolsDistinctFromBridgedApplyPatch(t *testing.T) {
+	modelRegistry := registry.GetGlobalRegistry()
+	codexClient := "pi-grammar-codex"
+	customClient := "pi-grammar-custom"
+	modelRegistry.RegisterClient(codexClient, "codex", []*registry.ModelInfo{
+		{ID: "gpt-5.5"},
+		{ID: "gpt-reserve"},
+		{ID: "gpt-image-2"},
+		{ID: "pi-grammar-mixed"},
+	})
+	modelRegistry.RegisterClient(customClient, "pi-custom", []*registry.ModelInfo{
+		{ID: "pi-grammar-synthetic"},
+		{ID: "pi-grammar-alias", MetadataModelID: "gpt-5.5"},
+		{ID: "pi-grammar-mixed", MetadataModelID: "gpt-5.5"},
+		{ID: "team/gpt-5.5"},
+	})
+	t.Cleanup(func() {
+		modelRegistry.UnregisterClient(codexClient)
+		modelRegistry.UnregisterClient(customClient)
+	})
+
+	manager := auth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor.NewCodexAutoExecutor(&config.Config{}))
+	manager.RegisterExecutor(executor.NewOpenAICompatExecutor("pi-custom", &config.Config{}))
+	enabledCfg := &config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{EnableApplyPatch: true}}}
+	handler := NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(enabledCfg, manager))
+
+	resp := handler.codexClientModelsResponse("pi")
+	entries := make(map[string]map[string]any)
+	for _, entry := range resp["models"].([]map[string]any) {
+		entries[entry["slug"].(string)] = entry
+	}
+
+	for _, id := range []string{"gpt-5.5", "gpt-reserve"} {
+		if got, ok := entries[id]["supports_openai_grammar_tools"]; !ok || got != true {
+			t.Errorf("%s supports_openai_grammar_tools = %#v (present %t), want true", id, got, ok)
+		}
+		if got := entries[id]["apply_patch_tool_type"]; got != "freeform" {
+			t.Errorf("%s apply_patch_tool_type = %#v, want freeform", id, got)
+		}
+	}
+	for _, id := range []string{"pi-grammar-synthetic", "pi-grammar-alias", "pi-grammar-mixed", "team/gpt-5.5"} {
+		if got := entries[id]["apply_patch_tool_type"]; got != "freeform" {
+			t.Errorf("%s apply_patch_tool_type = %#v, want freeform when enable-apply-patch=true", id, got)
+		}
+		if got, ok := entries[id]["supports_openai_grammar_tools"]; !ok || got != false {
+			t.Errorf("%s supports_openai_grammar_tools = %#v (present %t), want false", id, got, ok)
+		}
+	}
+	if got, ok := entries["gpt-image-2"]["supports_openai_grammar_tools"]; !ok || got != false {
+		t.Errorf("gpt-image-2 supports_openai_grammar_tools = %#v (present %t), want false", got, ok)
+	}
+
+	for _, version := range []string{"", "0.153.4", "cpa"} {
+		other := handler.codexClientModelsResponse(version)
+		for _, entry := range other["models"].([]map[string]any) {
+			if val, exists := entry["supports_openai_grammar_tools"]; exists {
+				t.Errorf("version %q model %v leaked supports_openai_grammar_tools = %#v", version, entry["slug"], val)
+			}
+		}
+	}
 }

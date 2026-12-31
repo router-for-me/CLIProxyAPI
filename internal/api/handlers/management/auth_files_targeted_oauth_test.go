@@ -59,6 +59,20 @@ func (s *targetedTestAntigravityOAuthService) FetchProjectID(_ context.Context, 
 	return "ag-project-1", nil
 }
 
+func (s *targetedTestAntigravityOAuthService) FetchLoginIdentity(ctx context.Context, accessToken string) (string, string, error) {
+	email, errInfo := s.FetchUserInfo(ctx, accessToken)
+	subject := "10001"
+	if email == "b@x.test" {
+		subject = "10002"
+	}
+	return email, subject, errInfo
+}
+
+func (s *targetedTestAntigravityOAuthService) FetchLoginProject(ctx context.Context, accessToken string) (antigravity.LoginProject, error) {
+	id, errProject := s.FetchProjectID(ctx, accessToken)
+	return antigravity.LoginProject{ID: id}, errProject
+}
+
 type targetedTestKimiOAuthService struct {
 	domain       string
 	accessToken  string

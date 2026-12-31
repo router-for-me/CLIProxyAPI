@@ -20,6 +20,14 @@ var ReadMacOSSystemState = func(ctx context.Context) ([]byte, error) {
 // capabilities before issuing a token refresh, deferring with ErrRefreshDeferred
 // during maintenance wakes or when power state cannot be verified.
 func CheckMacOSRefreshReadiness(ctx context.Context, label string, readState func(context.Context) ([]byte, error)) error {
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return errCtx
+		}
+		if ShouldSkipRefreshReadiness(ctx) {
+			return nil
+		}
+	}
 	if readState == nil {
 		readState = ReadMacOSSystemState
 	}

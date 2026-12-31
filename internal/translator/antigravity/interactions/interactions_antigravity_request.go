@@ -28,17 +28,22 @@ func convertInteractionsRequestToAntigravity(modelName string, inputRawJSON []by
 	}
 	copyInteractionsSystemToAntigravityDoc(outDoc, root)
 	copyInteractionsGenerationConfigToAntigravityDoc(outDoc, root)
-	isClaude := strings.Contains(strings.ToLower(modelName), "claude")
+	isClaude := util.IsClaudeModel(modelName)
 	contentItems := translatorcommon.NewRawArrayItems(root.Get("input.#").Int())
 	errInput := appendInteractionsInputToAntigravity(&contentItems, root.Get("input"), isClaude)
 	contentItems = translatorcommon.MergeAdjacentGeminiUserContents(contentItems)
 	translatorcommon.SetRawArrayItemsDoc(outDoc, "request.contents", contentItems)
+	if errMedia := antigravitygemini.ValidateAntigravityGeminiMedia(outDoc.Get("request")); errMedia != nil {
+		return outDoc.Bytes(), errMedia
+	}
 	copyInteractionsToolsToAntigravityDoc(outDoc, root, functionNameMap)
+	copyInteractionsToolChoiceToAntigravityDoc(outDoc, root, functionNameMap)
 	if outDoc.Get("request.toolConfig.functionCallingConfig.mode").String() == "NONE" {
 		_ = outDoc.Delete("request.tools")
 	}
 	if isClaude {
 		antigravitygemini.SanitizeAntigravityClaudeGeminiRequestSignaturesDoc(modelName, outDoc)
+		antigravitygemini.EnsureAntigravityClaudeFunctionCallIDsDoc(modelName, outDoc)
 	}
 	attachDefaultAntigravitySafetySettingsDoc(outDoc)
 	antigravitygemini.NormalizeAntigravityRequestDoc(outDoc)
@@ -224,7 +229,6 @@ func copyInteractionsGenerationConfigToAntigravityDoc(outDoc *ojson.Doc, root oj
 	normalizeInteractionsGenerationConfigForAntigravityDoc(outDoc)
 	copyInteractionsReasoningToAntigravityDoc(outDoc, root)
 	copyInteractionsResponseModalitiesToAntigravityDoc(outDoc, root)
-	copyInteractionsToolChoiceToAntigravityDoc(outDoc, root)
 }
 
 func normalizeInteractionsGenerationConfigForAntigravityDoc(outDoc *ojson.Doc) {
@@ -309,54 +313,200 @@ func copyInteractionsResponseModalitiesToAntigravityDoc(outDoc *ojson.Doc, root 
 	}
 }
 
-func copyInteractionsToolChoiceToAntigravityDoc(outDoc *ojson.Doc, root ojson.Result) {
-	toolChoice := root.Get("tool_choice")
-	if !toolChoice.Exists() {
-		toolChoice = root.Get("generation_config.tool_choice")
+func antigravityDeclaredFunctionNames(outDoc *ojson.Doc) map[string]struct{} {
+	tools := outDoc.Get("request.tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return nil
 	}
-	if !toolChoice.Exists() {
-		toolChoice = root.Get("generationConfig.toolChoice")
+	var declared map[string]struct{}
+	tools.ForEach(func(_, entry ojson.Result) bool {
+		decls := entry.Get("functionDeclarations")
+		if !decls.Exists() || !decls.IsArray() {
+			return true
+		}
+		decls.ForEach(func(_, decl ojson.Result) bool {
+			if name := strings.TrimSpace(decl.Get("name").String()); name != "" {
+				if declared == nil {
+					declared = make(map[string]struct{})
+				}
+				declared[name] = struct{}{}
+			}
+			return true
+		})
+		return true
+	})
+	return declared
+}
+
+func antigravityBuiltinToolKey(name string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "google_search", "web_search", "googlesearch":
+		return "googleSearch", true
+	case "url_context", "urlcontext":
+		return "urlContext", true
+	case "code_execution", "codeexecution":
+		return "codeExecution", true
+	case "google_maps", "googlemaps":
+		return "googleMaps", true
+	case "file_search", "filesearch":
+		return "fileSearch", true
+	case "computer_use", "computeruse":
+		return "computerUse", true
+	case "mcp_server", "mcpserver":
+		return "mcpServer", true
+	default:
+		return "", false
 	}
-	if !toolChoice.Exists() {
+}
+
+func partitionAntigravityAllowedTools(outDoc *ojson.Doc, allowedNames []string, functionNameMap map[string]string) (functionNames []string, allowedBuiltinKeys map[string]struct{}) {
+	declaredFuncs := antigravityDeclaredFunctionNames(outDoc)
+	for _, name := range allowedNames {
+		mapped := util.MapSanitizedFunctionName(functionNameMap, name)
+		if _, isDeclared := declaredFuncs[mapped]; !isDeclared {
+			if _, isDeclaredRaw := declaredFuncs[name]; !isDeclaredRaw {
+				if builtinKey, ok := antigravityBuiltinToolKey(name); ok {
+					if allowedBuiltinKeys == nil {
+						allowedBuiltinKeys = make(map[string]struct{})
+					}
+					allowedBuiltinKeys[builtinKey] = struct{}{}
+					continue
+				}
+			}
+		}
+		functionNames = append(functionNames, name)
+	}
+	return functionNames, allowedBuiltinKeys
+}
+
+func filterAntigravityDocTools(outDoc *ojson.Doc, allowedFunctions []string, allowedBuiltinKeys map[string]struct{}, filterFunctions bool, functionNameMap map[string]string) (matchedFuncs int, matchedBuiltins int) {
+	tools := outDoc.Get("request.tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return 0, 0
+	}
+	allowedFuncSet := make(map[string]struct{}, len(allowedFunctions)*2)
+	for _, name := range allowedFunctions {
+		allowedFuncSet[name] = struct{}{}
+		if mapped := util.MapSanitizedFunctionName(functionNameMap, name); mapped != "" {
+			allowedFuncSet[mapped] = struct{}{}
+		}
+	}
+	var filteredTools [][]byte
+	tools.ForEach(func(_, entry ojson.Result) bool {
+		if !entry.IsObject() {
+			return true
+		}
+		entryDoc := ojson.NewDocString("{}")
+		keptKeys := 0
+		entry.ForEach(func(key, val ojson.Result) bool {
+			k := key.String()
+			if k == "functionDeclarations" && val.IsArray() {
+				if !filterFunctions {
+					val.ForEach(func(_, decl ojson.Result) bool {
+						if _, ok := allowedFuncSet[decl.Get("name").String()]; ok {
+							matchedFuncs++
+						}
+						return true
+					})
+					_ = entryDoc.SetRaw(k, val.Raw)
+					keptKeys++
+					return true
+				}
+				var keptDecls [][]byte
+				val.ForEach(func(_, decl ojson.Result) bool {
+					if _, ok := allowedFuncSet[decl.Get("name").String()]; ok {
+						keptDecls = append(keptDecls, []byte(decl.Raw))
+						matchedFuncs++
+					}
+					return true
+				})
+				if len(keptDecls) > 0 {
+					translatorcommon.SetRawArrayItemsDoc(entryDoc, k, keptDecls)
+					keptKeys++
+				}
+				return true
+			}
+			canonicalKey, ok := antigravityBuiltinToolKey(k)
+			if !ok {
+				canonicalKey = k
+			}
+			if _, allowed := allowedBuiltinKeys[canonicalKey]; allowed {
+				_ = entryDoc.SetRaw(k, val.Raw)
+				keptKeys++
+				matchedBuiltins++
+			}
+			return true
+		})
+		if keptKeys > 0 {
+			filteredTools = append(filteredTools, entryDoc.Bytes())
+		}
+		return true
+	})
+	if len(filteredTools) > 0 {
+		translatorcommon.SetRawArrayItemsDoc(outDoc, "request.tools", filteredTools)
+	} else {
+		_ = outDoc.Delete("request.tools")
+	}
+	return matchedFuncs, matchedBuiltins
+}
+
+func copyInteractionsToolChoiceToAntigravityDoc(outDoc *ojson.Doc, root ojson.Result, functionNameMap map[string]string) {
+	parsed, ok := translatorcommon.ParseInteractionsToolChoice(translatorcommon.FindInteractionsToolChoice(root))
+	if !ok {
 		return
 	}
-	mode := ""
-	var allowedNames []string
-	if toolChoice.Type == ojson.String {
-		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
+	switch parsed.Mode {
+	case "none":
+		_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "NONE")
+	case "any", "validated":
+		geminiMode := "ANY"
+		if parsed.Mode == "validated" {
+			geminiMode = "VALIDATED"
 		}
-	} else if toolChoice.IsObject() {
-		switch strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String())) {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
-		case "function":
-			mode = "ANY"
-			if name := toolChoice.Get("function.name").String(); strings.TrimSpace(name) != "" {
-				allowedNames = append(allowedNames, name)
+		if parsed.HasWhitelist {
+			if len(parsed.AllowedTools) == 0 {
+				_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "NONE")
+				return
 			}
-		case "tool":
-			mode = "ANY"
-			if name := toolChoice.Get("name").String(); strings.TrimSpace(name) != "" {
-				allowedNames = append(allowedNames, name)
+			functionNames, allowedBuiltinKeys := partitionAntigravityAllowedTools(outDoc, parsed.AllowedTools, functionNameMap)
+			if len(functionNames) == 0 && len(allowedBuiltinKeys) > 0 {
+				_, matchedBuiltins := filterAntigravityDocTools(outDoc, nil, allowedBuiltinKeys, true, functionNameMap)
+				if matchedBuiltins == 0 {
+					_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "NONE")
+				}
+				return
+			}
+			if outDoc.Get("request.tools").IsArray() {
+				matchedFuncs, matchedBuiltins := filterAntigravityDocTools(outDoc, functionNames, allowedBuiltinKeys, false, functionNameMap)
+				if matchedFuncs == 0 && matchedBuiltins == 0 {
+					_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "NONE")
+					return
+				}
+			}
+			_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", geminiMode)
+			if len(functionNames) > 0 {
+				_ = outDoc.Set("request.toolConfig.functionCallingConfig.allowedFunctionNames", functionNames)
+			}
+			return
+		}
+		_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", geminiMode)
+	case "auto":
+		if parsed.HasWhitelist {
+			if len(parsed.AllowedTools) == 0 {
+				_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "NONE")
+				return
+			}
+			functionNames, allowedBuiltinKeys := partitionAntigravityAllowedTools(outDoc, parsed.AllowedTools, functionNameMap)
+			matchedFuncs, matchedBuiltins := filterAntigravityDocTools(outDoc, functionNames, allowedBuiltinKeys, true, functionNameMap)
+			if matchedFuncs == 0 && matchedBuiltins == 0 {
+				_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "NONE")
+				return
+			}
+			if matchedFuncs == 0 && matchedBuiltins > 0 {
+				return
 			}
 		}
-	}
-	if mode == "" {
-		return
-	}
-	_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", mode)
-	if len(allowedNames) > 0 {
-		_ = outDoc.Set("request.toolConfig.functionCallingConfig.allowedFunctionNames", allowedNames)
+		_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "AUTO")
 	}
 }
 
@@ -832,10 +982,217 @@ func buildAntigravityFunctionResultPart(step ojson.Result) []byte {
 	} else if id := step.Get("id"); id.Exists() {
 		_ = partDoc.Set("functionResponse.id", id.String())
 	}
-	if result := step.Get("result"); result.Exists() {
-		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
-	}
+	setAntigravityFunctionResultContentDoc(partDoc, step.Get("result"))
 	return partDoc.Bytes()
+}
+
+func antigravityInteractionsStringField(obj ojson.Result, path string) string {
+	if value := obj.Get(path); value.Type == ojson.String {
+		return value.String()
+	}
+	return ""
+}
+
+func antigravityInteractionsHasOnlyKey(obj ojson.Result, target string) bool {
+	if !obj.IsObject() {
+		return false
+	}
+	found := false
+	only := true
+	obj.ForEach(func(key, _ ojson.Result) bool {
+		if key.String() != target {
+			only = false
+			return false
+		}
+		found = true
+		return true
+	})
+	return found && only
+}
+
+func isAntigravityInteractionsMediaObject(item ojson.Result) bool {
+	if !item.IsObject() {
+		return false
+	}
+	if antigravityInteractionsHasOnlyKey(item, "inline_data") || antigravityInteractionsHasOnlyKey(item, "inlineData") {
+		return true
+	}
+	itemType := strings.ToLower(strings.TrimSpace(antigravityInteractionsStringField(item, "type")))
+	valid := true
+	switch itemType {
+	case "image":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "resolution", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "audio":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "sample_rate", "sampleRate", "channels", "rate", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "video":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "resolution", "fps", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "document":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "image_url", "input_audio", "file":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", itemType:
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	default:
+		return false
+	}
+}
+
+func antigravityInteractionsFunctionResultInlineMedia(item ojson.Result) []byte {
+	if !isAntigravityInteractionsMediaObject(item) {
+		return nil
+	}
+	for _, key := range [2]string{"inline_data", "inlineData"} {
+		if antigravityInteractionsHasOnlyKey(item, key) {
+			if inline := item.Get(key); inline.IsObject() {
+				if data := antigravityInteractionsStringField(inline, "data"); data != "" {
+					mimeType := firstNonEmptyString(
+						antigravityInteractionsStringField(inline, "mimeType"),
+						antigravityInteractionsStringField(inline, "mime_type"),
+					)
+					return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
+				}
+			}
+			return nil
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(antigravityInteractionsStringField(item, "type"))) {
+	case "image", "audio", "video", "document":
+		mimeType := firstNonEmptyString(
+			antigravityInteractionsStringField(item, "mime_type"),
+			antigravityInteractionsStringField(item, "mimeType"),
+		)
+		if data := antigravityInteractionsStringField(item, "data"); data != "" {
+			if trimmed := strings.TrimSpace(data); len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "data:") {
+				parsedMime, parsedData, ok := antigravitygemini.NormalizeAntigravityOpenAIDataURL(trimmed)
+				if !ok {
+					return nil
+				}
+				if mimeType == "" {
+					mimeType = parsedMime
+				}
+				return antigravitygemini.AntigravityInlineDataPart(mimeType, parsedData)
+			}
+			return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
+		}
+		if dataURL := firstNonEmptyString(
+			antigravityInteractionsStringField(item, "url"),
+			antigravityInteractionsStringField(item, "uri"),
+		); dataURL != "" {
+			return antigravityInlineDataPartFromDataURL(dataURL)
+		}
+	case "image_url":
+		return antigravityInlineDataPartFromDataURL(antigravityInteractionsStringField(item, "image_url.url"))
+	case "input_audio":
+		if data := antigravityInteractionsStringField(item, "input_audio.data"); data != "" {
+			mimeType := antigravityInputAudioMimeType(antigravityInteractionsStringField(item, "input_audio.format"))
+			return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
+		}
+	case "file":
+		filename := antigravityInteractionsStringField(item, "file.filename")
+		fileData := antigravityInteractionsStringField(item, "file.file_data")
+		if mimeType, data, ok := antigravitygemini.NormalizeAntigravityOpenAIFileData(filename, fileData); ok {
+			return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
+		}
+	}
+	return nil
+}
+
+func setAntigravityFunctionResultContentDoc(partDoc *ojson.Doc, result ojson.Result) {
+	if result.IsObject() {
+		if mediaPart := antigravityInteractionsFunctionResultInlineMedia(result); len(mediaPart) > 0 {
+			_ = partDoc.Set("functionResponse.response.result", "")
+			_ = partDoc.SetRawBytes("functionResponse.parts", translatorcommon.JoinRawArray([][]byte{mediaPart}))
+			return
+		}
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+	if !result.IsArray() {
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+
+	var mediaParts [][]byte
+	var textParts []string
+	var rawParts [][]byte
+	allText := true
+	result.ForEach(func(_, item ojson.Result) bool {
+		if mediaPart := antigravityInteractionsFunctionResultInlineMedia(item); len(mediaPart) > 0 {
+			mediaParts = append(mediaParts, mediaPart)
+			return true
+		}
+		if item.IsObject() && strings.EqualFold(strings.TrimSpace(antigravityInteractionsStringField(item, "type")), "text") {
+			if textRes := item.Get("text"); textRes.Type == ojson.String {
+				textParts = append(textParts, textRes.String())
+			} else {
+				allText = false
+			}
+		} else {
+			allText = false
+		}
+		rawParts = append(rawParts, []byte(item.Raw))
+		return true
+	})
+
+	if len(mediaParts) == 0 {
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+
+	switch {
+	case len(rawParts) == 0:
+		_ = partDoc.Set("functionResponse.response.result", "")
+	case allText:
+		_ = partDoc.Set("functionResponse.response.result", strings.Join(textParts, "\n"))
+	case len(rawParts) == 1:
+		translatorcommon.SetGeminiFunctionResponseRawDoc(partDoc, "functionResponse.response", string(rawParts[0]))
+	default:
+		translatorcommon.SetGeminiFunctionResponseRawDoc(partDoc, "functionResponse.response", string(translatorcommon.JoinRawArray(rawParts)))
+	}
+	_ = partDoc.SetRawBytes("functionResponse.parts", translatorcommon.JoinRawArray(mediaParts))
 }
 
 func appendInteractionsNativeContentToAntigravity(ctx *antigravityInteractionsInputContext, step ojson.Result, defaultRole string) {
@@ -941,36 +1298,25 @@ func appendInteractionsContentToAntigravityPart(_ []byte, content ojson.Result, 
 			return antigravityTextPartJSON(text.String(), thought)
 		}
 	case "image", "audio", "video", "document":
-		if mime := content.Get("mime_type"); mime.Exists() || content.Get("mimeType").Exists() {
-			mimeType := mime.String()
-			if mimeType == "" {
-				mimeType = content.Get("mimeType").String()
-			}
-			if data := content.Get("data").String(); data != "" {
-				return antigravityInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, data)))
-			}
+		mimeType := firstNonEmptyString(content.Get("mime_type").String(), content.Get("mimeType").String())
+		if data := content.Get("data").String(); data != "" {
+			return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
 		}
 		// uri is the Interactions spelling of file_uri.
 		if fileURI := firstNonEmptyString(content.Get("file_uri").String(), content.Get("fileUri").String(), content.Get("uri").String()); fileURI != "" {
-			mimeType := content.Get("mime_type").String()
-			if mimeType == "" {
-				mimeType = content.Get("mimeType").String()
-			}
-			return antigravityFileDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mimeType":%q,"fileUri":%q}`, mimeType, fileURI)))
+			return antigravityFileDataPart(mimeType, fileURI)
 		}
-		if url := content.Get("url"); url.Exists() {
-			return antigravityInlineDataPartFromDataURL(url.String())
-		}
+		return antigravityInlineDataPartFromDataURL(content.Get("url").String())
 	case "image_url":
 		return antigravityInlineDataPartFromDataURL(content.Get("image_url.url").String())
 	case "input_audio":
 		mimeType := antigravityInputAudioMimeType(content.Get("input_audio.format").String())
-		return antigravityInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, content.Get("input_audio.data").String())))
+		return antigravitygemini.AntigravityInlineDataPart(mimeType, content.Get("input_audio.data").String())
 	case "file":
 		filename := content.Get("file.filename").String()
 		fileData := content.Get("file.file_data").String()
-		if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, "", fileData); ok {
-			return antigravityInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, data)))
+		if mimeType, data, ok := antigravitygemini.NormalizeAntigravityOpenAIFileData(filename, fileData); ok {
+			return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
 		}
 	}
 	return nil
@@ -1126,6 +1472,8 @@ func interactionsNativeAntigravityPart(part ojson.Result) []byte {
 	switch {
 	case part.Get("functionCall").IsObject():
 		return translatorcommon.NormalizeGeminiFunctionCallPart(part)
+	case part.Get("functionResponse").IsObject():
+		return translatorcommon.NormalizeGeminiFunctionResponsePart(part)
 	case part.Get("text").Exists(), part.Get("functionCall").Exists(), part.Get("functionResponse").Exists():
 		return []byte(part.Raw)
 	case part.Get("inlineData").Exists():
@@ -1150,48 +1498,31 @@ func antigravityTextPartJSON(text string, thought bool) []byte {
 }
 
 func antigravityInlineDataPartJSON(inline ojson.Result) []byte {
-	mimeType := inline.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = inline.Get("mime_type").String()
-	}
-	data := inline.Get("data").String()
-	if mimeType == "" || data == "" {
-		return nil
-	}
-	partDoc := ojson.NewDoc([]byte(`{"inlineData":{"mimeType":"","data":""}}`))
-	_ = partDoc.Set("inlineData.mimeType", mimeType)
-	_ = partDoc.Set("inlineData.data", data)
-	return partDoc.Bytes()
+	mimeType := firstNonEmptyString(inline.Get("mimeType").String(), inline.Get("mime_type").String())
+	return antigravitygemini.AntigravityInlineDataPart(mimeType, inline.Get("data").String())
 }
 
 func antigravityFileDataPartJSON(fileData ojson.Result) []byte {
-	mimeType := fileData.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = fileData.Get("mime_type").String()
-	}
-	fileURI := fileData.Get("fileUri").String()
-	if fileURI == "" {
-		fileURI = fileData.Get("file_uri").String()
-	}
+	mimeType := firstNonEmptyString(fileData.Get("mimeType").String(), fileData.Get("mime_type").String())
+	fileURI := firstNonEmptyString(fileData.Get("fileUri").String(), fileData.Get("file_uri").String())
+	return antigravityFileDataPart(mimeType, fileURI)
+}
+
+func antigravityFileDataPart(mimeType, fileURI string) []byte {
 	if mimeType == "" || fileURI == "" {
 		return nil
 	}
-	partDoc := ojson.NewDoc([]byte(`{"fileData":{"mimeType":"","fileUri":""}}`))
+	partDoc := ojson.NewDocString(`{"fileData":{"mimeType":"","fileUri":""}}`)
 	_ = partDoc.Set("fileData.mimeType", mimeType)
 	_ = partDoc.Set("fileData.fileUri", fileURI)
 	return partDoc.Bytes()
 }
 
 func antigravityInlineDataPartFromDataURL(dataURL string) []byte {
-	if !strings.HasPrefix(dataURL, "data:") {
-		return nil
+	if mimeType, data, ok := antigravitygemini.NormalizeAntigravityOpenAIDataURL(dataURL); ok {
+		return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
 	}
-	payload := dataURL[5:]
-	pieces := strings.SplitN(payload, ";", 2)
-	if len(pieces) != 2 || !strings.HasPrefix(pieces[1], "base64,") {
-		return nil
-	}
-	return antigravityInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, pieces[0], pieces[1][7:])))
+	return nil
 }
 
 func appendAntigravityTextContent(items *[][]byte, role, text string) {

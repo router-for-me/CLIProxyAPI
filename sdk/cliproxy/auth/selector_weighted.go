@@ -94,7 +94,7 @@ func (s *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, prov
 		}
 		available = preferCodexWebsocketAuths(ctx, transportProvider, available)
 		if cliproxyexecutor.DownstreamWebsocket(ctx) && transportProvider == "codex" && len(available) > 0 {
-			if authWebsocketsEnabled(available[0]) {
+			if AuthWebsocketsEnabled(available[0]) {
 				transportClass = "ws"
 			} else {
 				transportClass = "http"
@@ -111,11 +111,11 @@ func (s *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, prov
 			}
 		}
 		preferred := preferCodexWebsocketAuths(ctx, transportProvider, available)
-		if len(preferred) < len(available) && !authWebsocketsEnabled(bound) {
+		if len(preferred) < len(available) && !AuthWebsocketsEnabled(bound) {
 			// Keep an HTTP-bound session outside the preferred WebSocket pool.
 			nonWebsocket := available[:0]
 			for _, auth := range available {
-				if !authWebsocketsEnabled(auth) {
+				if !AuthWebsocketsEnabled(auth) {
 					nonWebsocket = append(nonWebsocket, auth)
 				}
 			}
@@ -124,7 +124,7 @@ func (s *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, prov
 		} else {
 			available = preferred
 			if cliproxyexecutor.DownstreamWebsocket(ctx) && transportProvider == "codex" && len(available) > 0 {
-				if authWebsocketsEnabled(available[0]) {
+				if AuthWebsocketsEnabled(available[0]) {
 					transportClass = "ws"
 				} else {
 					transportClass = "http"
@@ -920,3 +920,17 @@ func (s *weightedPoolState) boundCredits(totalWeight int64) {
 		member.current = max(-limit, saturatingAddInt64(member.current, -offset))
 	}
 }
+
+// ReserveCandidates selects from the caller's authorized, available, same-priority
+// credentials. A host can defer charging the selected key until atomic admission.
+// Call finish exactly once with the outcome of admission.
+func (s *WeightedRoundRobinSelector) ReserveCandidates(route string, candidates []*Auth, boundID string) (string, func(bool)) {
+	picked, reservation := s.reserveScoped(route, inferredWeightedPoolPriority(candidates), "", candidates, boundID)
+	if picked == nil {
+		return "", nil
+	}
+	return picked.ID, reservation.finish
+}
+
+// CandidateWeight returns the effective SDK routing weight of a credential.
+func CandidateWeight(auth *Auth) int64 { return authWeight(auth) }

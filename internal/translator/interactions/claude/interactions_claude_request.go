@@ -26,14 +26,15 @@ func convertClaudeRequestToInteractions(modelName string, inputRawJSON []byte, s
 	restoredRawJSON, _ := sigcompat.RestoreCodexCommentaryMarkers(inputRawJSON)
 	root := util.ParseGJSONBytesNoCopy(restoredRawJSON)
 	outDoc := ojson.NewDocString(`{"model":"","input":[]}`)
-	_ = outDoc.Set("model", firstNonEmpty(modelName, root.Get("model").String()))
+	resolvedModel := firstNonEmpty(modelName, root.Get("model").String())
+	_ = outDoc.Set("model", resolvedModel)
 	if streamValue, ok := claudeRequestStreamValue(root, stream); ok {
 		_ = outDoc.Set("stream", streamValue)
 	}
 	copyClaudeSystemToInteractionsDoc(outDoc, root)
 	copyClaudeGenerationConfigToInteractionsDoc(outDoc, root)
 	copyClaudeOutputFormatToInteractionsDoc(outDoc, root)
-	errDrops := appendClaudeMessagesToInteractionsDoc(outDoc, root.Get("messages"), preserveEmptyThinkingBlocks)
+	errDrops := appendClaudeMessagesToInteractionsDoc(outDoc, root.Get("messages"), preserveEmptyThinkingBlocks, isGoogleGeminiInteractionsModel(resolvedModel))
 	copyClaudeToolsToInteractionsDoc(outDoc, root)
 	return outDoc.Bytes(), errDrops
 }
@@ -116,40 +117,37 @@ func copyClaudeThinkingToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 }
 
 func copyClaudeToolChoiceToInteractionsDoc(outDoc *ojson.Doc, toolChoice ojson.Result) {
-	if !toolChoice.Exists() {
-		return
-	}
-	switch toolChoice.Type {
-	case ojson.String:
-		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
-		case "none":
-			_ = outDoc.Set("generation_config.tool_choice", "none")
-		case "auto":
-			_ = outDoc.Set("generation_config.tool_choice", "auto")
-		case "any", "required":
-			_ = outDoc.Set("generation_config.tool_choice", "required")
-		}
-	case ojson.JSON:
-		toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
-		switch toolType {
-		case "none":
-			_ = outDoc.Set("generation_config.tool_choice", "none")
-		case "auto":
-			_ = outDoc.Set("generation_config.tool_choice", "auto")
-		case "any", "required":
-			_ = outDoc.Set("generation_config.tool_choice", "required")
-		case "tool":
-			name := strings.TrimSpace(toolChoice.Get("name").String())
-			if name != "" {
-				choice := []byte(`{"type":"function","name":""}`)
-				choice, _ = ojson.SetBytes(choice, "name", name)
-				_ = outDoc.SetRawBytes("generation_config.tool_choice", choice)
-			}
-		}
+	if parsed, ok := translatorcommon.ParseInteractionsToolChoice(toolChoice); ok {
+		translatorcommon.SetInteractionsToolChoiceDoc(outDoc, "generation_config.tool_choice", parsed)
 	}
 }
 
-func appendClaudeMessagesToInteractionsDoc(outDoc *ojson.Doc, messages ojson.Result, preserveEmptyThinkingBlocks bool) error {
+func isGoogleGeminiInteractionsModel(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if strings.Contains(lower, "antigravity") || strings.HasPrefix(lower, "devin/") {
+		return false
+	}
+	return sigcompat.SignatureProviderFromModelName(model) == sigcompat.SignatureProviderGemini
+}
+
+func geminiInteractionsThoughtSignatureString(raw string) string {
+	sig := strings.TrimSpace(raw)
+	if sig == "" || strings.Contains(sig, "#") {
+		return ""
+	}
+	info, errInspect := sigcompat.InspectGeminiThoughtSignature(sig, sigcompat.GeminiThoughtSignatureValidationOptions{
+		RequireKnownEnvelope: true,
+	})
+	if errInspect != nil || info == nil || info.IsBypassSentinel {
+		return ""
+	}
+	if info.Envelope != sigcompat.GeminiThoughtSignatureEnvelopeProtobufField2 {
+		return ""
+	}
+	return sig
+}
+
+func appendClaudeMessagesToInteractionsDoc(outDoc *ojson.Doc, messages ojson.Result, preserveEmptyThinkingBlocks, forGeminiInteractions bool) error {
 	if !messages.Exists() || !messages.IsArray() {
 		return nil
 	}
@@ -180,7 +178,7 @@ func appendClaudeMessagesToInteractionsDoc(outDoc *ojson.Doc, messages ojson.Res
 		}
 		pendingToolUseIDs = nil
 
-		sendable := appendClaudeMessageToInteractions(&inputItems, &pendingToolUseIDs, &pendingSystemReminders, toolNamesByID, role, content, preserveEmptyThinkingBlocks, &drops)
+		sendable := appendClaudeMessageToInteractions(&inputItems, &pendingToolUseIDs, &pendingSystemReminders, toolNamesByID, role, content, preserveEmptyThinkingBlocks, forGeminiInteractions, &drops)
 		if role == "user" {
 			drops.EndTurn(sendable)
 		}
@@ -197,7 +195,7 @@ func appendClaudeMessagesToInteractionsDoc(outDoc *ojson.Doc, messages ojson.Res
 	return drops.Err()
 }
 
-func appendClaudeMessageToInteractions(items *[][]byte, pendingToolUseIDs *[]string, pendingSystemReminders *[][]byte, toolNamesByID map[string]string, role string, content ojson.Result, preserveEmptyThinkingBlocks bool, drops *translatorcommon.UserTurnDrops) int {
+func appendClaudeMessageToInteractions(items *[][]byte, pendingToolUseIDs *[]string, pendingSystemReminders *[][]byte, toolNamesByID map[string]string, role string, content ojson.Result, preserveEmptyThinkingBlocks, forGeminiInteractions bool, drops *translatorcommon.UserTurnDrops) int {
 	defaultStepType := "user_input"
 	if role == "assistant" {
 		defaultStepType = "model_output"
@@ -219,6 +217,50 @@ func appendClaudeMessageToInteractions(items *[][]byte, pendingToolUseIDs *[]str
 	// Counts only what this turn itself sends, not system reminders flushed beside it.
 	// Whitespace-only text is forwarded but never keeps an emptied turn alive.
 	sendable := 0
+	lastEmittedGeminiThoughtSig := ""
+	precededByThinkingSig := false
+	var unsignedToolItemIdxs []int
+	var trailingSigOnlyThoughts [][]byte
+	parts := content.Array()
+	hasFollowingToolUse := func(from int) bool {
+		for j := from + 1; j < len(parts); j++ {
+			nextType := strings.ToLower(strings.TrimSpace(parts[j].Get("type").String()))
+			switch nextType {
+			case "tool_use":
+				return true
+			case "thinking":
+				continue
+			default:
+				return false
+			}
+		}
+		return false
+	}
+	flushTrailingThoughts := func() {
+		if len(trailingSigOnlyThoughts) == 0 {
+			return
+		}
+		paired := len(trailingSigOnlyThoughts)
+		if paired > len(unsignedToolItemIdxs) {
+			paired = len(unsignedToolItemIdxs)
+		}
+		// Insert paired trailing thoughts in reverse index order so earlier offsets stay valid.
+		for i := paired - 1; i >= 0; i-- {
+			insertAt := unsignedToolItemIdxs[i]
+			if insertAt >= 0 && insertAt <= len(*items) {
+				*items = append(*items, nil)
+				copy((*items)[insertAt+1:], (*items)[insertAt:])
+				(*items)[insertAt] = trailingSigOnlyThoughts[i]
+			} else {
+				*items = append(*items, trailingSigOnlyThoughts[i])
+			}
+		}
+		for i := paired; i < len(trailingSigOnlyThoughts); i++ {
+			*items = append(*items, trailingSigOnlyThoughts[i])
+		}
+		trailingSigOnlyThoughts = trailingSigOnlyThoughts[:0]
+		unsignedToolItemIdxs = unsignedToolItemIdxs[:0]
+	}
 	stepContent := make([][]byte, 0, 4)
 	flushContent := func() {
 		if len(stepContent) == 0 {
@@ -230,11 +272,14 @@ func appendClaudeMessageToInteractions(items *[][]byte, pendingToolUseIDs *[]str
 		*items = append(*items, stepDoc.Bytes())
 		stepContent = stepContent[:0]
 	}
-	content.ForEach(func(_, part ojson.Result) bool {
+	for partIdx, part := range parts {
 		partType := strings.ToLower(strings.TrimSpace(part.Get("type").String()))
 		switch partType {
 		case "text":
 			if text := part.Get("text").String(); text != "" {
+				flushTrailingThoughts()
+				unsignedToolItemIdxs = unsignedToolItemIdxs[:0]
+				precededByThinkingSig = false
 				if pendingSystemReminders != nil && len(*pendingSystemReminders) > 0 {
 					flushContent()
 					*items = append(*items, *pendingSystemReminders...)
@@ -251,7 +296,30 @@ func appendClaudeMessageToInteractions(items *[][]byte, pendingToolUseIDs *[]str
 			flushContent()
 			text := part.Get("thinking").String()
 			signature := claudeSignature(part)
-			if text != "" || signature != "" || preserveEmptyThinkingBlocks {
+			geminiSig := ""
+			if forGeminiInteractions && !preserveEmptyThinkingBlocks {
+				geminiSig = geminiInteractionsThoughtSignatureString(signature)
+			}
+			if geminiSig != "" {
+				stepDoc := ojson.NewDocString(`{"type":"thought","signature":""}`)
+				_ = stepDoc.Set("signature", geminiSig)
+				if text != "" {
+					summaryPart := ojson.NewDocString(`{"type":"text","text":""}`)
+					_ = summaryPart.Set("text", text)
+					translatorcommon.SetRawArrayItemsDoc(stepDoc, "summary", [][]byte{summaryPart.Bytes()})
+				}
+				stepBytes := stepDoc.Bytes()
+				if role == "assistant" && text == "" && len(unsignedToolItemIdxs) > 0 && !hasFollowingToolUse(partIdx) {
+					trailingSigOnlyThoughts = append(trailingSigOnlyThoughts, stepBytes)
+				} else {
+					flushTrailingThoughts()
+					*items = append(*items, stepBytes)
+					precededByThinkingSig = true
+				}
+				lastEmittedGeminiThoughtSig = geminiSig
+				sendable++
+			} else if text != "" || signature != "" || preserveEmptyThinkingBlocks {
+				flushTrailingThoughts()
 				var stepDoc *ojson.Doc
 				if text != "" || preserveEmptyThinkingBlocks {
 					stepDoc = ojson.NewDocString(`{"type":"thought","content":[{"type":"text","text":""}]}`)
@@ -266,6 +334,9 @@ func appendClaudeMessageToInteractions(items *[][]byte, pendingToolUseIDs *[]str
 				sendable++
 			}
 		case "image", "document", "container_upload":
+			flushTrailingThoughts()
+			unsignedToolItemIdxs = unsignedToolItemIdxs[:0]
+			precededByThinkingSig = false
 			flushReminders := func() {
 				if pendingSystemReminders != nil && len(*pendingSystemReminders) > 0 {
 					flushContent()
@@ -283,7 +354,7 @@ func appendClaudeMessageToInteractions(items *[][]byte, pendingToolUseIDs *[]str
 			if partType == "document" {
 				if docText, ok := translatorcommon.ClaudeDocumentTextBlock(part); ok {
 					emitInteractionsText(docText)
-					return true
+					continue
 				}
 				var onImageDrop func()
 				if drops != nil && role == "user" {
@@ -302,7 +373,7 @@ func appendClaudeMessageToInteractions(items *[][]byte, pendingToolUseIDs *[]str
 					},
 					onImageDrop,
 				) {
-					return true
+					continue
 				}
 			}
 			if mediaPart, ok := claudeMediaPartToInteractions(part, partType); ok {
@@ -324,15 +395,41 @@ func appendClaudeMessageToInteractions(items *[][]byte, pendingToolUseIDs *[]str
 					}
 				}
 			}
-			*items = append(*items, claudeToolUseToInteractions(part))
+			geminiToolSig := ""
+			if forGeminiInteractions {
+				geminiToolSig = geminiInteractionsThoughtSignatureString(claudeSignature(part))
+			}
+			flushTrailingThoughts()
+			if geminiToolSig != "" {
+				if lastEmittedGeminiThoughtSig != geminiToolSig {
+					thoughtDoc := ojson.NewDocString(`{"type":"thought","signature":""}`)
+					_ = thoughtDoc.Set("signature", geminiToolSig)
+					*items = append(*items, thoughtDoc.Bytes())
+					lastEmittedGeminiThoughtSig = geminiToolSig
+				}
+				*items = append(*items, claudeToolUseToInteractions(part, true))
+			} else {
+				if role == "assistant" {
+					if precededByThinkingSig {
+						precededByThinkingSig = false
+					} else {
+						unsignedToolItemIdxs = append(unsignedToolItemIdxs, len(*items))
+					}
+				}
+				*items = append(*items, claudeToolUseToInteractions(part, false))
+			}
 			sendable++
 		case "tool_result":
 			flushContent()
+			flushTrailingThoughts()
+			unsignedToolItemIdxs = unsignedToolItemIdxs[:0]
+			precededByThinkingSig = false
+			lastEmittedGeminiThoughtSig = ""
 			*items = append(*items, claudeToolResultToInteractions(part, toolNamesByID))
 			sendable++
 		}
-		return true
-	})
+	}
+	flushTrailingThoughts()
 	flushContent()
 	return sendable
 }
@@ -376,14 +473,16 @@ func claudeMediaPartToInteractions(part ojson.Result, partType string) ([]byte, 
 	return outDoc.Bytes(), true
 }
 
-func claudeToolUseToInteractions(part ojson.Result) []byte {
+func claudeToolUseToInteractions(part ojson.Result, omitSignature bool) []byte {
 	stepDoc := ojson.NewDocString(`{"type":"function_call","name":"","arguments":{}}`)
 	_ = stepDoc.Set("name", part.Get("name").String())
 	if id := part.Get("id").String(); id != "" {
 		_ = stepDoc.Set("id", id)
 	}
-	if signature := claudeSignature(part); signature != "" {
-		_ = stepDoc.Set("signature", signature)
+	if !omitSignature {
+		if signature := claudeSignature(part); signature != "" {
+			_ = stepDoc.Set("signature", signature)
+		}
 	}
 	input := part.Get("input")
 	if input.Exists() && input.IsObject() {
@@ -484,6 +583,7 @@ func copyClaudeToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 		}
 		if schema := tool.Get("input_schema"); schema.Exists() && schema.IsObject() {
 			_ = itemDoc.SetRaw("parameters", schema.Raw)
+			util.StripDanglingJSONSchemaRefsDoc(itemDoc, "parameters")
 		}
 		toolItems = append(toolItems, itemDoc.Bytes())
 		return true

@@ -337,6 +337,8 @@ func TestSelectedCodexConfigurationUpdateCapability(t *testing.T) {
 		pro := *oauth
 		pro.Attributes = map[string]string{"plan_type": "pro"}
 		assertSelected(t, &pro, "tenant/gpt-6-astra", "gpt-6-astra", true)
+		assertSelected(t, &pro, "tenant/public", "gpt-6.3-astra(max)", true)
+		assertSelected(t, unlisted, "tenant/gpt-6.3-astra", "gpt-6.3-astra", false)
 		if info, ok := ResolvedAPIKeyModelInfo(manager.attachResolvedAPIKeyModelInfo(cliproxyexecutor.Request{}, oauth, "tenant/"+upstream, upstream)); ok || info != nil {
 			t.Fatalf("OAuth API-key info = (%+v, %t), want none", info, ok)
 		}

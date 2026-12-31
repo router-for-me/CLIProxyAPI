@@ -16,10 +16,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/sync/singleflight"
 )
 
 // OAuth configuration constants for OpenAI Codex
@@ -40,7 +40,7 @@ type CodexAuth struct {
 	refreshJournal    RefreshJournal
 }
 
-var codexRefreshGroup singleflight.Group
+var codexRefreshGroup baseauth.RefreshSingleFlight[*CodexTokenData]
 
 // NewCodexAuth creates a new CodexAuth service instance.
 // It initializes an HTTP client with proxy settings from the provided configuration.
@@ -209,25 +209,24 @@ func (o *CodexAuth) RefreshTokens(ctx context.Context, refreshToken string) (*Co
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
-	result, err, _ := codexRefreshGroup.Do(refreshToken, func() (interface{}, error) {
-		refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), codexRefreshTimeout)
-		defer cancelRefresh()
-		if errReadiness := codexRefreshReadiness(refreshCtx, "Codex"); errReadiness != nil {
-			return nil, errReadiness
-		}
-		return journalRefresh(refreshCtx, o.journal(ctx), ClientID, refreshToken, func() (*CodexTokenData, error) {
-			return o.refreshTokensSingleFlight(refreshCtx, refreshToken)
-		}, decodeRefreshReceipt)
-	})
-	if err != nil {
-		return nil, err
-	}
-	tokenData, ok := result.(*CodexTokenData)
-	if !ok || tokenData == nil {
-		return nil, fmt.Errorf("token refresh failed: invalid single-flight result")
-	}
-	return tokenData, nil
+	skipReadiness := baseauth.ShouldSkipRefreshReadiness(ctx)
+	return codexRefreshGroup.DoCancellable(
+		ctx,
+		refreshToken,
+		skipReadiness,
+		func(callCtx context.Context) error {
+			readinessCtx, cancelReadiness := context.WithTimeout(context.WithoutCancel(callCtx), codexRefreshTimeout)
+			defer cancelReadiness()
+			return codexRefreshReadiness(readinessCtx, "Codex")
+		},
+		func(callCtx context.Context) (*CodexTokenData, error) {
+			refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(callCtx), codexRefreshTimeout)
+			defer cancelRefresh()
+			return journalRefresh(refreshCtx, o.journal(callCtx), ClientID, refreshToken, func() (*CodexTokenData, error) {
+				return o.refreshTokensSingleFlight(refreshCtx, refreshToken)
+			}, decodeRefreshReceipt)
+		},
+	)
 }
 
 func (o *CodexAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken string) (*CodexTokenData, error) {
@@ -419,3 +418,6 @@ func (o *CodexAuth) UpdateTokenStorage(storage *CodexTokenStorage, tokenData *Co
 	}
 	storage.PlanType = planType
 }
+
+// SetHTTPClient supplies the host credential transport for grant exchanges.
+func (o *CodexAuth) SetHTTPClient(client *http.Client) { o.httpClient = client }

@@ -266,7 +266,7 @@ func TestApplyPatchRepairXAIWebsocketPersistentFailureRetry(t *testing.T) {
 							}
 							return codexresponses.ConvertCodexResponseToOpenAIResponses(ctx, model, original, effective, event, param)
 						}})
-						defer sdktranslator.Register(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatCodex, nil, sdktranslator.ResponseTransform{Stream: codexresponses.ConvertCodexResponseToOpenAIResponses, NonStream: codexresponses.ConvertCodexResponseToOpenAIResponsesNonStream})
+						defer sdktranslator.Default().RegisterModelOnlyResponse(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatCodex, nil, sdktranslator.ResponseTransform{Stream: codexresponses.ConvertCodexResponseToOpenAIResponses, NonStream: codexresponses.ConvertCodexResponseToOpenAIResponsesNonStream})
 					}
 					oldClosed := make(chan struct{})
 					freshRequest := make(chan struct{})

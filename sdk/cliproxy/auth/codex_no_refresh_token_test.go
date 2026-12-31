@@ -63,6 +63,52 @@ func TestCodexAutoRefreshRequiresRenewalCredential(t *testing.T) {
 	}
 }
 
+func TestCodexCredentialCheckSchedulingProjection(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		token any
+		siwc  map[string]any
+		want  bool
+	}{
+		{name: "access and legacy alias only"},
+		{name: "blank outer", token: " \t"},
+		{name: "malformed outer", token: 42},
+		{name: "outer", token: "grant", want: true},
+		{name: "SIWC missing client", siwc: map[string]any{"refresh_token": "grant"}},
+		{name: "SIWC missing grant", siwc: map[string]any{"client_id": "client"}},
+		{name: "SIWC only", siwc: map[string]any{"refresh_token": "grant", "client_id": "client"}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full := &Auth{Provider: "codex", Metadata: map[string]any{
+				"access_token": "access", "expired": now.Add(time.Hour).Format(time.RFC3339),
+				"refresh_token": tc.token, "refreshToken": "legacy", "siwc": tc.siwc,
+				codexRenewalHintKey: true, // A credential file cannot supply a trusted hint.
+			}}
+			index := &Auth{Provider: full.Provider, Metadata: full.SchedulingMetadata()}
+			for _, key := range []string{"access_token", "refresh_token", "refreshToken", "siwc"} {
+				if _, present := index.Metadata[key]; present {
+					t.Fatalf("scheduling projection exposed %s", key)
+				}
+			}
+			for _, view := range []*Auth{full, index.Clone()} {
+				for _, background := range []bool{false, true} {
+					check := (RefreshPolicy{}).CredentialCheck(view, now, time.Minute, background, RefreshCapabilities{})
+					if !check.Next.IsZero() != tc.want {
+						t.Fatalf("background=%v next=%v, want scheduled=%v", background, check.Next, tc.want)
+					}
+				}
+				view.NextRefreshAfter = now.Add(time.Minute)
+				caps := RefreshCapabilities{RetryBlocked: true, AcquireMissingToken: true, CheckUnknownExpiry: true}
+				check := (RefreshPolicy{}).CredentialCheck(view, now, time.Minute, true, caps)
+				if tc.want && !check.Next.Equal(view.NextRefreshAfter) || !tc.want && !check.Next.IsZero() {
+					t.Fatalf("unexpected backoff schedule: next=%v, want scheduled=%v", check.Next, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestCodexNoRefreshTokenRemovedFromAutoRefreshQueue(t *testing.T) {
 	now := time.Now()
 	lead := CodexOuterRefreshLead

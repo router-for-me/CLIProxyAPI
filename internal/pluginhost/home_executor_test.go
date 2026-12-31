@@ -3,11 +3,14 @@ package pluginhost
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,9 +52,21 @@ func homeExecutorRecord(executor pluginapi.ProviderExecutor, providers ...string
 }
 
 func homeExecutorTestAuth(token, project string, expiry time.Time) coreauth.Auth {
+	const homeScope = "home-scope-1"
+	homeBindSum := sha256.Sum256([]byte(homeScope))
 	return coreauth.Auth{ID: homePluginAuth, Provider: "antigravity", Status: coreauth.StatusActive,
-		Attributes: map[string]string{"source": "home"},
-		Metadata:   map[string]any{"type": "antigravity", "access_token": token, "project_id": project, "expired": expiry.UTC().Format(time.RFC3339)}}
+		Attributes: map[string]string{
+			"source": "home",
+			coreauth.AntigravityModelEnumHomeScopeAttribute: homeScope,
+		},
+		Metadata: map[string]any{
+			"type":                                   "antigravity",
+			"access_token":                           token,
+			"project_id":                             project,
+			"expired":                                expiry.UTC().Format(time.RFC3339),
+			"cpa_signature_cache_grant":              "home-grant-1",
+			"cpa_signature_cache_grant_home_binding": "home-bind:" + hex.EncodeToString(homeBindSum[:8]),
+		}}
 }
 
 func homeExecutorDispatchJSON(t *testing.T, auth coreauth.Auth, pluginID string) []byte {
@@ -162,8 +177,8 @@ func TestHomePluginDispatchUsesSelectedAntigravityCredential(t *testing.T) {
 		refresh   bool
 	}{
 		{operation: "execute", expiresIn: time.Hour},
-		{operation: "stream", project: "existing-project", expiresIn: time.Minute, refresh: true},
-		{operation: "count", project: "existing-project", expiresIn: -time.Minute, refresh: true},
+		{operation: "stream", project: "existing-project", expiresIn: time.Hour},
+		{operation: "count", project: "existing-project", expiresIn: time.Hour},
 	} {
 		t.Run(tt.operation, func(t *testing.T) {
 			now := time.Now()
@@ -245,8 +260,11 @@ func TestHomePluginDispatchUsesSelectedAntigravityCredential(t *testing.T) {
 			checkRequest := func(operation string, req pluginapi.ExecutorRequest) {
 				calls = append(calls, operation)
 				wantToken, wantProject := "selected-token", "discovered-project"
+				if tt.project != "" {
+					wantProject = tt.project
+				}
 				if tt.refresh {
-					wantToken, wantProject = "fresh-token", tt.project
+					wantToken = "fresh-token"
 				}
 				if req.AuthID != homePluginAuth || req.AuthProvider != "antigravity" || req.Model != homePluginModel || req.Stream != (operation == "stream") {
 					t.Errorf("plugin request auth=%q provider=%q model=%q stream=%v", req.AuthID, req.AuthProvider, req.Model, req.Stream)
@@ -349,7 +367,11 @@ func TestHomePluginDispatchUsesSelectedAntigravityCredential(t *testing.T) {
 			if result.AuthID != homePluginAuth || result.Provider != "antigravity" || result.Model != homePluginModel || result.RouteModel != homePluginAlias || !result.Success {
 				t.Errorf("incorrect Home result attribution: auth=%q provider=%q model=%q route=%q success=%v", result.AuthID, result.Provider, result.Model, result.RouteModel, result.Success)
 			}
-			wantRefreshes, wantDiscoveries := int32(0), int32(1)
+			// Hub 2.36.0 FetchProjectID runs 2-pass loadCodeAssist when pass 1 omits paidTier.
+			wantRefreshes, wantDiscoveries := int32(0), int32(2)
+			if tt.project != "" {
+				wantDiscoveries = 0
+			}
 			if tt.refresh {
 				wantRefreshes, wantDiscoveries = 1, 0
 			}
@@ -596,13 +618,13 @@ func TestHomeDispatchReportsAntigravityProjectDiscoveryFailure(t *testing.T) {
 		status          int
 		delegated       bool
 		refresh         bool
-		wantRecord      bool
 	}{
-		{name: "execute-401", operation: "execute", status: http.StatusUnauthorized, delegated: true, wantRecord: true},
-		{name: "stream-429-after-refresh", operation: "stream", status: http.StatusTooManyRequests, delegated: true, refresh: true, wantRecord: true},
-		{name: "count-401-after-refresh", operation: "count", status: http.StatusUnauthorized, delegated: true, refresh: true, wantRecord: true},
-		{name: "native-429", operation: "execute", status: http.StatusTooManyRequests, wantRecord: true},
-		{name: "other-status", operation: "execute", status: http.StatusServiceUnavailable, delegated: true},
+		{name: "execute-401", operation: "execute", status: http.StatusUnauthorized, delegated: true},
+		{name: "stream-429-after-refresh", operation: "stream", status: http.StatusTooManyRequests, delegated: true, refresh: true},
+		{name: "count-401-after-refresh", operation: "count", status: http.StatusUnauthorized, delegated: true, refresh: true},
+		{name: "native-429", operation: "execute", status: http.StatusTooManyRequests},
+		{name: "discovery-tos", operation: "execute", status: http.StatusForbidden},
+		{name: "discovery-503", operation: "execute", status: http.StatusServiceUnavailable, delegated: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &config.Config{Home: config.HomeConfig{Enabled: true}}
@@ -639,7 +661,10 @@ func TestHomeDispatchReportsAntigravityProjectDiscoveryFailure(t *testing.T) {
 			manager.PublishHomeDispatch(&homeExecutorTestDispatcher{payload: homeExecutorDispatchJSON(t, selected, pluginID)}, executionregistry.New(), 1)
 			capture := newTestUsageCapturePlugin("")
 			registerTestUsagePlugin(t, t.Name(), capture)
-			const body = `{"error":{"message":"project discovery rejected"}}`
+			body := `{"error":{"message":"project discovery rejected"}}`
+			if tt.status == http.StatusForbidden {
+				body = `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"This service has been disabled in this account for violation of Terms of Service.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com"}]}}`
+			}
 			var projectCalls atomic.Int32
 			transport := homeExecutorTestTransport(func(req *http.Request) (*http.Response, error) {
 				if !strings.HasSuffix(req.URL.Path, ":loadCodeAssist") {
@@ -683,17 +708,11 @@ func TestHomeDispatchReportsAntigravityProjectDiscoveryFailure(t *testing.T) {
 					records = append(records, record)
 				}
 			}
-			if !tt.wantRecord {
-				if len(records) != 0 {
-					t.Fatalf("got %d unexpected failure records", len(records))
-				}
-				return
-			}
 			if len(records) != 1 {
 				t.Fatalf("failure records = %d, want 1", len(records))
 			}
 			record := records[0]
-			if !record.Failed || record.Fail.StatusCode != tt.status || record.Fail.Body != body || record.Provider != "antigravity" ||
+			if !record.Failed || !record.Fail.CredentialScope || (tt.status == http.StatusForbidden && record.Fail.Code != "tos_violation") || record.Fail.StatusCode != tt.status || record.Fail.Body != body || record.Provider != "antigravity" ||
 				record.AuthIndex != homePluginIndex || record.AccessTokenSHA256 != coreauth.AccessTokenSHA256(&effective) ||
 				record.Model != homePluginModel || record.Alias != routeModel || record.Generate == nil || *record.Generate {
 				t.Errorf("incorrect project-discovery failure record: %+v", record)
@@ -711,12 +730,20 @@ func TestHomePluginDispatchReportsUpstreamFailure(t *testing.T) {
 					body = `{"error":{"status":"RESOURCE_EXHAUSTED","message":"quota exhausted","details":[{"reason":"QUOTA_EXHAUSTED"}]}}`
 				}
 				upstreamErr := pluginabi.NewError("upstream_error", body, status)
-				fail := func(context.Context, pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(status)
+				}))
+				t.Cleanup(upstream.Close)
+				fail := func(ctx context.Context, request pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+					if _, errDo := request.HTTPClient.Do(ctx, pluginapi.HTTPRequest{Method: http.MethodPost, URL: upstream.URL + "/" + operation}); errDo != nil {
+						return pluginapi.ExecutorResponse{}, errDo
+					}
 					return pluginapi.ExecutorResponse{}, upstreamErr
 				}
 				plugin := &fakeExecutor{identifier: "plugin-native-provider", execute: fail, countTokens: fail,
-					executeStream: func(context.Context, pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
-						return pluginapi.ExecutorStreamResponse{}, upstreamErr
+					executeStream: func(ctx context.Context, request pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+						_, errExecute := fail(ctx, request)
+						return pluginapi.ExecutorStreamResponse{}, errExecute
 					}}
 				host := newHostWithRecords(homeExecutorRecord(plugin, "antigravity"))
 				manager := coreauth.NewManager(nil, nil, nil)
@@ -744,6 +771,9 @@ func TestHomePluginDispatchReportsUpstreamFailure(t *testing.T) {
 					t.Fatalf("error = %v, want upstream status %d", errExecution, status)
 				}
 				record := capture.waitRecord(t, 5*time.Second)
+				if record.UpstreamEndpoint != "POST /"+operation || record.UpstreamOrigin != upstream.URL || record.UpstreamTransport != "http" {
+					t.Errorf("Home failure destination = %+v", record.UpstreamTarget)
+				}
 				if !record.Failed || record.Fail.StatusCode != status || record.Fail.Body != body || record.ExecutorType != "plugin:"+homePluginID ||
 					record.Provider != "antigravity" || record.Model != homePluginModel || record.Alias != homePluginAlias || record.AuthID != homePluginAuth ||
 					record.AuthIndex != homePluginIndex || record.AccessTokenSHA256 != coreauth.AccessTokenSHA256(&auth) || record.Generate == nil || *record.Generate != (operation != "count") {

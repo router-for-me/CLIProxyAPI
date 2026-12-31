@@ -23,6 +23,14 @@ type ClaudeTokenData struct {
 	OrganizationUUID string `json:"organization_uuid"`
 	// OrganizationName is the display name returned by OAuth.
 	OrganizationName string `json:"organization_name"`
+	// OrganizationType identifies the Anthropic organization plan type returned by OAuth.
+	OrganizationType string `json:"organization_type,omitempty"`
+	// RateLimitTier identifies the Anthropic rate-limit tier returned by OAuth.
+	RateLimitTier string `json:"rate_limit_tier,omitempty"`
+	// ProfileResolved reports whether the upstream OAuth profile lookup succeeded
+	// for this token payload, so callers can distinguish omitted fields from a
+	// transient profile lookup failure.
+	ProfileResolved bool `json:"-"`
 	// Expire is the timestamp of the token expiry.
 	Expire string `json:"expired"`
 }

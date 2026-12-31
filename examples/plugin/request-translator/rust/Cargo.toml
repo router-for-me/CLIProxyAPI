@@ -5,3 +5,9 @@ edition = "2021"
 
 [lib]
 crate-type = ["cdylib"]
+
+[dependencies]
+cliproxy-abi-v2 = { path = "../../../../sdk/pluginabi/v2/rust" }
+
+[features]
+v2-only = []

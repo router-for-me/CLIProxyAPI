@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
 
@@ -13,8 +14,9 @@ import (
 func IsAuthTokenPayloadKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
 	case "access_token", "refresh_token", "id_token", "session_id",
-		"expired", "last_refresh", "expires_in", "timestamp",
-		"token_type", "user_code", "verification_uri", "verification_uri_complete":
+		"expired", "last_refresh", "lastrefresh", "last_refreshed_at", "lastrefreshedat",
+		"expires_in", "timestamp", "refresh_expires_at",
+		"token_type", "user_code", "verification_uri", "verification_uri_complete", "dpop":
 		return true
 	default:
 		return false
@@ -41,9 +43,36 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 		if IsAuthTokenPayloadKey(k) {
 			continue
 		}
+		if strings.EqualFold(strings.TrimSpace(k), AttributeAuthKind) && target.AuthKind() != AuthKindAPIKey {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "antigravity") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "scope", "aicode_scope_granted", "oauth_client", "unified", "client_id", "account_track":
+				// These describe the current OAuth grant, not operator policy.
+				continue
+			case "antigravity_capability_hints":
+				if AntigravityAICodeScope(target.Metadata) == AICodeScopeDenied {
+					continue
+				}
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "google-ultra") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "scope":
+				continue
+			}
+		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "meta") {
 			switch CanonicalCredentialMetadataKey(k) {
 			case "api_key", "dca_token", "dca_expired", "dca_expires_at":
+				continue
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "claude") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "organization_type", "rate_limit_tier":
+				// These describe the current upstream OAuth plan, not operator policy.
 				continue
 			}
 		}
@@ -59,6 +88,104 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 	}
 	if setter, ok := target.Storage.(interface{ SetMetadata(map[string]any) }); ok {
 		setter.SetMetadata(target.Metadata)
+	}
+}
+
+// stripInheritedRefreshTimestampFields removes per-key refresh timestamp metadata
+// and attributes on incoming whose values remain identical to existing, so a cloned
+// credential replacement does not retain stale timestamps from the prior grant while
+// preserving any key explicitly updated by the caller.
+func stripInheritedRefreshTimestampFields(existing, incoming *Auth, explicitKeys map[string]struct{}) {
+	if existing == nil || incoming == nil {
+		return
+	}
+	for _, key := range lastRefreshMetadataKeys {
+		if _, explicit := explicitKeys[key]; !explicit {
+			if inVal, inOK := incoming.Metadata[key]; inOK {
+				if exVal, exOK := existing.Metadata[key]; exOK && reflect.DeepEqual(exVal, inVal) {
+					delete(incoming.Metadata, key)
+				}
+			}
+		}
+		if inAttr, inAttrOK := incoming.Attributes[key]; inAttrOK {
+			if exAttr, exAttrOK := existing.Attributes[key]; exAttrOK && exAttr == inAttr {
+				delete(incoming.Attributes, key)
+			}
+		}
+	}
+}
+
+func matchesExplicitRefreshSecond(raw any, explicitRefreshTime time.Time) bool {
+	if !isValidRefreshTimestamp(explicitRefreshTime) {
+		return false
+	}
+	ts, okParse := parseTimeValue(raw)
+	if !okParse || !isValidRefreshTimestamp(ts) {
+		return false
+	}
+	return ts.UTC().Truncate(time.Second).Equal(explicitRefreshTime.UTC().Truncate(time.Second))
+}
+
+// stripUnchangedRefreshKeysOnOuterRefresh removes refresh timestamp keys from merged
+// that were not modified between base and updated when an outer credential replacement
+// occurred without a CodexRefreshPatch. When explicitRefreshTime is valid, metadata
+// keys whose parsed timestamp matches explicitRefreshTime to the second are preserved
+// so same-second RFC3339 refreshes survive persistence and restart.
+func stripUnchangedRefreshKeysOnOuterRefresh(base, updated, merged *Auth, explicitRefreshTime time.Time) {
+	if base == nil || updated == nil || merged == nil {
+		return
+	}
+	for _, key := range lastRefreshMetadataKeys {
+		bVal, bOK := base.Metadata[key]
+		uVal, uOK := updated.Metadata[key]
+		if bOK == uOK && reflect.DeepEqual(bVal, uVal) {
+			if !uOK || !matchesExplicitRefreshSecond(uVal, explicitRefreshTime) {
+				delete(merged.Metadata, key)
+			}
+		}
+		bAttr, bAttrOK := base.Attributes[key]
+		uAttr, uAttrOK := updated.Attributes[key]
+		if bAttrOK == uAttrOK && bAttr == uAttr {
+			delete(merged.Attributes, key)
+		}
+	}
+}
+
+// stripInheritedRefreshKeysWithoutBase removes refresh timestamp keys from merged
+// that were inherited from current rather than explicitly provided by updated when
+// MergeRefreshedAuth is called with base == nil on an outer credential change.
+func stripInheritedRefreshKeysWithoutBase(current, updated, merged *Auth, clonedFromCurrent bool, explicitRefreshTime time.Time) {
+	if current == nil || updated == nil || merged == nil {
+		return
+	}
+	for _, key := range lastRefreshMetadataKeys {
+		uVal, uOK := updated.Metadata[key]
+		if !uOK {
+			delete(merged.Metadata, key)
+		} else if clonedFromCurrent {
+			if cVal, cOK := current.Metadata[key]; cOK && reflect.DeepEqual(cVal, uVal) {
+				if !matchesExplicitRefreshSecond(uVal, explicitRefreshTime) {
+					delete(merged.Metadata, key)
+				}
+			}
+		}
+		uAttr, uAttrOK := updated.Attributes[key]
+		if !uAttrOK {
+			delete(merged.Attributes, key)
+		} else if clonedFromCurrent {
+			if cAttr, cAttrOK := current.Attributes[key]; cAttrOK && cAttr == uAttr {
+				delete(merged.Attributes, key)
+			}
+		}
+	}
+}
+
+func clearRefreshTimestampAttributes(a *Auth) {
+	if a == nil || len(a.Attributes) == 0 {
+		return
+	}
+	for _, key := range lastRefreshMetadataKeys {
+		delete(a.Attributes, key)
 	}
 }
 
@@ -81,13 +208,99 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 	}
 
 	merged.CodexRefreshPatch = updated.CodexRefreshPatch
+	if updated.antigravityOAuthLineage.grant == antigravityOAuthTokenBinding(merged) {
+		merged.antigravityOAuthLineage = updated.antigravityOAuthLineage
+	}
 
 	// 1. Refresh Lifecycle Timestamps
 	applyPreservedRejectedTokens(current, merged, true)
-	if !updated.LastRefreshedAt.IsZero() {
-		merged.LastRefreshedAt = updated.LastRefreshedAt
+	updatedLastRefreshed, hasValidUpdatedLast := normalizeValidRefreshTimestamp(updated.LastRefreshedAt)
+	clonedFromCurrent := false
+	if base == nil {
+		if current.RegistrationEpoch > 0 {
+			clonedFromCurrent = updated.RegistrationEpoch == current.RegistrationEpoch
+		} else if updated.RegistrationEpoch == 0 {
+			clonedFromCurrent = isUnregisteredCloneOf(updated, current)
+		}
 	}
-	if !updated.NextRefreshAfter.IsZero() || (base != nil && !base.NextRefreshAfter.IsZero()) {
+	inheritedRuntimeLast := hasValidUpdatedLast &&
+		((base != nil && updatedLastRefreshed.Equal(base.LastRefreshedAt)) ||
+			(clonedFromCurrent && updatedLastRefreshed.Equal(current.LastRefreshedAt)))
+	outerReplaced := false
+	if patch := updated.CodexRefreshPatch; patch != nil {
+		outerApplied, siwcApplied := patch.AppliedPartitions(merged.Metadata)
+		outerReplaced = outerApplied
+		if patch.UpstreamRefreshed() {
+			if outerApplied {
+				if hasValidUpdatedLast && !inheritedRuntimeLast {
+					merged.LastRefreshedAt = updatedLastRefreshed
+				} else {
+					clearRefreshTimestampAttributes(merged)
+					merged.LastRefreshedAt = ReconcileLastRefreshedAt(current, merged, true)
+				}
+			} else if !patch.RefreshedOuter() && siwcApplied {
+				if hasValidUpdatedLast && !inheritedRuntimeLast {
+					merged.LastRefreshedAt = updatedLastRefreshed
+				} else {
+					merged.LastRefreshedAt = ReconcileLastRefreshedAt(current, merged, false)
+				}
+			} else {
+				merged.LastRefreshedAt = ReconcileLastRefreshedAt(current, merged, false)
+			}
+		} else {
+			if outerApplied {
+				clearRefreshTimestampAttributes(merged)
+			}
+			merged.LastRefreshedAt = ReconcileLastRefreshedAt(current, merged, outerApplied)
+		}
+	} else {
+		outerChanged := outerCredentialsChanged(current, merged)
+		outerReplaced = outerChanged
+		if outerChanged {
+			explicitRefreshTime := time.Time{}
+			if hasValidUpdatedLast && !inheritedRuntimeLast {
+				explicitRefreshTime = updatedLastRefreshed
+			}
+			if base != nil {
+				stripUnchangedRefreshKeysOnOuterRefresh(base, updated, merged, explicitRefreshTime)
+			} else {
+				stripInheritedRefreshKeysWithoutBase(current, updated, merged, clonedFromCurrent, explicitRefreshTime)
+			}
+			if hasValidUpdatedLast && !inheritedRuntimeLast {
+				merged.LastRefreshedAt = updatedLastRefreshed
+			} else {
+				merged.LastRefreshedAt = ReconcileLastRefreshedAt(current, merged, true)
+			}
+		} else if hasValidUpdatedLast && !inheritedRuntimeLast {
+			merged.LastRefreshedAt = updatedLastRefreshed
+		} else {
+			merged.LastRefreshedAt = ReconcileLastRefreshedAt(current, merged, false)
+		}
+	}
+	now := time.Now()
+	if outerReplaced {
+		if (base != nil && updated.RefreshFailures == base.RefreshFailures) ||
+			(base == nil && updated.RefreshFailures == current.RefreshFailures) ||
+			updated.RefreshFailures == 0 {
+			merged.RefreshFailures = 0
+		} else {
+			merged.RefreshFailures = updated.RefreshFailures
+		}
+		inheritedNextRefresh := !updated.NextRefreshAfter.IsZero() &&
+			((base != nil && updated.NextRefreshAfter.Equal(base.NextRefreshAfter)) ||
+				(clonedFromCurrent && updated.NextRefreshAfter.Equal(current.NextRefreshAfter)))
+		if !updated.NextRefreshAfter.IsZero() && !inheritedNextRefresh {
+			merged.NextRefreshAfter = updated.NextRefreshAfter
+		} else if authHasUnchangedRejectedRefreshToken(merged) {
+			if exp, okExp := merged.AccessTokenExpirationTime(); okExp && !exp.IsZero() && exp.After(now) {
+				merged.NextRefreshAfter = exp
+			} else {
+				merged.NextRefreshAfter = time.Time{}
+			}
+		} else {
+			merged.NextRefreshAfter = time.Time{}
+		}
+	} else if !updated.NextRefreshAfter.IsZero() || (base != nil && !base.NextRefreshAfter.IsZero()) {
 		merged.NextRefreshAfter = updated.NextRefreshAfter
 	}
 
@@ -115,35 +328,53 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		finalDisabled = updatedDisabled
 	}
 
+	activeForceUntil := effectiveAuthForceUntil(current)
+	hasActiveCredentialQuota := current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(now) && !devinQuotaObservationRestored(merged, current, now)
 	if finalDisabled {
 		merged.Disabled = true
 		merged.Status = StatusDisabled
 		merged.Metadata["disabled"] = true
+		preserveTOSViolationMetadata(current, merged)
+		preserveClaudeAccountOnHoldMetadata(current, merged)
 	} else {
 		merged.Disabled = false
 		if merged.Status == StatusDisabled {
 			merged.Status = StatusActive
 		}
 		merged.Metadata["disabled"] = false
+		hasActiveCooldown := (current.Unavailable && current.NextRetryAfter.After(now)) || current.credentialRetryAfter.After(now) || activeForceUntil.After(now)
+
+		if baseDisabled && !hasNewConcurrentError && !hasActiveCredentialQuota && !hasActiveCooldown {
+			clearTOSViolationMetadata(merged)
+			clearClaudeAccountOnHoldMetadata(merged)
+		}
 
 		if hasNewConcurrentError {
 			// A new error occurred concurrently (e.g. 503, 429, timeout). Preserve it.
-			merged.LastError = current.LastError
+			merged.LastError = cloneError(current.LastError)
 			merged.Status = current.Status
 			merged.Unavailable = current.Unavailable
 			merged.StatusMessage = current.StatusMessage
-		} else if current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(time.Now()) && !devinQuotaObservationRestored(merged, current, time.Now()) {
+			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
+		} else if hasActiveCredentialQuota {
 			// Preserve active credential quota
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
-		} else if current.Unavailable && current.NextRetryAfter.After(time.Now()) {
+			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
+		} else if hasActiveCooldown {
 			// Preserve active cooldown
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
-		} else if (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(time.Now())) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
+			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
+		} else if (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(now)) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
 			// Successful refresh clears previous auth error and restores active
+			clearTOSViolationMetadata(merged)
+			clearClaudeAccountOnHoldMetadata(merged)
 			merged.Status = StatusActive
 			merged.Unavailable = false
 			merged.StatusMessage = ""
@@ -158,6 +389,14 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 	// The merge happens after the status branches above (they only copy
 	// scalar fields), so ordering relative to them is safe.
 	merged.Quota = mergeQuotaObservation(merged.Quota, updated.Quota)
+
+	// Preserve an active unseeded auth-level force cooldown before ModelStates
+	// mutations make len(merged.ModelStates) > 0, which would otherwise cause
+	// effectiveAuthForceUntil(merged) to drop the derived NextRetryAfter deadline.
+	if !finalDisabled && activeForceUntil.After(now) && !merged.forceCooldownSeeded && !hasActiveCredentialQuota {
+		merged.forceCooldownSeeded = true
+		merged.forceCooldownUntil = activeForceUntil
+	}
 
 	// 3. ModelStates: three-way merge to preserve concurrent cooldown/quota
 	// Independent layers follow the same current-wins rule: executor refresh
@@ -189,7 +428,9 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			changedByUser := !reflect.DeepEqual(baseState, currentState)
 
 			if changedByExecutor && !changedByUser {
-				merged.ModelStates[model] = updState
+				cloned := updState.Clone()
+				preserveModelStateRecoveryWatermarks(cloned, currentState)
+				merged.ModelStates[model] = cloned
 			}
 		}
 		if baseModels != nil {
@@ -206,6 +447,43 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 	}
 
 	return merged
+}
+
+// preserveTOSViolationMetadata restores persisted TOS violation metadata from current
+// into target when an active cooldown or disabled state prevents clearing it.
+func preserveTOSViolationMetadata(current, target *Auth) {
+	if current == nil || len(current.Metadata) == 0 || target == nil {
+		return
+	}
+	if target.Metadata == nil {
+		target.Metadata = make(map[string]any)
+	}
+	if antigravity.IsTOSViolationReason(authMetadataString(current, antigravityTOSDisabledReasonKey)) {
+		if val, exists := current.Metadata[antigravityTOSDisabledReasonKey]; exists {
+			target.Metadata[antigravityTOSDisabledReasonKey] = cloneMetadataValue(val)
+		}
+	}
+	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
+		if val, exists := current.Metadata[key]; exists {
+			target.Metadata[key] = cloneMetadataValue(val)
+		}
+	}
+}
+
+// preserveClaudeAccountOnHoldMetadata restores the persisted account_on_hold
+// disabled_reason marker from current into target while disabled or cooling.
+func preserveClaudeAccountOnHoldMetadata(current, target *Auth) {
+	if current == nil || len(current.Metadata) == 0 || target == nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(authMetadataString(current, antigravityTOSDisabledReasonKey)), claudeAccountOnHoldDisabledReason) {
+		if target.Metadata == nil {
+			target.Metadata = make(map[string]any)
+		}
+		if val, exists := current.Metadata[antigravityTOSDisabledReasonKey]; exists {
+			target.Metadata[antigravityTOSDisabledReasonKey] = cloneMetadataValue(val)
+		}
+	}
 }
 
 func mergeAuthContent(base, current, updated *Auth) *Auth {
@@ -288,6 +566,9 @@ func mergeAuthContent(base, current, updated *Auth) *Auth {
 			for k, baseVal := range baseMeta {
 				trimmedKey := strings.ToLower(strings.TrimSpace(k))
 				if trimmedKey == "proxy_url" || trimmedKey == "siwc" || trimmedKey == "use_siwc" {
+					continue
+				}
+				if updated.CodexRefreshPatch != nil && codex.IsCodexCredentialKey(trimmedKey) {
 					continue
 				}
 				if _, inUpdated := updated.Metadata[k]; !inUpdated {

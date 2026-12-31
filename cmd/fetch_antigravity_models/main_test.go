@@ -1,127 +1,98 @@
 package main
 
 import (
-	"context"
+	"io"
 	"net/http"
-	"net/http/httptest"
-	"reflect"
-	"sync/atomic"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-func TestDefaultAntigravityFetchBaseURLs(t *testing.T) {
-	want := []string{
-		antigravityBaseURLDaily,
-		antigravityBaseURLProd,
-		antigravitySandboxBaseURLDaily,
+func TestV1AlphaExportRequiresIndependentBearer(t *testing.T) {
+	auth := &coreauth.Auth{Provider: "antigravity", Metadata: map[string]any{
+		"access_token": "ordinary-bearer", "expired": time.Now().Add(time.Hour).Format(time.RFC3339),
+		"scope": antigravity.AICodeScope + " https://www.googleapis.com/auth/cloud-platform", "aicode_scope_granted": true,
+	}}
+	if !auth.HasValidAccessToken(time.Now()) {
+		t.Fatal("fixture must have a valid ordinary access token")
 	}
-
-	got := defaultAntigravityFetchBaseURLs()
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("defaultAntigravityFetchBaseURLs() = %#v, want %#v", got, want)
+	if models, err := fetchModels(t.Context(), auth, &config.Config{}, config.AntigravityAICodeEndpointModeV1Alpha); models != nil || err == nil || !strings.Contains(err.Error(), "separately verified single-scope") {
+		t.Fatalf("expected a closed v1alpha export, got models=%v error=%v", models, err)
 	}
 }
 
-func TestFetchModelsRetryPerEndpoint(t *testing.T) {
-	var endpoint1Calls atomic.Int32
-	var endpoint2Calls atomic.Int32
-
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		call := endpoint1Calls.Add(1)
-		if call == 1 {
-			http.Error(w, `{"error":"temporary server error"}`, http.StatusInternalServerError)
-			return
+func TestLoadCredentialRejectsTraversalSymlinksAndOversizedFiles(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", "")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "account.json")
+	if err := os.WriteFile(path, []byte(`{"type":"antigravity","access_token":"fixture","base_url":"https://untrusted.invalid","proxy_url":"https://untrusted.invalid"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := loadCredential(dir, "account.json")
+	if err != nil || auth.ProxyURL != "" || coreauth.AntigravityAdminModelBaseURL(auth) != "" {
+		t.Fatalf("credential loaded with an untrusted route, or failed: %v", err)
+	}
+	if errLink := os.Symlink(path, filepath.Join(dir, "alias.json")); errLink == nil {
+		if _, errLoad := loadCredential(dir, "alias.json"); errLoad == nil {
+			t.Fatal("accepted symbolic link")
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{
-			"models": {
-				"gemini-3.6-flash": {
-					"displayName": "Gemini 3.6 Flash",
-					"maxTokens": 1048576,
-					"maxOutputTokens": 8192
-				}
-			}
-		}`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		endpoint2Calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{
-			"models": {
-				"gemini-1.5-pro": {
-					"displayName": "Gemini 1.5 Pro"
-				}
-			}
-		}`))
-	}))
-	defer server2.Close()
-
-	auth := &coreauth.Auth{
-		Metadata: map[string]interface{}{
-			"access_token": "test-token",
-			"project_id":   "test-project",
-		},
 	}
-
-	// Case 1: First endpoint fails on attempt 1, succeeds on attempt 2.
-	// It should succeed without calling endpoint 2, and endpoint 1 should have been called 2 times.
-	models := fetchModelsFromBaseURLs(context.Background(), auth, []string{server1.URL, server2.URL}, server1.Client())
-	if len(models) != 1 || models[0].ID != "gemini-3.6-flash" {
-		t.Fatalf("expected 1 model (gemini-3.6-flash), got: %#v", models)
+	if errTruncate := os.Truncate(path, maxAuthFileBytes+1); errTruncate != nil {
+		t.Fatal(errTruncate)
 	}
-	if calls := endpoint1Calls.Load(); calls != 2 {
-		t.Fatalf("expected endpoint 1 to be called 2 times, got %d", calls)
-	}
-	if calls := endpoint2Calls.Load(); calls != 0 {
-		t.Fatalf("expected endpoint 2 not to be called, got %d", calls)
+	for _, name := range []string{"../account.json", "account.json", "other/model.json", "account.txt"} {
+		if _, errLoad := loadCredential(dir, name); errLoad == nil {
+			t.Fatalf("accepted credential %q", name)
+		}
 	}
 }
 
-func TestFetchModelsFallbackAfterTwoAttempts(t *testing.T) {
-	var endpoint1Calls atomic.Int32
-	var endpoint2Calls atomic.Int32
+type exportTestTransport func(*http.Request) (*http.Response, error)
 
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		endpoint1Calls.Add(1)
-		http.Error(w, `{"error":"unavailable"}`, http.StatusServiceUnavailable)
-	}))
-	defer server1.Close()
+func (f exportTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
 
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		endpoint2Calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{
-			"models": {
-				"gemini-2.5-flash": {
-					"displayName": "Gemini 2.5 Flash"
-				}
-			}
-		}`))
-	}))
-	defer server2.Close()
-
-	auth := &coreauth.Auth{
-		Metadata: map[string]interface{}{
-			"access_token": "test-token",
-		},
+func TestModelEntriesUseAuthorizedDescriptorsAndExclusions(t *testing.T) {
+	dir := t.TempDir()
+	const name = "antigravity-legacy@example.test.json"
+	credential := `{"type":"antigravity","access_token":"fixture-bearer","expired":"` + time.Now().Add(time.Hour).Format(time.RFC3339) + `","base_url":"https://untrusted.invalid","excluded_models":["EXCLUD*"]}`
+	if errWrite := os.WriteFile(filepath.Join(dir, name), []byte(credential), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
 	}
-
-	// Case 2: First endpoint fails all 2 attempts, then falls back to endpoint 2.
-	models := fetchModelsFromBaseURLs(context.Background(), auth, []string{server1.URL, server2.URL}, server1.Client())
-	if len(models) != 1 || models[0].ID != "gemini-2.5-flash" {
-		t.Fatalf("expected 1 model (gemini-2.5-flash), got: %#v", models)
+	configPath := filepath.Join(dir, "config.yaml")
+	if errWrite := os.WriteFile(configPath, []byte("{}"), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
 	}
-	if calls := endpoint1Calls.Load(); calls != 2 {
-		t.Fatalf("expected endpoint 1 to be called 2 times before fallback, got %d", calls)
+	oldTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	calls := 0
+	http.DefaultTransport = exportTestTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.Method != http.MethodPost || req.URL.String() != sdkauth.AntigravityModelBaseURLDaily+sdkauth.AntigravityModelsPath || req.Header.Get("Authorization") != "Bearer fixture-bearer" {
+			t.Errorf("unexpected export request: %s %s", req.Method, req.URL)
+		}
+		const body = `{"models":{"new-model":{"enabled":true,"display_name":"New Model","max_tokens":4000},"hidden":{"is_internal":true},"disabled":{"disabled":true},"not-enabled":{"enabled":false},"excluded":{}},"webSearchModelIds":["capability-only"]}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	output := filepath.Join(dir, "models.json")
+	if errRun := run(configPath, dir, name, config.AntigravityAICodeEndpointModeV1Internal, output, false); errRun != nil {
+		t.Fatal(errRun)
 	}
-	if calls := endpoint2Calls.Load(); calls != 1 {
-		t.Fatalf("expected endpoint 2 to be called 1 time, got %d", calls)
+	raw, errRead := os.ReadFile(output)
+	if errRead != nil {
+		t.Fatal(errRead)
+	}
+	models := ojson.ParseBytes(raw).Get("models").Array()
+	if calls != 1 || len(models) != 1 || models[0].Get("id").Str != "new-model" || models[0].Get("display_name").Str != "New Model" || models[0].Get("context_length").Int() != 4000 {
+		t.Fatalf("calls=%d, unexpected export: %s", calls, raw)
 	}
 }

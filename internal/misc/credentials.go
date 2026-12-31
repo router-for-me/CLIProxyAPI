@@ -81,7 +81,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("failed to create directory: %w", errMkdir)
 	}
 
-	tmpFile, errCreate := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	tmpFile, errCreate := os.CreateTemp(dir, ".atomic-write-*.tmp")
 	if errCreate != nil {
 		return fmt.Errorf("failed to create temp file: %w", errCreate)
 	}

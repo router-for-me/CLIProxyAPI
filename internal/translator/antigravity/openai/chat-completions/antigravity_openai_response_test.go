@@ -2,6 +2,7 @@ package chat_completions
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -1005,6 +1006,58 @@ func TestConvertAntigravityResponseToOpenAI_SignatureOnlyEmptyTextDoesNotStartSt
 	}
 }
 
+func TestConvertAntigravityResponseToOpenAI_NullToolAndNonTerminalFinishDoNotStartStream(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name  string
+		chunk string
+	}{
+		{
+			name:  "null functionCall empty part",
+			chunk: `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"","functionCall":null}]}}],"cpaUsageMetadata":{"promptTokenCount":50,"totalTokenCount":50}}}`,
+		},
+		{
+			name:  "FINISH_REASON_UNSPECIFIED without content",
+			chunk: `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+		},
+		{
+			name:  "finishReason zero string without content",
+			chunk: `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"0"}]}}`,
+		},
+		{
+			name:  "CONTINUATION without content",
+			chunk: `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"CONTINUATION"}]}}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var param any
+			_ = ConvertAntigravityResponseToOpenAI(ctx, "gemini-3.7-flash", nil, nil, []byte(tt.chunk), &param)
+			if done := ConvertAntigravityResponseToOpenAI(ctx, "gemini-3.7-flash", nil, nil, []byte("[DONE]"), &param); len(done) != 0 {
+				t.Fatalf("%s must not synthesize terminal chunk on [DONE], got %d chunk(s): %s", tt.name, len(done), done[0])
+			}
+		})
+	}
+}
+
+func TestConvertAntigravityResponseToOpenAI_SnakeCaseFinishReasonPreservedOnDone(t *testing.T) {
+	ctx := context.Background()
+	var param any
+
+	chunk := []byte(`{"response":{"candidates":[{"finish_reason":"MAX_TOKENS"}]}}`)
+	first := ConvertAntigravityResponseToOpenAI(ctx, "gemini-3.7-flash", nil, nil, chunk, &param)
+	done := ConvertAntigravityResponseToOpenAI(ctx, "gemini-3.7-flash", nil, nil, []byte("[DONE]"), &param)
+	all := append(first, done...)
+	if len(all) != 1 {
+		t.Fatalf("expected exactly 1 terminal chunk, got %d", len(all))
+	}
+	if got := ojson.GetBytesNoCopy(all[0], "choices.0.finish_reason").String(); got != "length" {
+		t.Fatalf("terminal finish_reason = %q, want length; payload=%s", got, all[0])
+	}
+	if got := ojson.GetBytesNoCopy(all[0], "choices.0.native_finish_reason").String(); got != "max_tokens" {
+		t.Fatalf("terminal native_finish_reason = %q, want max_tokens; payload=%s", got, all[0])
+	}
+}
+
 func TestConvertAntigravityResponseToOpenAI_SkipsThoughtInlineDataImages(t *testing.T) {
 	ctx := context.Background()
 
@@ -1389,4 +1442,82 @@ func TestConvertAntigravityResponseToOpenAI_NullOrEmptyFinishReasonDoesNotClobbe
 			}
 		}
 	})
+}
+
+func TestConvertAntigravityResponseToOpenAI_PinsSanitizedNameMapPerStream(t *testing.T) {
+	ctx := context.Background()
+	reqWithRenamedTool := []byte(`{"model":"gemini-2.5-pro","tools":[{"type":"function","function":{"name":"mcp/search"}}]}`)
+	reqWithoutRenamedTool := []byte(`{"model":"gemini-2.5-pro","tools":[{"type":"function","function":{"name":"plain_tool"}}]}`)
+	textChunk := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"thinking"}]}}]}}`)
+	toolCallChunk := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"mcp_search","args":{"q":"test"}}}]}}]}}`)
+
+	t.Run("reuses_non_nil_map_across_chunks", func(t *testing.T) {
+		var param any
+		_ = ConvertAntigravityResponseToOpenAI(ctx, "gemini-2.5-pro", reqWithRenamedTool, nil, textChunk, &param)
+		out := ConvertAntigravityResponseToOpenAI(ctx, "gemini-2.5-pro", nil, nil, toolCallChunk, &param)
+		if len(out) != 1 {
+			t.Fatalf("expected 1 chunk output, got %d", len(out))
+		}
+		if got := ojson.GetBytesNoCopy(out[0], "choices.0.delta.tool_calls.0.function.name").String(); got != "mcp/search" {
+			t.Fatalf("restored tool name = %q, want %q", got, "mcp/search")
+		}
+	})
+
+	t.Run("caches_nil_map_when_no_tool_renamed", func(t *testing.T) {
+		var param any
+		_ = ConvertAntigravityResponseToOpenAI(ctx, "gemini-2.5-pro", reqWithoutRenamedTool, nil, textChunk, &param)
+		out := ConvertAntigravityResponseToOpenAI(ctx, "gemini-2.5-pro", reqWithRenamedTool, nil, toolCallChunk, &param)
+		if len(out) != 1 {
+			t.Fatalf("expected 1 chunk output, got %d", len(out))
+		}
+		if got := ojson.GetBytesNoCopy(out[0], "choices.0.delta.tool_calls.0.function.name").String(); got != "mcp_search" {
+			t.Fatalf("tool name = %q, want %q (must not rebuild nil SanitizedNameMap on later chunks)", got, "mcp_search")
+		}
+	})
+
+	t.Run("preserves_prepopulated_map", func(t *testing.T) {
+		var param any = &convertCliResponseToOpenAIChatParams{
+			SanitizedNameMap: map[string]string{"mcp_search": "custom/search"},
+		}
+		out := ConvertAntigravityResponseToOpenAI(ctx, "gemini-2.5-pro", reqWithRenamedTool, nil, toolCallChunk, &param)
+		if len(out) != 1 {
+			t.Fatalf("expected 1 chunk output, got %d", len(out))
+		}
+		if got := ojson.GetBytesNoCopy(out[0], "choices.0.delta.tool_calls.0.function.name").String(); got != "custom/search" {
+			t.Fatalf("prepopulated tool name = %q, want %q", got, "custom/search")
+		}
+	})
+}
+
+func TestConvertAntigravityResponseToOpenAI_SanitizedNameMapAllocationsBoundedPerStream(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"model":"gemini-2.5-pro","tools":[`)
+	for i := 0; i < 32; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"type":"function","function":{"name":"tool_%02d"}}`, i)
+	}
+	b.WriteString(`]}`)
+	req := []byte(b.String())
+
+	const chunks = 100
+	ctx := context.Background()
+	chunk := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"delta"}]}}]}}`)
+
+	runStream := func(origReq []byte) {
+		var param any
+		for i := 0; i < chunks; i++ {
+			_ = ConvertAntigravityResponseToOpenAI(ctx, "gemini-2.5-pro", origReq, nil, chunk, &param)
+		}
+	}
+
+	baselineAllocs := testing.AllocsPerRun(5, func() { runStream(nil) })
+	withToolsAllocs := testing.AllocsPerRun(5, func() { runStream(req) })
+	extraAllocs := withToolsAllocs - baselineAllocs
+	// Resolving the 32-tool map once adds ~60 allocs per stream;
+	// rebuilding it per chunk over 100 chunks adds ~5,800 allocs.
+	if extraAllocs > 500 {
+		t.Fatalf("extra allocs across %d chunks = %.0f (baseline=%.0f, withTools=%.0f), want <= 500", chunks, extraAllocs, baselineAllocs, withToolsAllocs)
+	}
 }

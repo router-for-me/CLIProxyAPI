@@ -3,7 +3,6 @@ package auth
 import (
 	"container/heap"
 	"context"
-	"strings"
 	"sync"
 	"time"
 
@@ -103,7 +102,7 @@ func (l *authAutoRefreshLoop) worker(ctx context.Context) {
 			if release, ok := l.manager.beginAutoRefreshJob(ctx, job); ok {
 				func() {
 					defer release()
-					refreshCtx := withAutoRefreshPersistDone(ctx, release)
+					refreshCtx := withAutoRefreshPersistDone(withBackgroundRefresh(ctx), release)
 					_, _ = l.manager.refreshAuthForRequestAtEpoch(refreshCtx, job.id, "", job.registrationEpoch)
 				}()
 			}
@@ -282,6 +281,11 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 	next, shouldSchedule := manager.nextRefreshCheckAt(now, auth, l.interval)
 	shouldRefresh := manager.shouldRefresh(auth, now)
 	exec, _ := manager.executorLocked(executorKeyFromAuth(auth))
+	hasExecutor := exec != nil
+	if !hasExecutor && shouldSchedule && shouldRefresh {
+		plugin, _ := manager.refreshRoute(auth, now)
+		hasExecutor = plugin != nil
+	}
 	registrationEpoch := auth.RegistrationEpoch
 	manager.mu.RUnlock()
 
@@ -302,7 +306,7 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 		return
 	}
 
-	if exec == nil {
+	if !hasExecutor {
 		l.upsert(authID, now.Add(l.interval))
 		return
 	}
@@ -403,132 +407,14 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 	delete(l.index, authID)
 }
 
-// nextRefreshCheckAt excludes local Codex credentials that cannot renew before
-// evaluating generic expiry-based scheduling. Home can renew without a local RT.
 func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	if m.codexAutoRefreshUnavailable(auth, now) {
-		return time.Time{}, false
-	}
-	return nextRefreshCheckAt(now, auth, interval)
+	check := m.antigravityRefreshPolicy(auth).CredentialCheck(auth, now, interval, true, m.refreshCapabilities(auth))
+	return check.Next, !check.Next.IsZero()
 }
 
 func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	if auth == nil {
-		return time.Time{}, false
-	}
-	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) {
-		return time.Time{}, false
-	}
-
-	// Quota-exhausted Devin credentials revalidate upstream status so early
-	// restoration can be detected (issue #6690); their tokens never expire,
-	// so the generic expiry/lead schedule below would drop them entirely.
-	// A custom RefreshEvaluator keeps precedence (matching shouldRefresh),
-	// otherwise an evaluator veto would reschedule an immediately-due entry.
-	if _, hasEvaluator := auth.Runtime.(RefreshEvaluator); hasEvaluator {
-		// Fall through to the evaluator branch below.
-	} else if next, due := devinQuotaRevalidateAt(auth, now); due {
-		if !auth.NextRefreshAfter.IsZero() && auth.NextRefreshAfter.After(next) {
-			next = auth.NextRefreshAfter
-		}
-		if !next.After(now) {
-			return now, true
-		}
-		return next, true
-	}
-
-	if !auth.NextRefreshAfter.IsZero() && now.Before(auth.NextRefreshAfter) {
-		return auth.NextRefreshAfter, true
-	}
-
-	if authHasUnchangedRejectedRefreshToken(auth) {
-		if auth.HasValidAccessToken(now) {
-			if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && exp.After(now) {
-				return exp, true
-			}
-			return time.Time{}, false
-		}
-		if auth.Disabled || auth.Status == StatusDisabled {
-			return time.Time{}, false
-		}
-		return now, true
-	}
-
-	if siwcDueAt, hasSIWC, _ := CodexSIWCNeedsRefresh(auth, now); hasSIWC {
-		minDue := siwcDueAt
-		if outerDueAt, hasOuter, _ := CodexOuterNeedsRefresh(auth, now); hasOuter && outerDueAt.Before(minDue) {
-			minDue = outerDueAt
-		}
-		if !minDue.After(now) {
-			return now, true
-		}
-		return minDue, true
-	}
-
-	if auth.AuthKind() == AuthKindAPIKey {
-		return time.Time{}, false
-	}
-
-	if evaluator, ok := auth.Runtime.(RefreshEvaluator); ok && evaluator != nil {
-		if interval <= 0 {
-			interval = refreshCheckInterval
-		}
-		return now.Add(interval), true
-	}
-
-	lastRefresh := auth.LastRefreshedAt
-	if lastRefresh.IsZero() {
-		if ts, ok := authLastRefreshTimestamp(auth); ok {
-			lastRefresh = ts
-		}
-	}
-
-	expiry, hasExpiry := auth.ExpirationTime()
-
-	if pref := authPreferredInterval(auth); pref > 0 {
-		candidates := make([]time.Time, 0, 2)
-		if hasExpiry && !expiry.IsZero() {
-			if !expiry.After(now) || expiry.Sub(now) <= pref {
-				return now, true
-			}
-			candidates = append(candidates, expiry.Add(-pref))
-		}
-		if lastRefresh.IsZero() {
-			return now, true
-		}
-		candidates = append(candidates, lastRefresh.Add(pref))
-		next := candidates[0]
-		for _, candidate := range candidates[1:] {
-			if candidate.Before(next) {
-				next = candidate
-			}
-		}
-		if !next.After(now) {
-			return now, true
-		}
-		return next, true
-	}
-
-	provider := strings.ToLower(auth.Provider)
-	lead := ProviderRefreshLead(provider, auth.Runtime)
-	if lead == nil {
-		return time.Time{}, false
-	}
-	if hasExpiry && !expiry.IsZero() {
-		dueAt := expiry.Add(-*lead)
-		if !dueAt.After(now) {
-			return now, true
-		}
-		return dueAt, true
-	}
-	if !lastRefresh.IsZero() {
-		dueAt := lastRefresh.Add(*lead)
-		if !dueAt.After(now) {
-			return now, true
-		}
-		return dueAt, true
-	}
-	return now, true
+	check := (RefreshPolicy{}).CredentialCheck(auth, now, interval, true, standaloneRefreshCapabilities(auth))
+	return check.Next, !check.Next.IsZero()
 }
 
 type refreshHeapItem struct {

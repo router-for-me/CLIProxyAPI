@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -236,6 +237,106 @@ func TestCodexWebsocketsExecutorOptimizeMultiAgentV2(t *testing.T) {
 			assertCodexSpawnAgentOptimization(t, upstreamPayload, modelID, tt.enabled)
 			assertCodexSpawnAgentRequestMessage(t, upstreamPayload, tt.enabled)
 			assertCodexSpawnAgentClientNamespace(t, clientPayload)
+		})
+	}
+}
+
+func TestCodexWebsocketsExecutorOptimizeMultiAgentV2IncrementalSendMessage(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		stream bool
+	}{
+		{name: "execute"},
+		{name: "stream", stream: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			capturedPayload := make(chan []byte, 2)
+			var requestCount atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				conn, errUpgrade := upgrader.Upgrade(w, request, nil)
+				if errUpgrade != nil {
+					t.Errorf("upgrade websocket: %v", errUpgrade)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+
+				for {
+					_, payload, errRead := conn.ReadMessage()
+					if errRead != nil {
+						return
+					}
+					capturedPayload <- append([]byte(nil), payload...)
+					turn := requestCount.Add(1)
+					completed := []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%d","object":"response","status":"completed","output":[{"type":"function_call","name":"send_message","namespace":"collaboration-optimize","arguments":"{}","call_id":"call_%d"}]}}`, turn, turn))
+					if errWrite := conn.WriteMessage(websocket.TextMessage, completed); errWrite != nil {
+						t.Errorf("write websocket response: %v", errWrite)
+						return
+					}
+					if turn == 2 {
+						return
+					}
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			executor := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{OptimizeMultiAgentV2: true}}}})
+			executionSessionID := "multi-agent-v2-incremental-send-message-" + tt.name
+			t.Cleanup(func() { executor.CloseExecutionSession(executionSessionID) })
+			auth := &cliproxyauth.Auth{
+				ID: "codex-test",
+				Attributes: map[string]string{
+					"base_url": server.URL,
+					"api_key":  "test",
+				},
+			}
+			opts := cliproxyexecutor.Options{
+				SourceFormat:   sdktranslator.FromString("openai-response"),
+				ResponseFormat: sdktranslator.FromString("openai-response"),
+				Headers:        http.Header{"User-Agent": []string{"codex_exec/0.179.0"}},
+				Metadata: map[string]any{
+					cliproxyexecutor.ExecutionSessionMetadataKey: executionSessionID,
+				},
+			}
+			execute := func(payload []byte) []byte {
+				t.Helper()
+				req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+				if !tt.stream {
+					response, errExecute := executor.Execute(context.Background(), auth, req, opts)
+					if errExecute != nil {
+						t.Fatalf("Execute() error = %v", errExecute)
+					}
+					return response.Payload
+				}
+				result, errExecute := executor.ExecuteStream(context.Background(), auth, req, opts)
+				if errExecute != nil {
+					t.Fatalf("ExecuteStream() error = %v", errExecute)
+				}
+				var responsePayload []byte
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("stream chunk error = %v", chunk.Err)
+					}
+					responsePayload = append(responsePayload, chunk.Payload...)
+				}
+				return responsePayload
+			}
+
+			firstRequest := []byte(`{"model":"gpt-5.4","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"send_message","description":"Send a message.","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}]}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply OK."}]}]}`)
+			firstClientPayload := execute(firstRequest)
+			firstUpstreamPayload := <-capturedPayload
+			if namespace := ojson.GetBytes(firstUpstreamPayload, "input.0.tools.0.name").String(); namespace != "collaboration-optimize" {
+				t.Fatalf("first upstream namespace = %q, want collaboration-optimize", namespace)
+			}
+			if encrypted := ojson.GetBytes(firstUpstreamPayload, "input.0.tools.0.tools.0.parameters.properties.message.encrypted"); encrypted.Exists() {
+				t.Fatalf("first upstream message.encrypted was not removed: %s", encrypted.Raw)
+			}
+			assertCodexSpawnAgentClientNamespace(t, firstClientPayload)
+
+			secondRequest := []byte(`{"model":"gpt-5.4","previous_response_id":"resp_1","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
+			secondClientPayload := execute(secondRequest)
+			<-capturedPayload
+			assertCodexSpawnAgentClientNamespace(t, secondClientPayload)
 		})
 	}
 }

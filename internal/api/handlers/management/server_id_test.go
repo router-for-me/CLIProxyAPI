@@ -133,3 +133,63 @@ func (r *commitConfigOnRead) Read(b []byte) (int, error) {
 	}
 	return r.Reader.Read(b)
 }
+
+func TestConfigV8RawYAMLServerIDMatchesDiskSnapshot(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "test-management-key")
+
+	for _, tc := range []struct {
+		name   string
+		disk   string
+		wantID string
+	}{
+		{
+			name:   "explicit disk identity overrides stale runtime identity",
+			disk:   "# External update\nport: 8317\nserver:\n    server-id: ' " + strings.ToUpper(updatedServerID) + " '\n",
+			wantID: updatedServerID,
+		},
+		{
+			name:   "missing disk identity preserves runtime identity",
+			disk:   "port: 8317\n",
+			wantID: previousServerID,
+		},
+		{
+			name:   "invalid disk identity preserves runtime identity without failing raw read",
+			disk:   "server: {server-id: 'not-a-uuid'}\n",
+			wantID: previousServerID,
+		},
+		{
+			name:   "invalid yaml preserves runtime identity without failing raw read",
+			disk:   "server: [unclosed\n",
+			wantID: previousServerID,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if errCreate := config.CreateConfigFile(path, []byte(tc.disk)); errCreate != nil {
+				t.Fatal(errCreate)
+			}
+			h := NewHandler(&config.Config{ServerID: previousServerID}, path, nil)
+			router := gin.New()
+			router.Use(h.Middleware())
+			router.GET("/v8/management/config.yaml", h.ConfigV8)
+
+			req := httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml?raw=true", nil)
+			req.Header.Set("Authorization", "Bearer test-management-key")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 body=%s", rec.Code, rec.Body.String())
+			}
+			if rec.Body.String() != tc.disk {
+				t.Fatalf("raw body mismatch:\ngot:  %q\nwant: %q", rec.Body.String(), tc.disk)
+			}
+			if gotETag, wantETag := rec.Header().Get("ETag"), configV8ETag(config.ComputeSourceHash([]byte(tc.disk))); gotETag != wantETag {
+				t.Fatalf("ETag = %q, want %q", gotETag, wantETag)
+			}
+			if gotID := rec.Header().Get(ServerIDHeader); gotID != tc.wantID {
+				t.Fatalf("%s = %q, want %q", ServerIDHeader, gotID, tc.wantID)
+			}
+		})
+	}
+}

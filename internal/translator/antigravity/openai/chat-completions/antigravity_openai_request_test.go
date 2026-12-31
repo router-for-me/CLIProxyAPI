@@ -1,12 +1,15 @@
 package chat_completions
 
 import (
+	"io"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 func TestConvertOpenAIRequestToAntigravitySkipsEmptyTextPartsWithoutNulls(t *testing.T) {
@@ -149,7 +152,7 @@ func TestConvertOpenAIRequestToAntigravityChat_PreservesMergedUserPartOrder(t *t
 	}
 }
 
-func TestConvertOpenAIRequestToAntigravityChat_PreservesDemotedInstructionBoundary(t *testing.T) {
+func TestConvertOpenAIRequestToAntigravityChat_MergesDemotedInstructionAfterToolResult(t *testing.T) {
 	inputJSON := `{
 		"model":"gemini-3-flash",
 		"messages":[
@@ -166,11 +169,17 @@ func TestConvertOpenAIRequestToAntigravityChat_PreservesDemotedInstructionBounda
 		t.Fatalf("ConvertOpenAIRequestToAntigravity error: %v", err)
 	}
 	contents := ojson.GetBytesNoCopy(result, "request.contents").Array()
-	if len(contents) != 5 {
-		t.Fatalf("contents length = %d, want 5 preserving demoted instruction and user boundaries. Output: %s", len(contents), result)
+	if len(contents) != 3 {
+		t.Fatalf("contents length = %d, want 3 after merging adjacent user turns. Output: %s", len(contents), result)
 	}
-	if got := contents[3].Get("parts.0.text").String(); got != "<system-reminder>\ntemporary reminder\n</system-reminder>" {
-		t.Fatalf("demoted instruction = %q, want standalone reminder. Output: %s", got, result)
+	if got := contents[2].Get("parts.1.text").String(); got != "<system-reminder>\ntemporary reminder\n</system-reminder>" {
+		t.Fatalf("demoted instruction = %q, want reminder after the tool result. Output: %s", got, result)
+	}
+	if got := contents[2].Get("parts.0.functionResponse.response.output").String(); got != "tool output" {
+		t.Fatalf("tool result must precede the reminder: %s", result)
+	}
+	if got := contents[2].Get("parts.2.text").String(); got != "now explain it" {
+		t.Fatalf("follow-up must follow the reminder: %s", result)
 	}
 }
 
@@ -211,17 +220,11 @@ func TestConvertOpenAIRequestToAntigravity_ClaudeModelDropsEmptyAssistantTurnAft
 		]
 	}`
 
-	result, _ := ConvertOpenAIRequestToAntigravity("claude-sonnet-4-6", []byte(inputJSON), false)
-	contents := ojson.GetBytesNoCopy(result, "request.contents").Array()
-	if len(contents) != 2 {
-		t.Fatalf("contents length = %d, want 2 (empty model turn dropped). Output: %s", len(contents), result)
+	result, errConvert := ConvertOpenAIRequestToAntigravity("claude-sonnet-4-6", []byte(inputJSON), false)
+	if errConvert != nil {
+		t.Fatal(errConvert)
 	}
-	if got := contents[0].Get("role").String(); got != "user" {
-		t.Fatalf("contents[0].role = %q, want user. Output: %s", got, result)
-	}
-	if got := contents[1].Get("role").String(); got != "user" {
-		t.Fatalf("contents[1].role = %q, want user. Output: %s", got, result)
-	}
+	assertAntigravityOpenAIMergedUserText(t, result)
 }
 
 func TestConvertOpenAIRequestToAntigravityPreservesReasoningContent(t *testing.T) {
@@ -304,10 +307,22 @@ func TestConvertOpenAIRequestToAntigravitySkipsEmptyAssistantMessages(t *testing
 		]
 	}`
 
-	result, _ := ConvertOpenAIRequestToAntigravity("gemini-3-flash", []byte(inputJSON), true)
-	contents := ojson.GetBytesNoCopy(result, "request.contents").Array()
-	if len(contents) != 2 {
-		t.Fatalf("contents length = %d, want 2. Output: %s", len(contents), result)
+	result, errConvert := ConvertOpenAIRequestToAntigravity("gemini-3-flash", []byte(inputJSON), true)
+	if errConvert != nil {
+		t.Fatal(errConvert)
+	}
+	assertAntigravityOpenAIMergedUserText(t, result)
+}
+
+func assertAntigravityOpenAIMergedUserText(t *testing.T, body []byte) {
+	t.Helper()
+	turns := ojson.GetBytesNoCopy(body, "request.contents").Array()
+	if len(turns) != 1 || turns[0].Get("role").String() != "user" {
+		t.Fatalf("expected one merged user turn and no model turn: %s", body)
+	}
+	parts := turns[0].Get("parts").Array()
+	if len(parts) != 2 || parts[0].Raw != `{"text":"hi"}` || parts[1].Raw != `{"text":"say ok"}` {
+		t.Fatalf("expected only the original user text, in order: %s", body)
 	}
 }
 
@@ -335,10 +350,10 @@ func TestConvertOpenAIRequestToAntigravity_MidSessionDeveloperMessageDoesNotMuta
 		t.Fatalf("systemInstruction text = %q, want %q", got, "You are a helpful assistant")
 	}
 
-	// contents must contain user, model, user (demoted dev message), user
+	// The developer message is the first part of the next user turn.
 	contents := output.Get("request.contents").Array()
-	if len(contents) != 4 {
-		t.Fatalf("contents length = %d, want 4. Output: %s", len(contents), result)
+	if len(contents) != 3 {
+		t.Fatalf("contents length = %d, want 3. Output: %s", len(contents), result)
 	}
 	if contents[0].Get("role").String() != "user" || contents[0].Get("parts.0.text").String() != "Turn 1 user" {
 		t.Fatalf("turn 0 mismatch: %s", contents[0].Raw)
@@ -350,8 +365,8 @@ func TestConvertOpenAIRequestToAntigravity_MidSessionDeveloperMessageDoesNotMuta
 	if contents[2].Get("role").String() != "user" || contents[2].Get("parts.0.text").String() != expectedDevText {
 		t.Fatalf("turn 2 mismatch: %s", contents[2].Raw)
 	}
-	if contents[3].Get("role").String() != "user" || contents[3].Get("parts.0.text").String() != "Turn 2 user" {
-		t.Fatalf("turn 3 mismatch: %s", contents[3].Raw)
+	if contents[2].Get("parts.1.text").String() != "Turn 2 user" {
+		t.Fatalf("merged turn mismatch: %s", contents[2].Raw)
 	}
 }
 
@@ -371,8 +386,8 @@ func TestConvertOpenAIRequestToAntigravity_MidSessionSystemReminderEnvelope(t *t
 	output := util.ParseGJSONBytesNoCopy(result)
 
 	contents := output.Get("request.contents").Array()
-	if len(contents) != 4 {
-		t.Fatalf("contents length = %d, want 4. Output: %s", len(contents), result)
+	if len(contents) != 3 {
+		t.Fatalf("contents length = %d, want 3. Output: %s", len(contents), result)
 	}
 	expectedReminder := "<system-reminder>\nPlease decide which tool to call next.\n</system-reminder>"
 	if got := contents[2].Get("parts.0.text").String(); got != expectedReminder {
@@ -380,7 +395,7 @@ func TestConvertOpenAIRequestToAntigravity_MidSessionSystemReminderEnvelope(t *t
 	}
 }
 
-func TestConvertOpenAIRequestToAntigravity_MidSessionTransientSystemInstructionPreservesTurnBoundaries(t *testing.T) {
+func TestConvertOpenAIRequestToAntigravity_MidSessionTransientSystemInstructionPreservesPriorTurns(t *testing.T) {
 	turnWithTransient := `{
 		"model": "gemini-3-flash",
 		"messages": [
@@ -409,16 +424,16 @@ func TestConvertOpenAIRequestToAntigravity_MidSessionTransientSystemInstructionP
 	contentsWith := ojson.GetBytesNoCopy(outWith, "request.contents").Array()
 	contentsWithout := ojson.GetBytesNoCopy(outWithout, "request.contents").Array()
 
-	// Ensure demoted system instruction is standalone and not merged into adjacent user turn
-	if len(contentsWith) != 4 {
-		t.Fatalf("expected 4 standalone content items in request with transient instruction, got %d", len(contentsWith))
+	// The demoted instruction is included in the next user turn, not the system prefix.
+	if len(contentsWith) != 3 {
+		t.Fatalf("expected 3 content items in request with transient instruction, got %d", len(contentsWith))
 	}
 	expectedReminder := "<system-reminder>\nCall tool now\n</system-reminder>"
 	if contentsWith[2].Get("role").String() != "user" || contentsWith[2].Get("parts.0.text").String() != expectedReminder {
 		t.Fatalf("turn 2 mismatch: %s", contentsWith[2].Raw)
 	}
-	if contentsWith[3].Get("role").String() != "user" || contentsWith[3].Get("parts.0.text").String() != "Turn 2 user" {
-		t.Fatalf("turn 3 mismatch: %s", contentsWith[3].Raw)
+	if contentsWith[2].Get("parts.1.text").String() != "Turn 2 user" {
+		t.Fatalf("merged turn mismatch: %s", contentsWith[2].Raw)
 	}
 
 	// Prior turn history entries (Turn 1 user, Turn 1 assistant) are byte-identical
@@ -428,9 +443,9 @@ func TestConvertOpenAIRequestToAntigravity_MidSessionTransientSystemInstructionP
 	if contentsWith[1].Raw != contentsWithout[1].Raw {
 		t.Fatalf("turn 1 diverged: %s vs %s", contentsWith[1].Raw, contentsWithout[1].Raw)
 	}
-	// Turn 2 user text is also identical between turns because it was not merged
-	if contentsWith[3].Get("parts.0.text").String() != contentsWithout[2].Get("parts.0.text").String() {
-		t.Fatalf("turn 2 user text diverged due to merging: %s vs %s", contentsWith[3].Raw, contentsWithout[2].Raw)
+	// Turn 2 user text remains unchanged by merging.
+	if contentsWith[2].Get("parts.1.text").String() != contentsWithout[2].Get("parts.0.text").String() {
+		t.Fatalf("turn 2 user text diverged due to merging: %s vs %s", contentsWith[2].Raw, contentsWithout[2].Raw)
 	}
 }
 
@@ -449,15 +464,15 @@ func TestConvertOpenAIRequestToAntigravity_MidSessionSystemReminderObjectAndArra
 	output := util.ParseGJSONBytesNoCopy(result)
 
 	contents := output.Get("request.contents").Array()
-	if len(contents) != 4 {
-		t.Fatalf("contents length = %d, want 4. Output: %s", len(contents), result)
+	if len(contents) != 3 {
+		t.Fatalf("contents length = %d, want 3. Output: %s", len(contents), result)
 	}
 	expectedObject := "<system-reminder>\nObject instruction\n</system-reminder>"
 	if got := contents[2].Get("parts.0.text").String(); got != expectedObject {
 		t.Fatalf("object instruction mismatch:\ngot:  %q\nwant: %q", got, expectedObject)
 	}
 	expectedArray := "<system-reminder>\nArray instruction\n</system-reminder>"
-	if got := contents[3].Get("parts.0.text").String(); got != expectedArray {
+	if got := contents[2].Get("parts.1.text").String(); got != expectedArray {
 		t.Fatalf("array instruction mismatch:\ngot:  %q\nwant: %q", got, expectedArray)
 	}
 }
@@ -1637,5 +1652,142 @@ func TestConvertOpenAIRequestToAntigravityMapsStopSequences(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConvertOpenAIRequestToAntigravity_AnthropicAliasesSanitizeUnsignedReasoning(t *testing.T) {
+	models := []string{
+		"claude-opus-5-5-high",
+		"fable-5",
+		"opus-4-6",
+		"sonnet-4-6",
+		"haiku-4-5",
+		"anthropic/custom",
+		"anthropic/custom-gpt",
+	}
+	for _, model := range models {
+		t.Run(model, func(t *testing.T) {
+			inputJSON := []byte(`{
+				"model": "` + model + `",
+				"messages": [
+					{"role": "user", "content": "hi"},
+					{"role": "assistant", "reasoning_content": "secret thought", "content": "hello"},
+					{"role": "user", "content": "continue"}
+				]
+			}`)
+			out, errConvert := ConvertOpenAIRequestToAntigravity(model, inputJSON, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertOpenAIRequestToAntigravity(%q) error = %v", model, errConvert)
+			}
+			parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+			if len(parts) != 1 {
+				t.Fatalf("model %q: expected unsigned reasoning_content thought part to be stripped leaving 1 part, got %d: %s", model, len(parts), string(out))
+			}
+			if parts[0].Get("thought").Bool() || parts[0].Get("text").String() != "hello" {
+				t.Fatalf("model %q: expected only plain text hello, got: %s", model, parts[0].Raw)
+			}
+		})
+	}
+
+	t.Run("provider:opus-4-6_matches_executor_non_anthropic_branch", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "provider:opus-4-6",
+			"messages": [
+				{"role": "user", "content": "hi"},
+				{"role": "assistant", "reasoning_content": "secret thought", "content": "hello"},
+				{"role": "user", "content": "continue"}
+			]
+		}`)
+		out, errConvert := ConvertOpenAIRequestToAntigravity("provider:opus-4-6", inputJSON, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertOpenAIRequestToAntigravity(provider:opus-4-6) error = %v", errConvert)
+		}
+		parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+		if len(parts) != 2 || !parts[0].Get("thought").Bool() {
+			t.Fatalf("expected provider:opus-4-6 to follow non-Claude branch matching executor, got: %s", string(out))
+		}
+	})
+}
+
+func TestConvertOpenAIRequestToAntigravity_ParallelToolCallsOnlyFirstGetsBypass(t *testing.T) {
+	inputJSON := []byte(`{
+		"model": "gemini-4-helium",
+		"messages": [
+			{"role": "user", "content": "run tools"},
+			{
+				"role": "assistant",
+				"reasoning_content": "plan",
+				"content": "calling tools",
+				"tool_calls": [
+					{"id": "skip_non_fn", "type": "custom", "function": {"name": "ignored", "arguments": "{}"}},
+					{"id": "call_1", "type": "function", "function": {"name": "tool_a", "arguments": "{\"k\":1}"}},
+					{"id": "call_2", "type": "function", "function": {"name": "tool_b", "arguments": "{\"k\":2}"}},
+					{"id": "call_3", "type": "function", "function": {"name": "tool_c", "arguments": "{\"k\":3}"}}
+				]
+			},
+			{"role": "tool", "tool_call_id": "call_1", "content": "r1"},
+			{"role": "tool", "tool_call_id": "call_2", "content": "r2"},
+			{"role": "tool", "tool_call_id": "call_3", "content": "r3"},
+			{
+				"role": "assistant",
+				"tool_calls": [
+					{"id": "call_4", "type": "function", "function": {"name": "tool_d", "arguments": "{}"}},
+					{"id": "call_5", "type": "function", "function": {"name": "tool_e", "arguments": "{}"}}
+				]
+			},
+			{"role": "tool", "tool_call_id": "call_4", "content": "r4"},
+			{"role": "tool", "tool_call_id": "call_5", "content": "r5"}
+		]
+	}`)
+
+	out, errConvert := ConvertOpenAIRequestToAntigravity("gemini-4-helium", inputJSON, true)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIRequestToAntigravity error: %v", errConvert)
+	}
+
+	turn1Parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+	if len(turn1Parts) != 5 {
+		t.Fatalf("turn1 parts = %d, want 5; output=%s", len(turn1Parts), out)
+	}
+	if got := turn1Parts[2].Get("thoughtSignature").String(); got != antigravityFunctionThoughtSignature {
+		t.Fatalf("turn1 first functionCall thoughtSignature = %q, want %q; output=%s", got, antigravityFunctionThoughtSignature, out)
+	}
+	if turn1Parts[3].Get("thoughtSignature").Exists() {
+		t.Fatalf("turn1 second sibling functionCall must not have thoughtSignature; output=%s", out)
+	}
+	if turn1Parts[4].Get("thoughtSignature").Exists() {
+		t.Fatalf("turn1 third sibling functionCall must not have thoughtSignature; output=%s", out)
+	}
+
+	turn2Parts := ojson.GetBytesNoCopy(out, "request.contents.3.parts").Array()
+	if len(turn2Parts) != 2 {
+		t.Fatalf("turn2 parts = %d, want 2; output=%s", len(turn2Parts), out)
+	}
+	if got := turn2Parts[0].Get("thoughtSignature").String(); got != antigravityFunctionThoughtSignature {
+		t.Fatalf("turn2 first functionCall thoughtSignature = %q, want %q; output=%s", got, antigravityFunctionThoughtSignature, out)
+	}
+	if turn2Parts[1].Get("thoughtSignature").Exists() {
+		t.Fatalf("turn2 sibling functionCall must not have thoughtSignature; output=%s", out)
+	}
+
+	logger := log.StandardLogger()
+	oldLevel := logger.GetLevel()
+	oldHooks := logger.ReplaceHooks(make(log.LevelHooks))
+	oldOutput := logger.Out
+	logger.SetLevel(log.DebugLevel)
+	logger.SetOutput(io.Discard)
+	hook := logtest.NewLocal(logger)
+	t.Cleanup(func() {
+		logger.SetLevel(oldLevel)
+		logger.ReplaceHooks(oldHooks)
+		logger.SetOutput(oldOutput)
+	})
+
+	_ = signature.SanitizeNonVertexGeminiRequestThoughtSignatures(out, "request.contents")
+	if entries := hook.AllEntries(); len(entries) != 0 {
+		t.Fatalf("expected zero sanitizer debug logs on freshly translated parallel tool calls, got %d: %v", len(entries), entries[0].Message)
+	}
+	if errValidate := signature.ValidateGeminiThoughtSignatures(out, signature.GeminiThoughtSignatureValidationOptions{AllowBypassSentinel: true}); errValidate != nil {
+		t.Fatalf("ValidateGeminiThoughtSignatures failed: %v; output=%s", errValidate, out)
 	}
 }

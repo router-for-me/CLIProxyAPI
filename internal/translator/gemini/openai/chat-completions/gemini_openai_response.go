@@ -26,7 +26,9 @@ import (
 type convertGeminiResponseToOpenAIChatParams struct {
 	UnixTimestamp int64
 	// FunctionIndex tracks tool call indices per candidate index to support multiple candidates.
-	FunctionIndex            map[int]int
+	FunctionIndex map[int]int
+	// ImageIndex tracks emitted image indices per candidate index across streaming chunks.
+	ImageIndex               map[int]int
 	SawToolCall              map[int]bool
 	SawFinishReason          map[int]bool
 	UpstreamFinishReason     map[int]string
@@ -139,6 +141,7 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 		*param = &convertGeminiResponseToOpenAIChatParams{
 			UnixTimestamp:            0,
 			FunctionIndex:            make(map[int]int),
+			ImageIndex:               make(map[int]int),
 			SawToolCall:              make(map[int]bool),
 			SawFinishReason:          make(map[int]bool),
 			UpstreamFinishReason:     make(map[int]string),
@@ -151,6 +154,9 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 	p := (*param).(*convertGeminiResponseToOpenAIChatParams)
 	if p.FunctionIndex == nil {
 		p.FunctionIndex = make(map[int]int)
+	}
+	if p.ImageIndex == nil {
+		p.ImageIndex = make(map[int]int)
 	}
 	if p.SawToolCall == nil {
 		p.SawToolCall = make(map[int]bool)
@@ -512,7 +518,8 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 						if imagesCount == 0 {
 							_ = templateDoc.SetRaw("choices.0.delta.images", `[]`)
 						}
-						imageIndex := imagesCount
+						imageIndex := p.ImageIndex[candidateIndex]
+						p.ImageIndex[candidateIndex]++
 						imagesCount++
 						imageDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)
 						_ = imageDoc.Set("index", imageIndex)
@@ -614,6 +621,12 @@ func buildGeminiOpenAITerminalChunkDoc(p *convertGeminiResponseToOpenAIChatParam
 // Returns:
 //   - []byte: An OpenAI-compatible JSON response containing all message content and metadata
 func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
+	return ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType(originalRequestRawJSON, requestRawJSON, rawJSON, nil)
+}
+
+// ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType allows the upstream
+// adapter to resolve inline media without changing other Gemini callers.
+func ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType(originalRequestRawJSON, requestRawJSON, rawJSON []byte, mediaMIMEType func(ojson.Result) string) []byte {
 	sanitizedNameMap := geminiOpenAISanitizedToolNameMap(originalRequestRawJSON)
 	var unixTimestamp int64
 	// Initialize template with an empty choices array to support multiple candidates.
@@ -770,13 +783,24 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 							continue
 						}
 						data := inlineDataResult.Get("data").String()
-						if data != "" {
-							mimeType := inlineDataResult.Get("mimeType").String()
-							if mimeType == "" {
-								mimeType = inlineDataResult.Get("mime_type").String()
+						var mimeType string
+						if mediaMIMEType != nil {
+							data = inlineDataResult.Get("data").Str
+							mimeType = mediaMIMEType(inlineDataResult)
+							if data == "" || mimeType == "" {
+								translatorcommon.SetInlineMediaWarning(templateDoc)
+								continue
 							}
-							if mimeType == "" {
-								mimeType = "image/png"
+						}
+						if data != "" {
+							if mediaMIMEType == nil {
+								mimeType = inlineDataResult.Get("mimeType").String()
+								if mimeType == "" {
+									mimeType = inlineDataResult.Get("mime_type").String()
+								}
+								if mimeType == "" {
+									mimeType = "image/png"
+								}
 							}
 							imageURL := fmt.Sprintf("data:%s;base64,%s", mimeType, data)
 							imageDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)

@@ -1,11 +1,13 @@
 package signature
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 )
@@ -700,6 +702,77 @@ func TestSanitizeNonVertexGeminiRequestThoughtSignaturesDoc_ReplacesVertexBareTi
 	}
 }
 
+func TestSanitizeVertexGeminiRequestThoughtSignatures_ReplacesWrappedAndPreservesBareTink(t *testing.T) {
+	wrapped := testGeminiThoughtSignatureEnvelope()
+	bare := testGeminiBareTinkSignature(405)
+
+	t.Run("replaces_wrapped_on_first_functionCall_and_drops_on_siblings_and_non_calls", func(t *testing.T) {
+		input := []byte(`{"contents":[` +
+			`{"role":"user","parts":[{"text":"step 1"}]},` +
+			`{"role":"model","parts":[` +
+			`{"text":"thinking","thought":true,"thoughtSignature":"` + wrapped + `"},` +
+			`{"functionCall":{"name":"list_dir","args":{"path":"."}},"thoughtSignature":"` + wrapped + `"},` +
+			`{"functionCall":{"name":"list_dir","args":{"path":"src"}},"thoughtSignature":"` + wrapped + `"},` +
+			`{"text":"done","thoughtSignature":"gemini#` + wrapped + `"}` +
+			`]},` +
+			`{"role":"user","parts":[{"functionResponse":{"name":"list_dir","response":{"files":[]}}}]},` +
+			`{"role":"model","parts":[` +
+			`{"function_call":{"name":"read_file","args":{"path":"a.go"}},"extra_content":{"google":{"thought_signature":"` + wrapped + `"}}}` +
+			`]}]}`)
+
+		out := SanitizeVertexGeminiRequestThoughtSignatures(input, "contents")
+		if ojson.GetBytes(out, "contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("wrapped thought signature should be dropped: %s", out)
+		}
+		if !ojson.GetBytes(out, "contents.1.parts.0.thought").Bool() {
+			t.Fatalf("thought part must stay untouched: %s", out)
+		}
+		if got := ojson.GetBytes(out, "contents.1.parts.1.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("first functionCall signature = %q, want bypass sentinel; out=%s", got, out)
+		}
+		if ojson.GetBytes(out, "contents.1.parts.2.thoughtSignature").Exists() {
+			t.Fatalf("sibling functionCall wrapped signature should be dropped: %s", out)
+		}
+		if ojson.GetBytes(out, "contents.1.parts.3.thoughtSignature").Exists() {
+			t.Fatalf("prefixed wrapped text signature should be dropped: %s", out)
+		}
+		if got := ojson.GetBytes(out, "contents.3.parts.0.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("snake_case function_call signature = %q, want bypass sentinel; out=%s", got, out)
+		}
+		if ojson.GetBytes(out, "contents.3.parts.0.extra_content").Exists() {
+			t.Fatalf("empty extra_content shell should be pruned: %s", out)
+		}
+
+		// Idempotent fast-path: a sanitized payload must not be rewritten again.
+		again := SanitizeVertexGeminiRequestThoughtSignatures(out, "contents")
+		if &again[0] != &out[0] {
+			t.Fatalf("sanitized payload was unexpectedly copied on second pass: %s", again)
+		}
+	})
+
+	t.Run("preserves_vertex_bare_tink_and_server_side_tools", func(t *testing.T) {
+		input := []byte(`{"contents":[` +
+			`{"role":"user","parts":[{"text":"search"}]},` +
+			`{"role":"model","parts":[` +
+			`{"toolCall":{"id":"search_1","toolType":"GOOGLE_SEARCH_WEB"},"thoughtSignature":"` + wrapped + `"},` +
+			`{"functionCall":{"name":"list_dir","args":{"path":"."}},"thoughtSignature":"` + bare + `"},` +
+			`{"text":"summary","thoughtSignature":"` + bare + `"}` +
+			`]}]}`)
+
+		doc := ojson.NewDoc(input)
+		SanitizeVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+		if got := doc.Get("contents.1.parts.0.thoughtSignature").String(); got != wrapped {
+			t.Fatalf("server-side toolCall signature = %q, want untouched %q", got, wrapped)
+		}
+		if got := doc.Get("contents.1.parts.1.thoughtSignature").String(); got != bare {
+			t.Fatalf("bare-Tink functionCall signature = %q, want preserved %q", got, bare)
+		}
+		if got := doc.Get("contents.1.parts.2.thoughtSignature").String(); got != bare {
+			t.Fatalf("bare-Tink text signature = %q, want preserved %q", got, bare)
+		}
+	})
+}
+
 func TestSanitizeGeminiRequestThoughtSignaturesDoc_SnakeCaseFunctionCallAndResponse(t *testing.T) {
 	input := []byte(`{"contents":[` +
 		`{"role":"model","parts":[{"function_call":{"name":"get_weather"},"thoughtSignature":"` + GeminiSkipThoughtSignatureValidator + `"}]},` +
@@ -955,4 +1028,173 @@ func TestSanitizeGeminiRequestThoughtSignatures_PrunesEmptyExtraContentShell(t *
 			t.Fatalf("p4 should prune empty duplicate extra_content and keep sibling: %s", p4.Raw)
 		}
 	})
+}
+
+func TestSanitizeGeminiRequestThoughtSignatures_IgnoresNullToolFields(t *testing.T) {
+	sig := testGemini3ThoughtSignature([]byte{0x01, 0x0c, 0x39})
+
+	t.Run("null_function_call_on_leading_text_and_thought_does_not_corrupt_real_function_call", func(t *testing.T) {
+		input := []byte(`{"contents":[{"role":"model","parts":[{"text":"plan","thought":true,"functionCall":null},{"text":"checking","functionCall":null},{"functionCall":{"name":"get_weather","args":{}},"thoughtSignature":"skip_thought_signature_validator"}]}]}`)
+		out := SanitizeGeminiRequestThoughtSignatures(input, "contents")
+
+		if ojson.GetBytes(out, "contents.0.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("thought part with null functionCall must not receive thoughtSignature; out=%s", out)
+		}
+		if ojson.GetBytes(out, "contents.0.parts.1.thoughtSignature").Exists() {
+			t.Fatalf("text part with null functionCall must not receive thoughtSignature; out=%s", out)
+		}
+		if got := ojson.GetBytes(out, "contents.0.parts.2.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("real first functionCall thoughtSignature = %q, want %q; out=%s", got, GeminiSkipThoughtSignatureValidator, out)
+		}
+	})
+
+	t.Run("null_function_call_before_unsigned_real_function_call_injects_bypass_on_real_call", func(t *testing.T) {
+		input := []byte(`{"contents":[{"role":"model","parts":[{"text":"plan","thought":true,"function_call":null},{"functionCall":{"name":"get_weather","args":{}}}]}]}`)
+		out := SanitizeGeminiRequestThoughtSignatures(input, "contents")
+
+		if ojson.GetBytes(out, "contents.0.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("thought part with null function_call must not receive thoughtSignature; out=%s", out)
+		}
+		if got := ojson.GetBytes(out, "contents.0.parts.1.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("unsigned real first functionCall thoughtSignature = %q, want %q; out=%s", got, GeminiSkipThoughtSignatureValidator, out)
+		}
+	})
+
+	t.Run("null_function_response_does_not_strip_signature_on_real_function_call", func(t *testing.T) {
+		input := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"get_weather","args":{}},"functionResponse":null,"thoughtSignature":"` + sig + `"}]},{"role":"model","parts":[{"function_call":{"name":"get_time","args":{}},"function_response":null,"thoughtSignature":"` + sig + `"}]}]}`)
+		out := SanitizeGeminiRequestThoughtSignatures(input, "contents")
+
+		if got := ojson.GetBytes(out, "contents.0.parts.0.thoughtSignature").String(); got != sig {
+			t.Fatalf("camelCase functionCall with null functionResponse thoughtSignature = %q, want %q; out=%s", got, sig, out)
+		}
+		if got := ojson.GetBytes(out, "contents.1.parts.0.thoughtSignature").String(); got != sig {
+			t.Fatalf("snake_case function_call with null function_response thoughtSignature = %q, want %q; out=%s", got, sig, out)
+		}
+	})
+
+	t.Run("null_camel_case_falls_through_to_object_snake_case", func(t *testing.T) {
+		input := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":null,"function_call":{"name":"get_weather","args":{}}}]},{"role":"user","parts":[{"functionResponse":null,"function_response":{"name":"get_weather","response":{"ok":true}},"thoughtSignature":"` + sig + `"}]}]}`)
+		out := SanitizeGeminiRequestThoughtSignatures(input, "contents")
+
+		if got := ojson.GetBytes(out, "contents.0.parts.0.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("snake_case function_call alongside null functionCall thoughtSignature = %q, want %q; out=%s", got, GeminiSkipThoughtSignatureValidator, out)
+		}
+		if ojson.GetBytes(out, "contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("snake_case function_response alongside null functionResponse must strip thoughtSignature; out=%s", out)
+		}
+	})
+}
+
+func TestStripExtraContentGoogleThoughtSignature_HandlesCamelCaseExtraContent(t *testing.T) {
+	partRaw := `{"text":"hello","extraContent":{"google":{"thoughtSignature":"sig-camel"}}}`
+	if sig, exists := ExtraContentGoogleThoughtSignature(ojson.Parse(partRaw)); !exists || sig != "sig-camel" {
+		t.Fatalf("ExtraContentGoogleThoughtSignature() = (%q, %v), want (sig-camel, true)", sig, exists)
+	}
+
+	partDoc := ojson.NewDocString(partRaw)
+	strippedPart, changedPart := StripExtraContentGoogleThoughtSignaturePartDoc(partDoc)
+	if !changedPart {
+		t.Fatal("StripExtraContentGoogleThoughtSignaturePartDoc() changed = false, want true")
+	}
+	if strippedPart.Get("extraContent").Exists() || strings.Contains(strippedPart.String(), "thoughtSignature") {
+		t.Fatalf("expected camelCase extraContent wrapper to be pruned: %s", strippedPart.String())
+	}
+
+	withSibling := ojson.NewDocString(`{"parts":[{"text":"hello","extraContent":{"google":{"thoughtSignature":"sig-camel","keep":"yes"}}}]}`)
+	if !StripExtraContentGoogleThoughtSignatureDoc(withSibling, "parts.0") {
+		t.Fatal("StripExtraContentGoogleThoughtSignatureDoc() = false, want true")
+	}
+	p0 := withSibling.Get("parts.0")
+	if p0.Get("extraContent.google.thoughtSignature").Exists() || p0.Get("extraContent.google.keep").String() != "yes" {
+		t.Fatalf("expected thoughtSignature stripped and sibling preserved: %s", p0.Raw)
+	}
+}
+
+func TestSanitizeGeminiRequestThoughtSignatures_CaseInsensitiveModelRole(t *testing.T) {
+	sig := testGemini3ThoughtSignature([]byte{0x01, 0x0c, 0x39})
+
+	t.Run("uppercase_and_mixed_case_model_roles_are_sanitized", func(t *testing.T) {
+		input := []byte(`{"contents":[` +
+			`{"role":"MODEL","parts":[{"functionCall":{"name":"get_weather","args":{}}}]},` +
+			`{"role":"Model","parts":[{"text":"answer","thoughtSignature":"invalid_sig"}]},` +
+			`{"role":" model ","parts":[{"functionCall":{"name":"a","args":{}},"thoughtSignature":"` + GeminiSkipThoughtSignatureValidator + `"},{"functionCall":{"name":"b","args":{}},"thoughtSignature":"` + GeminiSkipThoughtSignatureValidator + `"}]}` +
+			`]}`)
+
+		out := SanitizeGeminiRequestThoughtSignatures(input, "contents")
+
+		if got := ojson.GetBytes(out, "contents.0.parts.0.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("uppercase MODEL first functionCall thoughtSignature = %q, want %q; out=%s", got, GeminiSkipThoughtSignatureValidator, out)
+		}
+		if ojson.GetBytes(out, "contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("mixed-case Model text thoughtSignature should be dropped; out=%s", out)
+		}
+		if got := ojson.GetBytes(out, "contents.2.parts.0.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("trimmed model first functionCall thoughtSignature = %q, want %q; out=%s", got, GeminiSkipThoughtSignatureValidator, out)
+		}
+		if ojson.GetBytes(out, "contents.2.parts.1.thoughtSignature").Exists() {
+			t.Fatalf("trimmed model sibling functionCall bypass should be dropped; out=%s", out)
+		}
+	})
+
+	t.Run("normalized_uppercase_model_role_reuses_payload", func(t *testing.T) {
+		input := []byte(`{"contents":[{"role":"MODEL","parts":[{"functionCall":{"name":"f","args":{}},"thoughtSignature":"` + sig + `"}]}]}`)
+		out := SanitizeGeminiRequestThoughtSignatures(input, "contents")
+
+		if got := ojson.GetBytes(out, "contents.0.parts.0.thoughtSignature").String(); got != sig {
+			t.Fatalf("thoughtSignature = %q, want %q; out=%s", got, sig, out)
+		}
+		if &out[0] != &input[0] {
+			t.Fatal("normalized uppercase MODEL payload was copied")
+		}
+	})
+}
+
+func TestSanitizeGeminiRequestThoughtSignatures_IgnoresNullServerSideToolFields(t *testing.T) {
+	for _, field := range []string{"toolCall", "tool_call", "toolResponse", "tool_response"} {
+		t.Run(field+"_null_does_not_skip_function_call_bypass", func(t *testing.T) {
+			input := []byte(`{"contents":[{"role":"model","parts":[{"` + field + `":null,"functionCall":{"name":"get_weather","args":{}}}]}]}`)
+			out := SanitizeGeminiRequestThoughtSignatures(input, "contents")
+
+			if got := ojson.GetBytes(out, "contents.0.parts.0.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+				t.Fatalf("null %s skipped bypass injection: got %q, want %q; out=%s", field, got, GeminiSkipThoughtSignatureValidator, out)
+			}
+		})
+
+		t.Run(field+"_null_does_not_skip_invalid_text_signature_drop", func(t *testing.T) {
+			input := []byte(`{"contents":[{"role":"model","parts":[{"` + field + `":null,"text":"hello","thoughtSignature":"invalid_foreign_sig"}]}]}`)
+			out := SanitizeGeminiRequestThoughtSignatures(input, "contents")
+
+			if ojson.GetBytes(out, "contents.0.parts.0.thoughtSignature").Exists() {
+				t.Fatalf("null %s skipped invalid signature drop; out=%s", field, out)
+			}
+		})
+	}
+
+	t.Run("non_object_toolCall_does_not_skip_sanitization", func(t *testing.T) {
+		input := []byte(`{"contents":[{"role":"model","parts":[{"toolCall":"not-an-object","functionCall":{"name":"get_weather","args":{}}}]}]}`)
+		out := SanitizeGeminiRequestThoughtSignatures(input, "contents")
+
+		if got := ojson.GetBytes(out, "contents.0.parts.0.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("non-object toolCall skipped bypass injection: got %q, want %q; out=%s", got, GeminiSkipThoughtSignatureValidator, out)
+		}
+	})
+}
+
+func TestSanitizeGeminiRequestThoughtSignaturesDocContextCarriesRequestID(t *testing.T) {
+	hook := newSignatureDebugHook(t)
+	const reqID = "019b9281-sig-0001"
+	ctx := util.WithRequestID(context.Background(), reqID)
+
+	doc := ojson.NewDocString(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"a","args":{}},"thoughtSignature":"skip_thought_signature_validator"},{"functionCall":{"name":"b","args":{}},"thoughtSignature":"skip_thought_signature_validator"}]}]}`)
+	SanitizeGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
+
+	entries := hook.AllEntries()
+	if len(entries) == 0 {
+		t.Fatal("expected sanitized debug log entry")
+	}
+	for _, entry := range entries {
+		if got := entry.Data["request_id"]; got != reqID {
+			t.Fatalf("request_id = %v, want %q (msg=%q)", got, reqID, entry.Message)
+		}
+	}
 }

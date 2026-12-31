@@ -13,9 +13,18 @@ import (
 )
 
 type claudeDiagnosticsRequestState struct {
-	key      string
-	sequence uint64
-	promptID string
+	key                   string
+	sequence              uint64
+	promptID              string
+	promptIndex           int
+	turnIndex             int
+	hasCounters           bool
+	skipMessageIDCommit   bool
+	requestHash           string
+	sentPreviousMessageID string
+	sentPreviousRequestID string
+	isReplay              bool
+	replayBaseSequence    uint64
 }
 
 func injectClaudeDiagnostics(body []byte, auth *cliproxyauth.Auth, sessionID string) ([]byte, claudeDiagnosticsRequestState) {
@@ -26,6 +35,21 @@ func injectClaudeDiagnostics(body []byte, auth *cliproxyauth.Auth, sessionID str
 func injectClaudeDiagnosticsDoc(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID string) claudeDiagnosticsRequestState {
 	key, sequence, previousMessageID, _, promptID := helps.BeginClaudeContinuity(claudeDiagnosticsCredentialIdentity(auth), sessionID, false, "")
 	return injectClaudeDiagnosticsWithStateDoc(doc, key, sequence, previousMessageID, promptID)
+}
+
+func injectClaudeDiagnosticsWithContinuityDoc(doc *ojson.Doc, cCtx helps.ClaudeContinuityContext) claudeDiagnosticsRequestState {
+	state := injectClaudeDiagnosticsWithStateDoc(doc, cCtx.Key, cCtx.Sequence, cCtx.PreviousMessageID, cCtx.PromptID)
+	if state.key != "" {
+		state.promptIndex = cCtx.PromptIndex
+		state.turnIndex = cCtx.TurnIndex
+		state.hasCounters = true
+		state.requestHash = cCtx.RequestHash
+		state.sentPreviousMessageID = cCtx.PreviousMessageID
+		state.sentPreviousRequestID = cCtx.PreviousRequestID
+		state.isReplay = cCtx.IsReplay
+		state.replayBaseSequence = cCtx.ReplayBaseSequence
+	}
+	return state
 }
 
 func injectClaudeDiagnosticsWithStateDoc(doc *ojson.Doc, key string, sequence uint64, previousMessageID string, promptIDs ...string) claudeDiagnosticsRequestState {
@@ -85,6 +109,25 @@ func injectClaudeDiagnosticsWithState(body []byte, key string, sequence uint64, 
 }
 
 func commitClaudeContinuity(state claudeDiagnosticsRequestState, messageID, requestID string) {
+	if state.hasCounters || state.skipMessageIDCommit || state.requestHash != "" || state.isReplay {
+		helps.CommitClaudeContinuityWithRequest(helps.ClaudeContinuityCommitOptions{
+			Key:                   state.key,
+			Sequence:              state.sequence,
+			MessageID:             messageID,
+			RequestID:             requestID,
+			PromptID:              state.promptID,
+			PromptIndex:           state.promptIndex,
+			TurnIndex:             state.turnIndex,
+			CommitCounters:        state.hasCounters,
+			CommitMessageID:       !state.skipMessageIDCommit,
+			RequestHash:           state.requestHash,
+			SentPreviousMessageID: state.sentPreviousMessageID,
+			SentPreviousRequestID: state.sentPreviousRequestID,
+			IsReplay:              state.isReplay,
+			ReplayBaseSequence:    state.replayBaseSequence,
+		})
+		return
+	}
 	helps.CommitClaudeContinuity(state.key, state.sequence, messageID, requestID, state.promptID)
 }
 

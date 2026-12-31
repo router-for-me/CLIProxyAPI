@@ -12,6 +12,11 @@ type RequestTransform func(model string, rawJSON []byte, stream bool) ([]byte, e
 // RequestEnvelopeTransform translates a request while preserving request-scoped metadata.
 type RequestEnvelopeTransform func(ctx context.Context, req RequestEnvelope) RequestEnvelope
 
+// RequestDocTransform translates a request into an in-place *ojson.Doc without
+// forcing an intermediate full-body serialization. Returning a nil Doc indicates
+// that req.Body requires no changes and may be reused without copying.
+type RequestDocTransform func(ctx context.Context, req RequestEnvelope) RequestDocEnvelope
+
 // ResponseStreamTransform is a function type that converts a streaming response from a source schema to a target schema.
 // It takes a context, the model name, the raw JSON of the original and converted requests, the raw JSON of the current response chunk, and an optional parameter.
 // It returns a slice of byte chunks containing the converted streaming response.

@@ -1,6 +1,7 @@
 package util
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -418,6 +419,54 @@ func TestBuildGeminiApplyPatchDeclaration(t *testing.T) {
 	}
 }
 
+func TestBuildGeminiCustomGrammarToolDeclaration(t *testing.T) {
+	root := ojson.Parse(`{"tools":[
+		{"type":"custom","name":"codemode","description":"Run JS in sandbox.","format":{"type":"grammar","syntax":"lark","definition":"start: CODE"}},
+		{"type":"custom","name":"plain_exec","description":"Run shell command."}
+	]}`)
+	declarations, _, reverse := BuildGeminiFunctionDeclarations(root)
+	if len(declarations) != 2 {
+		t.Fatalf("declarations: %d", len(declarations))
+	}
+	codemode := ojson.ParseBytes(declarations[0])
+	desc := codemode.Get("description").String()
+	for _, want := range []string{"Run JS in sandbox.", "JSON object", "Input grammar (lark):", "start: CODE"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("codemode description = %q, want substring %q", desc, want)
+		}
+	}
+	if codemode.Get("parametersJsonSchema.properties.input.type").String() != "string" {
+		t.Fatalf("codemode schema = %s, want string input", codemode.Get("parametersJsonSchema").Raw)
+	}
+	if !reverse["codemode"].Custom || reverse["codemode"].ApplyPatch {
+		t.Fatalf("codemode identity = %+v, want Custom=true ApplyPatch=false", reverse["codemode"])
+	}
+
+	plain := ojson.ParseBytes(declarations[1])
+	if got := plain.Get("description").String(); got != "Run shell command." {
+		t.Errorf("plain custom tool description = %q, want unchanged %q", got, "Run shell command.")
+	}
+
+	t.Run("preserves leading trailing and whitespace-only regex grammar definitions", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			def  string
+		}{
+			{"padded regex", " [a-z]+ "},
+			{"whitespace only regex", "   "},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tool := ojson.Parse(fmt.Sprintf(`{"type":"custom","name":"matcher","description":"Match text.","format":{"type":"grammar","syntax":"regex","definition":%q}}`, tc.def))
+				got := ResponsesCustomToolDescription(tool)
+				wantSuffix := "Input grammar (regex):\n" + tc.def
+				if !strings.HasSuffix(got, wantSuffix) {
+					t.Fatalf("ResponsesCustomToolDescription() = %q, want suffix %q", got, wantSuffix)
+				}
+			})
+		}
+	})
+}
+
 func TestBuildGeminiApplyPatchIdentityUsesWinningOriginalDeclaration(t *testing.T) {
 	root := ojson.Parse(`{"tools":[{"type":"namespace","name":"a.b","tools":[{"type":"custom","name":"apply_patch"}]},{"type":"function","name":"a_b__apply_patch","parameters":{"type":"object","properties":{"n":{"type":"number"}}}},{"type":"function","name":"apply_patch"}],"input":[{"type":"additional_tools","tools":[{"type":"custom","name":"apply_patch"}]}]}`)
 	declarations, forward, reverse := BuildGeminiFunctionDeclarations(root)
@@ -662,5 +711,43 @@ func TestResponsesToolReverseIdentityMap_MatchesFullDeclarations(t *testing.T) {
 	})
 	if heavyAllocs > minimalAllocs+10 {
 		t.Fatalf("ResponsesToolReverseIdentityMap performed schema cleanup allocations: minimalAllocs=%.1f heavyAllocs=%.1f", minimalAllocs, heavyAllocs)
+	}
+}
+
+func TestCollectResponsesToolDescriptors_TopLevelAdditionalTools(t *testing.T) {
+	raw := `{
+		"tools": [
+			{"type": "function", "name": "shared_fn", "description": "top level"},
+			{"type": "function", "name": "read_file"}
+		],
+		"additional_tools": [
+			{"type": "function", "name": "shared_fn", "description": "top additional"},
+			{"type": "function", "name": "list_dir"}
+		],
+		"input": [
+			{
+				"type": "additional_tools",
+				"tools": [
+					{"type": "function", "name": "grep_code"}
+				]
+			}
+		]
+	}`
+	root := ojson.Parse(raw)
+	decls, _, _ := BuildGeminiFunctionDeclarations(root)
+	gotNames := make([]string, 0, len(decls))
+	for _, decl := range decls {
+		gotNames = append(gotNames, ojson.GetBytes(decl, "name").String())
+	}
+	wantNames := []string{"shared_fn", "read_file", "grep_code", "list_dir"}
+	if !reflect.DeepEqual(gotNames, wantNames) {
+		t.Fatalf("declaration order = %v, want %v", gotNames, wantNames)
+	}
+	winners := CollectResponsesToolWinners(root)
+	if winners["shared_fn"].SourcePriority != 0 || winners["shared_fn"].Tool.Get("description").String() != "top level" {
+		t.Fatalf("top-level tools must beat top-level additional_tools: %+v", winners["shared_fn"])
+	}
+	if winners["list_dir"].SourcePriority != 1 {
+		t.Fatalf("list_dir priority = %d, want 1", winners["list_dir"].SourcePriority)
 	}
 }
