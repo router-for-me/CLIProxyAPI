@@ -550,9 +550,6 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 				if seq > auth.availabilityRecoveredSeq {
 					auth.availabilityRecoveredSeq = seq
 				}
-				if group := accountGroupKey(auth); group != "" {
-					m.resetAccountGroupQuotaLocked(group, seq, now)
-				}
 			}
 		} else if cfg != nil && cfg.Devin.ModelLevelCooling {
 			cleared = RescopeDevinCredentialQuotaForModelCooling(auth, now)
@@ -691,9 +688,6 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 					seq := m.currentExecutionSeq()
 					if seq > auth.availabilityRecoveredSeq {
 						auth.availabilityRecoveredSeq = seq
-					}
-					if group := accountGroupKey(auth); group != "" {
-						m.resetAccountGroupQuotaLocked(group, seq, now)
 					}
 					snapshotsByID[authID] = auth.Clone()
 				}

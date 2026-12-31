@@ -9,6 +9,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/google/uuid"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -7901,4 +7902,187 @@ func TestAccountGroupCredentialQuotaFeedbackChecksPeerModelRecoveryFence(t *test
 			t.Fatalf("unrelated model credential-scoped 429 was fenced by model recovery: changed=%v a2=%+v b2=%+v", otherChanged, a2.Quota, b2.Quota)
 		}
 	})
+}
+
+func TestAccountGroupDisableCoolingExemptionDoesNotResetGroupQuota(t *testing.T) {
+	base := time.Date(2026, time.January, 11, 12, 0, 0, 0, time.UTC)
+	retryAfter := 5 * time.Minute
+
+	newGroup := func(prefix string) func(label string, offset time.Duration, explicitCooling bool) *Auth {
+		accountID := uuid.NewString()
+		orgID := uuid.NewString()
+		return func(label string, offset time.Duration, explicitCooling bool) *Auth {
+			auth := claudeLoginAuth(prefix+"-"+label+"-"+uuid.NewString(), accountID, base.Add(offset))
+			auth.Metadata["organization_uuid"] = orgID
+			if explicitCooling {
+				auth.Metadata["disable_cooling"] = false
+			}
+			return auth
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scope", credentialScope: true},
+		{name: "model scope", credentialScope: false},
+	} {
+		t.Run("global disable-cooling clears default sibling without fencing explicit override/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-cooling-exempt-live-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			makeAuth := newGroup("cooling-exempt-live")
+			a := makeAuth("a", 0, true)
+			b := makeAuth("b", time.Minute, false)
+			c := makeAuth("c", 2*time.Minute, true)
+			d := makeAuth("d", 3*time.Minute, false)
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			if _, errReg := manager.Register(WithSkipPersist(ctx), a); errReg != nil {
+				t.Fatalf("Register(a): %v", errReg)
+			}
+			if _, errReg := manager.Register(WithSkipPersist(ctx), b); errReg != nil {
+				t.Fatalf("Register(b): %v", errReg)
+			}
+
+			seq1 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			})
+
+			_ = manager.SetConfigSnapshot(&internalconfig.Config{DisableCooling: true})
+
+			gotB := mustAccountGroupAuth(t, manager, b.ID)
+			gotA := mustAccountGroupAuth(t, manager, a.ID)
+			if gotB.Unavailable || gotB.Quota.Exceeded {
+				t.Fatalf("default sibling b was not cleared under global disable-cooling: unavail=%v quota=%+v", gotB.Unavailable, gotB.Quota)
+			}
+			if tc.credentialScope {
+				if !gotA.Quota.Exceeded {
+					t.Fatalf("explicitly cooled login a lost credential quota: %+v", gotA.Quota)
+				}
+			} else {
+				if stB := existingModelState(gotB, modelKey); stB != nil && stB.Quota.Exceeded {
+					t.Fatalf("default sibling b retained model quota under global disable-cooling: %+v", stB)
+				}
+				if stA := existingModelState(gotA, modelKey); stA == nil || !stA.Quota.Exceeded {
+					t.Fatalf("explicitly cooled login a lost model quota: %+v", stA)
+				}
+			}
+
+			if _, errReg := manager.Register(WithSkipPersist(ctx), c); errReg != nil {
+				t.Fatalf("Register(c): %v", errReg)
+			}
+			gotC := mustAccountGroupAuth(t, manager, c.ID)
+			if tc.credentialScope {
+				if !gotC.Quota.Exceeded || gotC.quotaResetSeq != 0 {
+					t.Fatalf("new explicitly cooled login c did not inherit credential quota or got false reset fence: quota=%+v resetSeq=%d", gotC.Quota, gotC.quotaResetSeq)
+				}
+			} else {
+				stC := existingModelState(gotC, modelKey)
+				if stC == nil || !stC.Quota.Exceeded || stC.quotaResetSeq != 0 {
+					t.Fatalf("new explicitly cooled login c did not inherit model quota or got false reset fence: %+v", stC)
+				}
+			}
+
+			if _, errReg := manager.Register(WithSkipPersist(ctx), d); errReg != nil {
+				t.Fatalf("Register(d): %v", errReg)
+			}
+			gotD := mustAccountGroupAuth(t, manager, d.ID)
+			if gotD.Quota.Exceeded {
+				t.Fatalf("default login d unexpectedly inherited quota under global disable-cooling: %+v", gotD.Quota)
+			}
+			if !tc.credentialScope {
+				if stD := existingModelState(gotD, modelKey); stD != nil && stD.Quota.Exceeded {
+					t.Fatalf("default login d unexpectedly inherited model quota under global disable-cooling: %+v", stD)
+				}
+			}
+		})
+
+		t.Run("RestoreCooldownStates with cooling-exempt sibling preserves group quota for cooling-enabled logins/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-cooling-exempt-restore-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			makeAuth := newGroup("cooling-exempt-restore")
+			a := makeAuth("a", 0, true)
+			b := makeAuth("b", time.Minute, false)
+			aFresh := a.Clone()
+			bFresh := b.Clone()
+			c := makeAuth("c", 2*time.Minute, true)
+
+			cooldownStore := NewFileCooldownStateStore(t.TempDir())
+			initial := NewManager(nil, &RoundRobinSelector{}, nil)
+			initial.SetCooldownStateStore(cooldownStore)
+			if _, errReg := initial.Register(WithSkipPersist(ctx), a); errReg != nil {
+				t.Fatalf("initial Register(a): %v", errReg)
+			}
+			if _, errReg := initial.Register(WithSkipPersist(ctx), b); errReg != nil {
+				t.Fatalf("initial Register(b): %v", errReg)
+			}
+			initial.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    initial.NextExecutionSeq(),
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			})
+
+			restarted := NewManager(nil, &RoundRobinSelector{}, nil)
+			restarted.SetCooldownStateStore(cooldownStore)
+			_ = restarted.SetConfigSnapshot(&internalconfig.Config{DisableCooling: true})
+			if _, errReg := restarted.Register(WithSkipPersist(ctx), aFresh); errReg != nil {
+				t.Fatalf("restarted Register(aFresh): %v", errReg)
+			}
+			if _, errReg := restarted.Register(WithSkipPersist(ctx), bFresh); errReg != nil {
+				t.Fatalf("restarted Register(bFresh): %v", errReg)
+			}
+			if errRestore := restarted.RestoreCooldownStates(ctx); errRestore != nil {
+				t.Fatalf("RestoreCooldownStates: %v", errRestore)
+			}
+
+			gotB := mustAccountGroupAuth(t, restarted, bFresh.ID)
+			gotA := mustAccountGroupAuth(t, restarted, aFresh.ID)
+			if gotB.Unavailable || gotB.Quota.Exceeded {
+				t.Fatalf("default sibling b was not cleared on RestoreCooldownStates: unavail=%v quota=%+v", gotB.Unavailable, gotB.Quota)
+			}
+			if tc.credentialScope {
+				if !gotA.Quota.Exceeded {
+					t.Fatalf("explicitly cooled login a lost credential quota on RestoreCooldownStates: %+v", gotA.Quota)
+				}
+			} else {
+				if stB := existingModelState(gotB, modelKey); stB != nil && stB.Quota.Exceeded {
+					t.Fatalf("default sibling b retained model quota on RestoreCooldownStates: %+v", stB)
+				}
+				if stA := existingModelState(gotA, modelKey); stA == nil || !stA.Quota.Exceeded {
+					t.Fatalf("explicitly cooled login a lost model quota on RestoreCooldownStates: %+v", stA)
+				}
+			}
+
+			if _, errReg := restarted.Register(WithSkipPersist(ctx), c); errReg != nil {
+				t.Fatalf("restarted Register(c): %v", errReg)
+			}
+			gotC := mustAccountGroupAuth(t, restarted, c.ID)
+			if tc.credentialScope {
+				if !gotC.Quota.Exceeded || gotC.quotaResetSeq != 0 {
+					t.Fatalf("new explicitly cooled login c did not inherit restored credential quota or got false reset fence: quota=%+v resetSeq=%d", gotC.Quota, gotC.quotaResetSeq)
+				}
+			} else {
+				stC := existingModelState(gotC, modelKey)
+				if stC == nil || !stC.Quota.Exceeded || stC.quotaResetSeq != 0 {
+					t.Fatalf("new explicitly cooled login c did not inherit restored model quota or got false reset fence: %+v", stC)
+				}
+			}
+		})
+	}
 }
