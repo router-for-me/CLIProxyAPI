@@ -11117,3 +11117,114 @@ func TestAccountGroupStandaloneFeedbackObservationWatermark(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyCredentialFeedbackSurfacesSequenceWatermarkAdvances(t *testing.T) {
+	now := time.Date(2026, time.January, 26, 12, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	retry30m := 30 * time.Minute
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	policy := CredentialResultPolicy{}
+	model := "claude-feedback-seq-" + uuid.NewString()
+	a := claudeLoginAuth("feedback-seq-a-"+uuid.NewString(), uuid.NewString(), now)
+
+	first := ApplyCredentialFeedback(a, Result{
+		AuthID:          a.ID,
+		Provider:        "claude",
+		Model:           model,
+		ExecutionSeq:    1,
+		ObservedSeq:     1,
+		Success:         false,
+		CredentialScope: false,
+		RetryAfter:      &retryHour,
+		Error:           quotaErr,
+	}, now, policy)
+	if !first.SchedulingChanged || !first.ObservationAdvanced || !first.RequiresAuthority {
+		t.Fatalf("first seq1 quota feedback = %+v, want all true", first)
+	}
+
+	// Second model-scoped 429 within the unchanged reset window advances watermarks only.
+	second := ApplyCredentialFeedback(a, Result{
+		AuthID:          a.ID,
+		Provider:        "claude",
+		Model:           model,
+		ExecutionSeq:    2,
+		ObservedSeq:     3,
+		Success:         false,
+		CredentialScope: false,
+		RetryAfter:      &retry30m,
+		Error:           quotaErr,
+	}, now, policy)
+	if second.SchedulingChanged || !second.ObservationAdvanced || !second.RequiresAuthority {
+		t.Fatalf("second seq2/obs3 quota feedback = %+v, want scheduling=false observation=true authority=true", second)
+	}
+	if st := existingModelState(a, model); st == nil || st.quotaRecordedSeq != 3 || st.cooldownRecordedSeq != 3 {
+		t.Fatalf("model state missing advanced watermarks: %+v", st)
+	}
+
+	repeat := ApplyCredentialFeedback(a, Result{
+		AuthID:          a.ID,
+		Provider:        "claude",
+		Model:           model,
+		ExecutionSeq:    2,
+		ObservedSeq:     3,
+		Success:         false,
+		CredentialScope: false,
+		RetryAfter:      &retry30m,
+		Error:           quotaErr,
+	}, now, policy)
+	if repeat.ObservationAdvanced || repeat.RequiresAuthority {
+		t.Fatalf("repeated seq2/obs3 quota feedback unexpectedly advanced: %+v", repeat)
+	}
+
+	retained := ApplyCredentialFeedback(a, Result{
+		AuthID:            a.ID,
+		Provider:          "claude",
+		Model:             model,
+		ExecutionSeq:      2,
+		ObservedSeq:       3,
+		Success:           true,
+		CompletedResponse: true,
+	}, now.Add(time.Second), policy)
+	if retained.SchedulingChanged || retained.ObservationAdvanced || retained.RequiresAuthority {
+		t.Fatalf("in-flight seq2 verify = %+v, want all false", retained)
+	}
+	if st := existingModelState(a, model); st == nil || !st.Quota.Exceeded {
+		t.Fatalf("in-flight seq2 verify cleared model quota: %+v", st)
+	}
+
+	cleared := ApplyCredentialFeedback(a, Result{
+		AuthID:            a.ID,
+		Provider:          "claude",
+		Model:             model,
+		ExecutionSeq:      4,
+		ObservedSeq:       4,
+		Success:           true,
+		CompletedResponse: true,
+	}, now.Add(2*time.Second), policy)
+	if !cleared.SchedulingChanged || !cleared.ObservationAdvanced || !cleared.RequiresAuthority {
+		t.Fatalf("seq4 verify feedback = %+v, want all true", cleared)
+	}
+	if st := existingModelState(a, model); st == nil || st.Quota.Exceeded || st.quotaResetSeq != 4 {
+		t.Fatalf("seq4 verify did not clear model quota with resetSeq=4: %+v", st)
+	}
+
+	for _, credScope := range []bool{false, true} {
+		stale := ApplyCredentialFeedback(a, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    2,
+			ObservedSeq:     2,
+			Success:         false,
+			CredentialScope: credScope,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, now.Add(3*time.Second), policy)
+		if stale != (CredentialFeedback{}) {
+			t.Fatalf("stale seq2 replay (credScope=%v) = %+v, want zero", credScope, stale)
+		}
+		if st := existingModelState(a, model); st == nil || st.Quota.Exceeded {
+			t.Fatalf("stale seq2 replay (credScope=%v) re-cooled model: %+v", credScope, st)
+		}
+	}
+}
