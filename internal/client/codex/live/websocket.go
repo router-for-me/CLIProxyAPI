@@ -117,7 +117,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 		model := h.authManager.ResolveExecutionModel(selected, requestedModel)
 		upstreamURL = apiKeyWebsocketBase(selected) + "/realtime?model=" + url.QueryEscape(model)
 		headers = apiKeyHeaders(c.Request.Header)
-		subprotocols = nil
+		subprotocols = apiKeySubprotocols(subprotocols)
 	} else {
 		setAccountHeader(headers, selected)
 	}

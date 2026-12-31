@@ -63,7 +63,10 @@ func TestOpenAILiveAPIKeyRoutes(t *testing.T) {
 			}
 			return
 		}
-		upgrader := websocket.Upgrader{}
+		if offered := websocket.Subprotocols(r); len(offered) > 1 || len(offered) == 1 && offered[0] != "realtime" {
+			t.Errorf("client subprotocols reached the upstream: %q", offered)
+		}
+		upgrader := websocket.Upgrader{Subprotocols: []string{"realtime"}}
 		conn, errUpgrade := upgrader.Upgrade(w, r, nil)
 		if errUpgrade != nil {
 			t.Errorf("upstream upgrade: %v", errUpgrade)
@@ -136,6 +139,16 @@ func TestOpenAILiveAPIKeyRoutes(t *testing.T) {
 	_ = live.WriteMessage(websocket.TextMessage, []byte(closeSession))
 	expectFrame(live, closed)
 	expectFrame(dial("/v1/realtime?model=voice%2Frt"), created)
+	browser := websocket.Dialer{Subprotocols: []string{"realtime", "openai-insecure-api-key.gateway-key"}}
+	conn, _, errBrowser := browser.Dial(wsBase+"/v1/realtime?model=voice%2Frt", headers)
+	if errBrowser != nil {
+		t.Fatal(errBrowser)
+	}
+	defer func() { _ = conn.Close() }()
+	if conn.Subprotocol() != "realtime" {
+		t.Errorf("negotiated subprotocol = %q, want realtime", conn.Subprotocol())
+	}
+	expectFrame(conn, created)
 	_, resp, errDial := websocket.DefaultDialer.Dial(wsBase+"/v1/realtime?model=busy", headers)
 	if errDial == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("rejected handshake = %v, %v", resp, errDial)

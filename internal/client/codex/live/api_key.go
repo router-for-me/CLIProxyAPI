@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -33,6 +34,15 @@ func apiKeyHeaders(source http.Header) http.Header {
 		}
 	}
 	return headers
+}
+
+// apiKeySubprotocols keeps the standard Realtime subprotocol, which browsers require the
+// handshake to echo. Other offers can carry the client's own credentials and are dropped.
+func apiKeySubprotocols(offered []string) []string {
+	if slices.Contains(offered, "realtime") {
+		return []string{"realtime"}
+	}
+	return nil
 }
 
 // HandleLiveSession forwards the public Live bootstrap. WebSocket clients
