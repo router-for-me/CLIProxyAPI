@@ -1240,12 +1240,20 @@ func reconcileAccountGroupMembers(eligible, allMembers []*Auth, groupState *acco
 			changed[target] = true
 		}
 	}
-	for _, target := range eligible {
-		if target == nil || isAuthDisabled(target) || hasUnauthorizedAuthFailure(target) {
-			continue
+	// A member visited early can only receive what a later member holds after its own copy, so copy until the group settles.
+	for pass := 0; pass < len(eligible); pass++ {
+		settled := true
+		for _, target := range eligible {
+			if target == nil || isAuthDisabled(target) || hasUnauthorizedAuthFailure(target) {
+				continue
+			}
+			if copyAccountGroupPeerQuotas(target, allMembers, groupState, now) {
+				changed[target] = true
+				settled = false
+			}
 		}
-		if copyAccountGroupPeerQuotas(target, allMembers, groupState, now) {
-			changed[target] = true
+		if settled {
+			break
 		}
 	}
 	for _, target := range eligible {
