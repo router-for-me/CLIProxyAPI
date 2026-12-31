@@ -256,7 +256,8 @@ func authQuotaObservedAt(auth *Auth, now time.Time) time.Time {
 	if !auth.QuotaObservedAt.IsZero() {
 		return auth.QuotaObservedAt
 	}
-	if hasActiveAuthQuotaCooldown(auth, now) &&
+	// CredentialObservedAt belongs to the quota only when no independent failure was recorded after it, whether or not that failure has since expired.
+	if hasActiveAuthQuotaCooldown(auth, now) && auth.nonQuotaCooldownRecordedSeq <= auth.quotaRecordedSeq &&
 		!auth.nonQuotaCooldownUntil.After(now) && !auth.credentialRetryAfter.After(now) && !auth.nonAuthCredentialRetryAfter.After(now) {
 		return auth.CredentialObservedAt
 	}
@@ -271,12 +272,14 @@ func modelStateQuotaObservedAt(state *ModelState, now time.Time) time.Time {
 		return state.QuotaObservedAt
 	}
 	if state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now) &&
+		state.nonQuotaCooldownRecordedSeq <= state.quotaRecordedSeq &&
 		state.NonQuota == nil && !state.nonQuotaCooldownUntil.After(now) {
 		return state.LastObservedAt
 	}
 	return time.Time{}
 }
 
+// authQuotaRecordedSeq returns the execution sequence that recorded auth's credential-wide quota, or 0 when it is unknown. The combined cooldown clock stands in for a missing quota sequence only when no independent failure has ever claimed that clock, because an expired failure leaves its own sequence there.
 func authQuotaRecordedSeq(auth *Auth, now time.Time) uint64 {
 	if auth == nil {
 		return 0
@@ -284,13 +287,14 @@ func authQuotaRecordedSeq(auth *Auth, now time.Time) uint64 {
 	if auth.quotaRecordedSeq > 0 {
 		return auth.quotaRecordedSeq
 	}
-	if hasActiveAuthQuotaCooldown(auth, now) &&
+	if hasActiveAuthQuotaCooldown(auth, now) && auth.nonQuotaCooldownRecordedSeq == 0 &&
 		!auth.nonQuotaCooldownUntil.After(now) && !auth.credentialRetryAfter.After(now) && !auth.nonAuthCredentialRetryAfter.After(now) {
 		return auth.cooldownRecordedSeq
 	}
 	return 0
 }
 
+// modelStateQuotaRecordedSeq is authQuotaRecordedSeq for a model-scoped quota.
 func modelStateQuotaRecordedSeq(state *ModelState, now time.Time) uint64 {
 	if state == nil {
 		return 0
@@ -299,6 +303,7 @@ func modelStateQuotaRecordedSeq(state *ModelState, now time.Time) uint64 {
 		return state.quotaRecordedSeq
 	}
 	if state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now) &&
+		state.nonQuotaCooldownRecordedSeq == 0 &&
 		state.NonQuota == nil && !state.nonQuotaCooldownUntil.After(now) {
 		return state.cooldownRecordedSeq
 	}

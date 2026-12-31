@@ -16952,3 +16952,85 @@ func TestAccountGroupRetainedQuotaHonorsIncomingResetFences(t *testing.T) {
 		assertAccountGroupBlocked(t, mgr, b.ID, modelUnseen, true)
 	})
 }
+
+func TestAccountGroupExpiredNonQuotaFailureKeepsQuotaProvenanceUnknown(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	quotaUntil := base.Add(time.Hour)
+	failedAt := base.Add(time.Second)
+	retryAfter := time.Minute
+	succeededAt := failedAt.Add(retryAfter + time.Second)
+	policy := CredentialResultPolicy{}
+	model := "claude-expired-503"
+	modelKey := canonicalModelKey(model)
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+		observed        bool
+	}{
+		{name: "sequence-only credential quota", credentialScope: true},
+		{name: "sequence-only model quota"},
+		{name: "observed credential quota", credentialScope: true, observed: true},
+		{name: "observed model quota", observed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := uuid.NewString()
+			restored := func(id string, createdAt time.Time) *Auth {
+				auth := claudeLoginAuth(id+"-"+uuid.NewString(), account, createdAt)
+				auth.Status = StatusError
+				auth.Unavailable = true
+				auth.NextRetryAfter = quotaUntil
+				if tc.credentialScope {
+					auth.Quota = QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: quotaUntil}
+					return auth
+				}
+				auth.ModelStates = map[string]*ModelState{modelKey: {
+					Status:         StatusError,
+					Unavailable:    true,
+					NextRetryAfter: quotaUntil,
+					Quota:          QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: quotaUntil},
+				}}
+				return auth
+			}
+			quotaActive := func(auth *Auth, now time.Time) bool {
+				if tc.credentialScope {
+					return hasActiveAuthQuotaCooldown(auth, now)
+				}
+				return modelStateHasActiveModelQuota(existingModelState(auth, modelKey), now)
+			}
+			a := restored("expired-503-a", base)
+			b := restored("expired-503-b", base.Add(time.Minute))
+
+			failure := Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				ExecutionSeq:    2,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "temporary 503"},
+			}
+			success := Result{AuthID: a.ID, Provider: "claude", Model: model, Success: true, ExecutionSeq: 1}
+			if !tc.credentialScope {
+				failure.Model = model
+			}
+			if tc.observed {
+				failure.StartedAt = failedAt
+				failure.ObservedAt = failedAt
+				success.StartedAt = base
+				success.ObservedAt = succeededAt
+			}
+			ApplyCredentialResultToAccountGroup(b, []*Auth{a}, failure, failedAt, policy)
+			if !quotaActive(b, succeededAt) {
+				t.Fatalf("peer quota did not survive the independent failure: %+v", b)
+			}
+
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, success, succeededAt, policy)
+			if quotaActive(a, succeededAt) {
+				t.Errorf("verified login kept its quota: auth %+v, model %+v", a.Quota, existingModelState(a, modelKey))
+			}
+			if quotaActive(b, succeededAt) {
+				t.Errorf("peer kept the quota the verification disproved: auth %+v, model %+v", b.Quota, existingModelState(b, modelKey))
+			}
+		})
+	}
+}
