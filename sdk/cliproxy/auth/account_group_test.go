@@ -10795,3 +10795,142 @@ func TestAccountGroupDisabledReporterUsesRetainedQuota(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupInheritCooldownsWhenModelReenabled(t *testing.T) {
+	base := time.Date(2026, time.January, 24, 12, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+
+	t.Run("live peer model quota", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-reenable-model-live-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		accountA := uuid.NewString()
+		a := claudeLoginAuth("reenable-live-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("reenable-live-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		b.ModelStates = map[string]*ModelState{modelKey: {Status: StatusDisabled}}
+
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+
+		if stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey); stB == nil || stB.Status != StatusDisabled || stB.Quota.Exceeded {
+			t.Fatalf("disabled model on b unexpectedly cooled: %+v", stB)
+		}
+
+		reenabledB := mustAccountGroupAuth(t, manager, b.ID).Clone()
+		reenabledB.ModelStates[modelKey] = &ModelState{Status: StatusActive, Unavailable: false}
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), reenabledB); errUpd != nil {
+			t.Fatalf("Update(reenabledB): %v", errUpd)
+		}
+
+		stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+		if stB == nil || !stB.Unavailable || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" {
+			t.Fatalf("re-enabled model on b did not inherit live peer model quota: %+v", stB)
+		}
+	})
+
+	t.Run("retained group model quota after peer removal", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-reenable-model-ret-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		accountA := uuid.NewString()
+		a := claudeLoginAuth("reenable-ret-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("reenable-ret-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		b.ModelStates = map[string]*ModelState{modelKey: {Status: StatusDisabled}}
+
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+		if !manager.RemoveIf(ctx, a.ID, nil) {
+			t.Fatalf("RemoveIf(%s) returned false", a.ID)
+		}
+
+		reenabledB := mustAccountGroupAuth(t, manager, b.ID).Clone()
+		reenabledB.ModelStates[modelKey] = &ModelState{Status: StatusActive, Unavailable: false}
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), reenabledB); errUpd != nil {
+			t.Fatalf("Update(reenabledB): %v", errUpd)
+		}
+
+		stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+		if stB == nil || !stB.Unavailable || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" {
+			t.Fatalf("re-enabled model on b did not inherit retained group model quota: %+v", stB)
+		}
+	})
+
+	t.Run("active credential quota wraps re-enabled model", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-reenable-model-cred-" + uuid.NewString()
+		otherModel := "claude-reenable-model-cred-other-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		accountA := uuid.NewString()
+		a := claudeLoginAuth("reenable-cred-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("reenable-cred-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		b.ModelStates = map[string]*ModelState{modelKey: {Status: StatusDisabled}}
+
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           otherModel,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+
+		gotB := mustAccountGroupAuth(t, manager, b.ID)
+		if !gotB.Quota.Exceeded || gotB.Quota.Reason != "credential_quota" {
+			t.Fatalf("b did not inherit credential quota: %+v", gotB.Quota)
+		}
+		if stB := existingModelState(gotB, modelKey); stB == nil || stB.Status != StatusDisabled {
+			t.Fatalf("disabled model on b changed unexpectedly: %+v", stB)
+		}
+
+		reenabledB := gotB.Clone()
+		reenabledB.ModelStates[modelKey] = &ModelState{Status: StatusActive, Unavailable: false}
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), reenabledB); errUpd != nil {
+			t.Fatalf("Update(reenabledB): %v", errUpd)
+		}
+
+		stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+		if stB == nil || !stB.Unavailable || !stB.Quota.Exceeded || stB.Quota.Reason != "credential_quota" || !stB.credentialQuotaPropagated {
+			t.Fatalf("re-enabled model on b was not wrapped with active credential quota: %+v", stB)
+		}
+	})
+}

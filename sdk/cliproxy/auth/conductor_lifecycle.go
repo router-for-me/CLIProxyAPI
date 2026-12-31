@@ -1133,11 +1133,30 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			cooldownStateChanged = true
 		}
 	}
+	modelReenabled := hasReenabledModelState(existingBeforeSave, auth) || hasReenabledModelState(existing, auth)
+	if !auth.Disabled && auth.Status != StatusDisabled && modelReenabled && hasUnwrappedActiveCredentialModelState(auth, now) {
+		propagateCredentialQuotaToModelStatesLocked(auth, nil, auth.Quota.NextRecoverAt, auth.Quota.BackoffLevel, auth.Quota.cooldownSignals, true, auth.Quota.NextRecoverAt, now)
+		wrapSeq := authQuotaWatermarkSeq(auth)
+		for _, state := range auth.ModelStates {
+			if state == nil || state.Status == StatusDisabled {
+				continue
+			}
+			if wrapSeq > state.cooldownRecordedSeq {
+				state.cooldownRecordedSeq = wrapSeq
+			}
+			if wrapSeq > state.credentialQuotaWrapSeq {
+				state.credentialQuotaWrapSeq = wrapSeq
+			}
+		}
+		updateAggregatedAvailability(auth, now)
+		cooldownStateChanged = true
+	}
 	if !auth.Disabled && auth.Status != StatusDisabled && AccountGroupKey(auth) != "" &&
 		(AccountGroupKey(auth) != AccountGroupKey(existingBeforeSave) ||
 			existingBeforeSave.Disabled ||
 			existingBeforeSave.Status == StatusDisabled ||
 			hasUnauthorizedAuthFailure(existingBeforeSave) ||
+			modelReenabled ||
 			(m.cooldownDisabledForAuth(existingBeforeSave) && !m.cooldownDisabledForAuth(auth))) {
 		if m.inheritAccountGroupCooldownsLocked(auth, now) {
 			cooldownStateChanged = true

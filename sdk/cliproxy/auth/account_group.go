@@ -70,6 +70,36 @@ func hasNewlyDisabledModelState(before, after *Auth) bool {
 	return false
 }
 
+func hasReenabledModelState(before, after *Auth) bool {
+	if before == nil || after == nil || len(before.ModelStates) == 0 {
+		return false
+	}
+	for modelKey, prev := range before.ModelStates {
+		if modelKey == "" || prev == nil || prev.Status != StatusDisabled {
+			continue
+		}
+		if curr := existingModelState(after, modelKey); curr == nil || curr.Status != StatusDisabled {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnwrappedActiveCredentialModelState(auth *Auth, now time.Time) bool {
+	if auth == nil || !(auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) {
+		return false
+	}
+	for _, state := range auth.ModelStates {
+		if state == nil || state.Status == StatusDisabled {
+			continue
+		}
+		if !state.credentialQuotaPropagated || !state.Quota.Exceeded || state.Quota.Reason != "credential_quota" || state.Quota.NextRecoverAt.Before(auth.Quota.NextRecoverAt) {
+			return true
+		}
+	}
+	return false
+}
+
 // AccountLoginBefore reports whether login a ranks before login b within an account group. Logins with a recorded login time rank first, earliest first; logins without one rank after them by auth ID, which is also the tie-break. The ID is used rather than CreatedAt because file-backed stores derive CreatedAt from the file modification time, which every token refresh rewrites, so it would reorder the group on each refresh.
 func AccountLoginBefore(a, b *Auth) bool {
 	aTime, aOK := AuthLoginTime(a)
@@ -2004,7 +2034,7 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 			promoteExpiredAuthCooldownWatermarks(sibling, now)
 		}
 	}
-	if prevActive && !cooldown.NextRecoverAt.After(prevRecoverAt) {
+	if prevActive && !cooldown.NextRecoverAt.After(prevRecoverAt) && !hasUnwrappedActiveCredentialModelState(sibling, now) {
 		changed := false
 		if seq > sibling.cooldownRecordedSeq {
 			sibling.cooldownRecordedSeq = seq
