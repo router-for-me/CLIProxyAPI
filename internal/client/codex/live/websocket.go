@@ -236,7 +236,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 		}
 	}
 
-	if errRelay := livews.Relay(downstream, upstream, nil); errRelay != nil && !livews.IsNormalClose(errRelay) {
+	if errRelay := livews.Relay(downstream, upstream, nil, nil); errRelay != nil && !livews.IsNormalClose(errRelay) {
 		helps.RecordAPIWebsocketError(ctx, h.currentConfig(), "relay", errRelay)
 		log.WithError(errRelay).Debug("codex realtime direct websocket relay closed")
 	}

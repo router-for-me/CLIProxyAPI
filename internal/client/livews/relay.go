@@ -57,11 +57,11 @@ func NewDialer(cfg *config.Config, selected *auth.Auth) *websocket.Dialer {
 }
 
 // Relay forwards messages in both directions until either peer closes.
-// observe receives complete upstream messages before they are forwarded.
-func Relay(downstream, upstream *websocket.Conn, observe func([]byte)) error {
+// Each observer, if set, receives complete messages from its side before they are forwarded.
+func Relay(downstream, upstream *websocket.Conn, observeDownstream, observeUpstream func([]byte)) error {
 	results := make(chan error, 2)
-	go func() { results <- copyWebsocket(upstream, downstream, nil) }()
-	go func() { results <- copyWebsocket(downstream, upstream, observe) }()
+	go func() { results <- copyWebsocket(upstream, downstream, observeDownstream) }()
+	go func() { results <- copyWebsocket(downstream, upstream, observeUpstream) }()
 
 	firstErr := <-results
 	closeCode, closeReason := websocketCloseDetails(firstErr)

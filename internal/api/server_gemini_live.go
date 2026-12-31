@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -14,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -71,7 +75,12 @@ func (s *Server) handleGeminiLive(c *gin.Context) {
 		return
 	}
 	logging.SetGinCPATraceID(c, selected.EnsureIndex())
-	upstreamModel := strings.TrimPrefix(manager.ResolveExecutionModel(selected, requested), "models/")
+	executionModel := strings.TrimPrefix(manager.ResolveExecutionModel(selected, requested), "models/")
+	upstreamModel := thinking.ParseSuffix(executionModel).ModelName
+	if errThinking := applyGeminiLiveThinking(ctx, doc, executionModel); errThinking != nil {
+		closeGeminiLive(downstream, http.StatusBadRequest, "Invalid thinking configuration")
+		return
+	}
 	if errSet := doc.Set("setup.model", "models/"+upstreamModel); errSet != nil {
 		closeGeminiLive(downstream, http.StatusBadRequest, "Invalid setup.model")
 		return
@@ -101,9 +110,18 @@ func (s *Server) handleGeminiLive(c *gin.Context) {
 	})
 	executionSeq := manager.NextExecutionSeq()
 	upstream, resp, errDial := livews.NewDialer(cfg, selected).DialContext(ctx, target, req.Header)
+	var rejection []byte
 	if resp != nil {
 		helps.RecordAPIWebsocketHandshake(ctx, cfg, resp.StatusCode, resp.Header)
 		if resp.Body != nil {
+			if errDial != nil {
+				// The dialer has already buffered and bounded a rejected handshake body.
+				var errBody error
+				if rejection, errBody = io.ReadAll(resp.Body); errBody != nil {
+					log.WithError(errBody).Debug("gemini live: read rejected handshake")
+				}
+				helps.AppendAPIWebsocketResponse(ctx, cfg, rejection)
+			}
 			if errClose := resp.Body.Close(); errClose != nil {
 				log.WithError(errClose).Debug("gemini live: close handshake response")
 			}
@@ -123,9 +141,13 @@ func (s *Server) handleGeminiLive(c *gin.Context) {
 		}
 		if resp != nil {
 			status = resp.StatusCode
-			result.RetryAfter = helps.ParseGoogleRetryAfter(status, resp.Header, nil, time.Now())
+			result.RetryAfter = helps.ParseGoogleRetryAfter(status, resp.Header, rejection, time.Now())
 		}
 		result.Error = &auth.Error{HTTPStatus: status, Message: "Gemini Live handshake failed"}
+		if resp == nil {
+			// Transport failures say nothing about the credential and must not cool it down.
+			result.Error.Code = auth.UsageFailureFromError("gemini", errDial, nil).Code
+		}
 		manager.MarkResult(ctx, result)
 		helps.RecordAPIWebsocketError(ctx, cfg, "dial", errDial)
 		closeGeminiLive(downstream, status, result.Error.Message)
@@ -141,15 +163,76 @@ func (s *Server) handleGeminiLive(c *gin.Context) {
 	selectionID, _ := opts.Metadata[coreexecutor.SelectionIDMetadataKey].(string)
 	ctx = usage.WithSelectionID(usage.WithRequestedModelAlias(ctx, requested), selectionID)
 	ctx = usage.WithStream(ctx, true)
-	errRelay := livews.Relay(downstream, upstream, func(message []byte) {
-		if detail, ok := helps.ParseGeminiStreamUsage(message); ok {
-			// A reporter publishes once. Each Live turn has its own usage record.
-			helps.NewUsageReporter(ctx, "gemini", upstreamModel, selected).Publish(ctx, detail)
-		}
+	turns := &geminiLiveTurns{newReporter: func() *helps.UsageReporter {
+		return helps.NewUsageReporter(ctx, "gemini", upstreamModel, selected)
+	}}
+	errRelay := livews.Relay(downstream, upstream, func([]byte) { turns.begin() }, func(message []byte) {
+		turns.observe(ctx, message)
 	})
 	if !livews.IsNormalClose(errRelay) {
 		helps.RecordAPIWebsocketError(ctx, cfg, "relay", errRelay)
 	}
+}
+
+// geminiLiveTurns gives each Live turn its own reporter, because a reporter publishes once.
+// A turn runs from the first client message after the previous usage record to its own usage record.
+type geminiLiveTurns struct {
+	newReporter func() *helps.UsageReporter
+	mu          sync.Mutex
+	current     *helps.UsageReporter
+}
+
+func (t *geminiLiveTurns) begin() *helps.UsageReporter {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.current == nil {
+		t.current = t.newReporter()
+		t.current.StartResponseTTFT()
+	}
+	return t.current
+}
+
+func (t *geminiLiveTurns) observe(ctx context.Context, message []byte) {
+	t.mu.Lock()
+	reporter := t.current
+	t.mu.Unlock()
+	if reporter != nil && !reporter.IsTTFTSet() {
+		reporter.ObserveTokenEvent(isGeminiLiveOutput(message))
+	}
+	detail, ok := helps.ParseGeminiStreamUsage(message)
+	if !ok {
+		return
+	}
+	if reporter == nil {
+		reporter = t.begin()
+	}
+	t.mu.Lock()
+	t.current = nil
+	t.mu.Unlock()
+	reporter.Publish(ctx, detail)
+}
+
+func isGeminiLiveOutput(message []byte) bool {
+	for _, path := range []string{"serverContent.modelTurn", "server_content.model_turn", "toolCall", "tool_call"} {
+		if ojson.GetBytes(message, path).Exists() {
+			return true
+		}
+	}
+	return false
+}
+
+// applyGeminiLiveThinking runs the shared Gemini thinking pipeline on the setup object,
+// which holds generationConfig where a generateContent request has it at the root.
+func applyGeminiLiveThinking(ctx context.Context, doc *ojson.Doc, model string) error {
+	original := []byte(doc.Get("setup").Raw)
+	setup := ojson.NewDoc(bytes.Clone(original))
+	if err := thinking.ApplyThinkingDocContext(ctx, setup, model, "gemini", "gemini", "gemini"); err != nil {
+		return err
+	}
+	if updated := setup.Bytes(); !bytes.Equal(updated, original) {
+		return doc.SetRaw("setup", string(updated))
+	}
+	return nil
 }
 
 func closeGeminiLive(conn *websocket.Conn, status int, reason string) {

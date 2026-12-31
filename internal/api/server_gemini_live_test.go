@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -161,6 +162,8 @@ func TestGeminiLiveRelay(t *testing.T) {
 				`{"usage_metadata":{"prompt_token_count":13,"response_token_count":2,"response_tokens_details":[{"modality":"TEXT","token_count":2}]}}`,
 			} {
 				relay(client, upstream, tc.kind, `{"realtimeInput":{"text":"OK"}}`)
+				const thinkingTime = 20 * time.Millisecond
+				time.Sleep(thinkingTime) // the upstream takes at least this long to answer
 				relay(upstream, client, websocket.BinaryMessage, `{"serverContent":{"modelTurn":{"parts":[{"text":"OK"}]}}}`)
 				relay(upstream, client, websocket.BinaryMessage, turn)
 				select {
@@ -168,6 +171,9 @@ func TestGeminiLiveRelay(t *testing.T) {
 					if !r.Stream || r.Provider != "gemini" || r.Alias != picks[0].Model ||
 						r.SelectionID == "" || r.SelectionID != picks[0].Options.Metadata["selection_id"] {
 						t.Fatal("usage lost scheduler attribution")
+					}
+					if r.TTFT < thinkingTime || r.Latency < r.TTFT {
+						t.Fatalf("turn %d: latency %v, TTFT %v, want at least %v", i, r.Latency, r.TTFT, thinkingTime)
 					}
 					d := r.Detail
 					if i == 0 && (d.InputTokens != 2071 || d.OutputTokens != 84 || d.ReasoningTokens != 20 || d.TotalTokens != 2175 ||
@@ -221,5 +227,94 @@ func TestGeminiLiveErrors(t *testing.T) {
 	cred, _ := s.handlers.AuthManager.GetByID("live-primary")
 	if state := cred.ModelStates["gemini-4-live"]; state == nil || !state.Unavailable || !state.Quota.Exceeded {
 		t.Fatal("upstream 429 did not cool down the selected model")
+	}
+}
+
+func setupLive(t *testing.T, url, setup string) *websocket.Conn {
+	t.Helper()
+	client := dialLive(t, url+liveBeta)
+	if err := client.WriteMessage(websocket.TextMessage, []byte(setup)); err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func TestGeminiLiveThinkingSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		override map[string]any
+		want     int64
+	}{
+		{"suffix overrides setup", nil, 8192},
+		{"payload rule stays final", map[string]any{"setup.generationConfig.thinkingConfig.thinkingBudget": 64}, 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			if tc.override != nil {
+				cfg.Payload.Override = []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-4-live", Protocol: "gemini"}}, Params: tc.override,
+				}}
+			}
+			setups := make(chan []byte, 1)
+			_, url := newLiveServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var upgrader websocket.Upgrader
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_, data, err := conn.ReadMessage()
+				if err != nil {
+					t.Error(err)
+				}
+				setups <- data
+			}), cfg)
+			setupLive(t, url, `{"setup":{"model":"models/voice(8192)","generationConfig":{"responseModalities":["AUDIO"],"thinkingConfig":{"thinkingBudget":1}}}}`)
+			select {
+			case data := <-setups:
+				model := ojson.GetBytes(data, "setup.model").String()
+				budget := ojson.GetBytes(data, "setup.generationConfig.thinkingConfig.thinkingBudget").Int()
+				if model != "models/gemini-4-live" || budget != tc.want || !ojson.GetBytes(data, "setup.generationConfig.responseModalities").Exists() {
+					t.Fatalf("upstream setup = %s, want budget %d", data, tc.want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no upstream setup")
+			}
+		})
+	}
+}
+
+func TestGeminiLiveRetryDelayFromBody(t *testing.T) {
+	s, url := newLiveServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"600s"}]}}`))
+	}), &config.Config{})
+	before := time.Now()
+	if _, _, err := setupLive(t, url, `{"setup":{"model":"voice"}}`).ReadMessage(); !websocket.IsCloseError(err, websocket.CloseTryAgainLater) {
+		t.Fatalf("close = %v", err)
+	}
+	cred, _ := s.handlers.AuthManager.GetByID("live-primary")
+	state := cred.ModelStates["gemini-4-live"]
+	if state == nil || state.NextRetryAfter.Before(before.Add(590*time.Second)) {
+		t.Fatalf("model state = %+v, want a 600s cooldown", state)
+	}
+}
+
+func TestGeminiLiveTransportFailureKeepsCredential(t *testing.T) {
+	s, url := newLiveServer(t, http.NotFoundHandler(), &config.Config{})
+	manager := s.handlers.AuthManager
+	cred, _ := manager.GetByID("live-primary")
+	cred.ProxyURL = "http://127.0.0.1:1"
+	if _, err := manager.Update(t.Context(), cred); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := setupLive(t, url, `{"setup":{"model":"voice"}}`).ReadMessage(); !websocket.IsCloseError(err, websocket.CloseInternalServerErr) {
+		t.Fatalf("close = %v", err)
+	}
+	cred, _ = manager.GetByID("live-primary")
+	if state := cred.ModelStates["gemini-4-live"]; cred.Unavailable || state != nil && state.Unavailable {
+		t.Fatalf("refused connection cooled down a healthy credential: %+v", state)
 	}
 }

@@ -496,7 +496,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 	}
 	consumeSession = true
 
-	if errRelay := livews.Relay(downstream, upstream, nil); errRelay != nil && !livews.IsNormalClose(errRelay) {
+	if errRelay := livews.Relay(downstream, upstream, nil, nil); errRelay != nil && !livews.IsNormalClose(errRelay) {
 		helps.RecordAPIWebsocketError(ctx, runtimeConfig, "relay", errRelay)
 		log.WithError(errRelay).Debug("codex live sideband relay closed")
 	}
