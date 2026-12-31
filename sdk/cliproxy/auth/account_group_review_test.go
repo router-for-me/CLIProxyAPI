@@ -33,6 +33,26 @@ func reviewQuotaExceeded(auth *Auth, model string, credentialScope bool) bool {
 	return state != nil && state.Quota.Exceeded
 }
 
+func TestAccountGroupDisabledModelQuotaStillSupersedesRelease(t *testing.T) {
+	const model = "claude-review-disabled-model"
+	now := time.Now()
+	a, b := reviewQuotaPair(now.Add(-time.Hour))
+	c, _ := reviewQuotaPair(now)
+	c.Metadata = a.Clone().Metadata
+
+	for auth, seq := range map[*Auth]uint64{c: 1, b: 3} {
+		failure := reviewQuotaFailure(auth.ID, model, false)
+		failure.ExecutionSeq = seq
+		ApplyCredentialResult(auth, failure, now, CredentialResultPolicy{})
+	}
+	existingModelState(b, model).Status = StatusDisabled
+
+	changed := ApplyAccountGroupQuotaRelease(a, []*Auth{b, c}, model, false, 2, time.Time{}, time.Time{}, now.Add(time.Second), CredentialResultPolicy{})
+	if len(changed) != 0 || !reviewQuotaExceeded(c, model, false) {
+		t.Fatalf("delayed release cleared the copy of an older quota despite a newer one on a disabled model: changed=%v c=%+v", changed, existingModelState(c, model))
+	}
+}
+
 func TestAccountGroupNewQuotaWindowDropsOldObservationTime(t *testing.T) {
 	const model = "claude-review-window"
 	for name, credentialScope := range map[string]bool{"credential": true, "model": false} {

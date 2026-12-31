@@ -1534,9 +1534,8 @@ func accountGroupQuotaSupersedesRelease(group string, reporter *Auth, peers []*A
 		}
 	}
 	for _, member := range allMembers {
-		if isAuthDisabled(member) ||
-			hasUnauthorizedAuthFailure(member) ||
-			(!credentialScope && isModelStateDisabled(member, modelKey)) {
+		// A disabled model is not schedulable, but the quota observed on it is still evidence about the shared quota.
+		if isAuthDisabled(member) || hasUnauthorizedAuthFailure(member) {
 			continue
 		}
 		_, _, _, memberSeq, memberObs, ok := extractReporterQuotaCooldown(member, modelKey, credentialScope, now)
