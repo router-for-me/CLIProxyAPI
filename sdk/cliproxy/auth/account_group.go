@@ -2555,20 +2555,31 @@ func resetSiblingQuotaWithGuard(sibling *Auth, models []string, resetSeq uint64,
 	return changed
 }
 
-// ResetAccountGroupCredentialQuota clears quota on target and every eligible same-group peer without requiring a Manager. Independent per-login failures are preserved, and disabled or terminally unauthorized peers are untouched.
-func ResetAccountGroupCredentialQuota(target *Auth, peers []*Auth, models []string, now time.Time) (CredentialQuotaReset, []*Auth) {
+// ResetAccountGroupCredentialQuota clears quota on target and every eligible same-group peer without requiring a Manager. When resetSeq is non-zero, it also stamps the sequence reset fence on target and every eligible peer so pre-reset quota failures at or below resetSeq cannot re-cool the account. Independent per-login failures are preserved, and disabled or terminally unauthorized peers are untouched.
+func ResetAccountGroupCredentialQuota(target *Auth, peers []*Auth, models []string, resetSeq uint64, now time.Time) (CredentialQuotaReset, []*Auth) {
 	reset := ResetCredentialQuota(target, models, now)
 	if target == nil || now.IsZero() {
 		return reset, nil
 	}
 	targetFenceChanged := false
 	if len(models) == 0 {
+		if resetSeq > target.quotaResetSeq {
+			target.quotaResetSeq = resetSeq
+			targetFenceChanged = true
+		}
 		if now.After(target.QuotaResetAt) {
 			target.QuotaResetAt = now
 			targetFenceChanged = true
 		}
 		for _, state := range target.ModelStates {
-			if state != nil && now.After(state.QuotaResetFenceAt) {
+			if state == nil {
+				continue
+			}
+			if resetSeq > state.quotaResetSeq {
+				state.quotaResetSeq = resetSeq
+				targetFenceChanged = true
+			}
+			if now.After(state.QuotaResetFenceAt) {
 				state.QuotaResetFenceAt = now
 				targetFenceChanged = true
 			}
@@ -2581,6 +2592,10 @@ func ResetAccountGroupCredentialQuota(target *Auth, peers []*Auth, models []stri
 			for _, key := range resetKeys {
 				if state := target.ModelStates[key]; state != nil {
 					hasExisting = true
+					if resetSeq > state.quotaResetSeq {
+						state.quotaResetSeq = resetSeq
+						targetFenceChanged = true
+					}
 					if now.After(state.QuotaResetFenceAt) {
 						state.QuotaResetFenceAt = now
 						targetFenceChanged = true
@@ -2594,6 +2609,9 @@ func ResetAccountGroupCredentialQuota(target *Auth, peers []*Auth, models []stri
 				state := ensureModelState(target, keys.Canonical)
 				if state != nil {
 					state.Status = StatusActive
+					if resetSeq > state.quotaResetSeq {
+						state.quotaResetSeq = resetSeq
+					}
 					state.QuotaResetFenceAt = now
 					if wrappedCred {
 						wrapFreshModelStateWithActiveCredentialQuota(target, state, now)
@@ -2616,7 +2634,7 @@ func ResetAccountGroupCredentialQuota(target *Auth, peers []*Auth, models []stri
 			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
 			continue
 		}
-		if resetSiblingQuota(peer, models, 0, now) {
+		if resetSiblingQuota(peer, models, resetSeq, now) {
 			peer.UpdatedAt = now
 			changedPeers = append(changedPeers, peer)
 		}

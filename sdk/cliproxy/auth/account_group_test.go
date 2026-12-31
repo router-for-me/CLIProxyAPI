@@ -12930,7 +12930,7 @@ func TestAccountGroupResetQuotaReleasesSiblingCopies(t *testing.T) {
 		unauth.Quota = QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: base.Add(retryHour)}
 
 		peers := []*Auth{b, disabled, unauth, other}
-		reset1, changed1 := ResetAccountGroupCredentialQuota(a, peers, []string{model1}, base.Add(time.Second))
+		reset1, changed1 := ResetAccountGroupCredentialQuota(a, peers, []string{model1}, 0, base.Add(time.Second))
 		if len(reset1.Models) != 1 || len(changed1) != 1 || changed1[0] != b {
 			t.Fatalf("named ResetAccountGroupCredentialQuota = (%+v, %v), want model1 and [b]", reset1, changed1)
 		}
@@ -12947,7 +12947,7 @@ func TestAccountGroupResetQuotaReleasesSiblingCopies(t *testing.T) {
 			t.Fatalf("named reset touched disabled or unauthorized peer: dis=%+v unauth=%+v", disabled.Quota, unauth.Quota)
 		}
 
-		resetAll, changedAll := ResetAccountGroupCredentialQuota(a, peers, nil, base.Add(2*time.Second))
+		resetAll, changedAll := ResetAccountGroupCredentialQuota(a, peers, nil, 0, base.Add(2*time.Second))
 		if len(resetAll.Models) == 0 || len(changedAll) != 1 || changedAll[0] != b {
 			t.Fatalf("full ResetAccountGroupCredentialQuota = (%+v, %v), want model2 cleared and [b]", resetAll, changedAll)
 		}
@@ -12981,7 +12981,7 @@ func TestAccountGroupResetQuotaReportsFenceOnlyPeerMutations(t *testing.T) {
 			key: {Status: StatusActive},
 		}
 
-		_, changed := ResetAccountGroupCredentialQuota(target, []*Auth{healthyNoModels, healthyWithModel}, nil, t2)
+		_, changed := ResetAccountGroupCredentialQuota(target, []*Auth{healthyNoModels, healthyWithModel}, nil, 0, t2)
 		if len(changed) != 2 {
 			t.Fatalf("ResetAccountGroupCredentialQuota changedPeers = %d, want 2", len(changed))
 		}
@@ -12999,7 +12999,7 @@ func TestAccountGroupResetQuotaReportsFenceOnlyPeerMutations(t *testing.T) {
 		}
 
 		// Repeating the reset at the same timestamp must be an idempotent no-op.
-		_, changedAgain := ResetAccountGroupCredentialQuota(target, []*Auth{healthyNoModels, healthyWithModel}, nil, t2)
+		_, changedAgain := ResetAccountGroupCredentialQuota(target, []*Auth{healthyNoModels, healthyWithModel}, nil, 0, t2)
 		if len(changedAgain) != 0 {
 			t.Fatalf("idempotent ResetAccountGroupCredentialQuota changedPeers = %d, want 0", len(changedAgain))
 		}
@@ -13063,7 +13063,7 @@ func TestAccountGroupResetQuotaReportsFenceOnlyPeerMutations(t *testing.T) {
 			},
 		}
 
-		_, changed := ResetAccountGroupCredentialQuota(target, []*Auth{peer}, nil, t2)
+		_, changed := ResetAccountGroupCredentialQuota(target, []*Auth{peer}, nil, 0, t2)
 		if len(changed) != 1 || changed[0] != peer {
 			t.Fatalf("selective ResetAccountGroupCredentialQuota changedPeers = %v, want [peer]", changed)
 		}
@@ -13112,7 +13112,7 @@ func TestAccountGroupResetQuotaReportsFenceOnlyPeerMutations(t *testing.T) {
 		}
 
 		peers := []*Auth{healthyExisting, healthyMissing, wrappedNoShadow}
-		_, changed := ResetAccountGroupCredentialQuota(target, peers, []string{model}, t2)
+		_, changed := ResetAccountGroupCredentialQuota(target, peers, []string{model}, 0, t2)
 		if len(changed) != 3 {
 			t.Fatalf("named ResetAccountGroupCredentialQuota changedPeers = %d, want 3", len(changed))
 		}
@@ -13129,7 +13129,7 @@ func TestAccountGroupResetQuotaReportsFenceOnlyPeerMutations(t *testing.T) {
 			t.Fatalf("named model reset cleared newer credential_quota wrapper: %+v", wrappedNoShadow.Quota)
 		}
 
-		_, changedAgain := ResetAccountGroupCredentialQuota(target, peers, []string{model}, t2)
+		_, changedAgain := ResetAccountGroupCredentialQuota(target, peers, []string{model}, 0, t2)
 		if len(changedAgain) != 0 {
 			t.Fatalf("idempotent named ResetAccountGroupCredentialQuota changedPeers = %d, want 0", len(changedAgain))
 		}
@@ -13573,7 +13573,7 @@ func TestAccountGroupResetQuotaWrapperPreservesExecutionClock(t *testing.T) {
 			localA := makeLocal403(a)
 			localB := makeLocal403(b)
 
-			ResetAccountGroupCredentialQuota(a, []*Auth{b}, []string{model}, t2)
+			ResetAccountGroupCredentialQuota(a, []*Auth{b}, []string{model}, 0, t2)
 
 			for label, auth := range map[string]*Auth{"target": a, "peer": b} {
 				st := existingModelState(auth, key)
@@ -13607,7 +13607,7 @@ func TestAccountGroupResetQuotaWrapperPreservesExecutionClock(t *testing.T) {
 				}
 			}
 
-			ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, t3)
+			ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, 0, t3)
 			for label, auth := range map[string]*Auth{"target": a, "peer": b} {
 				st := existingModelState(auth, key)
 				if st == nil || !st.Unavailable || st.LastError == nil || st.LastError.HTTPStatus != http.StatusForbidden {
@@ -13968,7 +13968,7 @@ func TestAccountGroupDisabledModelDoesNotResurrectExpiredNonQuotaFailure(t *test
 		}
 
 		resetAt := base.Add(40 * time.Minute)
-		ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, resetAt)
+		ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, 0, resetAt)
 		stB := existingModelState(b, modelKey)
 		if stB == nil || stB.Status != StatusDisabled || stB.Unavailable || !stB.NextRetryAfter.IsZero() || stB.LastError != nil {
 			t.Fatalf("standalone reset resurrected expired 503 on disabled model: %+v", stB)
@@ -14229,6 +14229,238 @@ func TestAccountGroupCredentialWrapReleaseDoesNotFenceIndependentModelQuota(t *t
 		}
 		if stC := existingModelState(mustAccountGroupAuth(t, mgr, c.ID), modelKey); stC == nil || !stC.Quota.Exceeded || stC.Quota.Reason != "quota" {
 			t.Fatalf("newly registered c did not inherit seq1 model quota after wrap expiry: %+v", stC)
+		}
+	})
+}
+
+func TestAccountGroupStandaloneResetAcceptsSequenceWatermark(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 18, 0, 0, 0, time.UTC)
+	t1 := base.Add(time.Second)
+	t2 := base.Add(2 * time.Second)
+	t3 := base.Add(3 * time.Second)
+	retryHour := time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	policy := CredentialResultPolicy{}
+
+	t.Run("full reset fences pre-reset sequence-only failures on target, peers, and new logins", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-sa-seq-reset-full-" + uuid.NewString()
+
+		a := claudeLoginAuth("sa-seq-full-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("sa-seq-full-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		c := claudeLoginAuth("sa-seq-full-c-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    1,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t1, policy)
+		if !a.Quota.Exceeded || !b.Quota.Exceeded {
+			t.Fatalf("expected seq 1 quota to cool both a and b: a=%+v b=%+v", a.Quota, b.Quota)
+		}
+
+		_, changed := ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, 2, t2)
+		if len(changed) != 1 || changed[0] != b {
+			t.Fatalf("full reset changedPeers = %v, want [b]", changed)
+		}
+		if a.quotaResetSeq != 2 || b.quotaResetSeq != 2 {
+			t.Fatalf("quotaResetSeq a=%d b=%d, want 2 on both", a.quotaResetSeq, b.quotaResetSeq)
+		}
+		if a.Quota.Exceeded || a.Unavailable || b.Quota.Exceeded || b.Unavailable {
+			t.Fatalf("expected a and b active after full reset: a=%+v b=%+v", a.Quota, b.Quota)
+		}
+
+		_, changedAgain := ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, 2, t2)
+		if len(changedAgain) != 0 {
+			t.Fatalf("idempotent full reset changedPeers = %d, want 0", len(changedAgain))
+		}
+
+		seq2Result := func(authID string) Result {
+			return Result{
+				AuthID:          authID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    2,
+				Success:         false,
+				CredentialScope: true,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}
+		}
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, seq2Result(a.ID), t3, policy)
+		if a.Quota.Exceeded || a.Unavailable || b.Quota.Exceeded || b.Unavailable {
+			t.Fatalf("seq 2 failure re-cooled a or b with peer slice: a=%+v b=%+v", a.Quota, b.Quota)
+		}
+
+		ApplyCredentialResultToAccountGroup(a, nil, seq2Result(a.ID), t3, policy)
+		if a.Quota.Exceeded || a.Unavailable {
+			t.Fatalf("seq 2 failure re-cooled target a without peers: %+v", a.Quota)
+		}
+
+		ApplyCredentialResultToAccountGroup(b, nil, seq2Result(b.ID), t3, policy)
+		if b.Quota.Exceeded || b.Unavailable {
+			t.Fatalf("seq 2 failure re-cooled peer b without peers: %+v", b.Quota)
+		}
+
+		ApplyCredentialResultToAccountGroup(c, []*Auth{a, b}, seq2Result(c.ID), t3, policy)
+		if c.Quota.Exceeded || c.Unavailable || a.Quota.Exceeded || b.Quota.Exceeded {
+			t.Fatalf("seq 2 failure on new peer c was not fenced: c=%+v a=%+v b=%+v", c.Quota, a.Quota, b.Quota)
+		}
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    3,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t3, policy)
+		if !a.Quota.Exceeded || !b.Quota.Exceeded || a.quotaRecordedSeq != 3 || b.quotaRecordedSeq != 3 {
+			t.Fatalf("expected seq 3 quota to cool both a and b: a=(%+v,seq=%d) b=(%+v,seq=%d)", a.Quota, a.quotaRecordedSeq, b.Quota, b.quotaRecordedSeq)
+		}
+
+		ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, 2, t2)
+		if !b.Quota.Exceeded || b.quotaRecordedSeq != 3 {
+			t.Fatalf("delayed seq 2 reset cleared newer seq 3 quota on b: quota=%+v seq=%d", b.Quota, b.quotaRecordedSeq)
+		}
+	})
+
+	t.Run("named model reset fences only targeted models and reports sequence-only fence advances", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model1 := "claude-sa-seq-reset-m1-" + uuid.NewString()
+		model2 := "claude-sa-seq-reset-m2-" + uuid.NewString()
+		modelMissing := "claude-sa-seq-reset-miss-" + uuid.NewString()
+		key1 := canonicalModelKey(model1)
+		key2 := canonicalModelKey(model2)
+		keyMissing := canonicalModelKey(modelMissing)
+
+		a := claudeLoginAuth("sa-seq-named-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("sa-seq-named-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		c := claudeLoginAuth("sa-seq-named-c-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model1,
+			ExecutionSeq:    1,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t1, policy)
+
+		_, changed := ResetAccountGroupCredentialQuota(a, []*Auth{b}, []string{model1}, 2, t2)
+		if len(changed) != 1 || changed[0] != b {
+			t.Fatalf("named reset changedPeers = %v, want [b]", changed)
+		}
+		if a.quotaResetSeq != 0 || b.quotaResetSeq != 0 {
+			t.Fatalf("named reset unexpectedly advanced auth quotaResetSeq: a=%d b=%d", a.quotaResetSeq, b.quotaResetSeq)
+		}
+		stA1 := existingModelState(a, key1)
+		stB1 := existingModelState(b, key1)
+		if stA1 == nil || stA1.quotaResetSeq != 2 || stA1.Quota.Exceeded || stA1.Unavailable {
+			t.Fatalf("unexpected target model1 state after named reset: %+v", stA1)
+		}
+		if stB1 == nil || stB1.quotaResetSeq != 2 || stB1.Quota.Exceeded || stB1.Unavailable {
+			t.Fatalf("unexpected peer model1 state after named reset: %+v", stB1)
+		}
+
+		_, changedMissing := ResetAccountGroupCredentialQuota(a, []*Auth{b}, []string{modelMissing}, 2, t2)
+		if len(changedMissing) != 1 || changedMissing[0] != b {
+			t.Fatalf("missing named reset changedPeers = %v, want [b]", changedMissing)
+		}
+		stAM := existingModelState(a, keyMissing)
+		stBM := existingModelState(b, keyMissing)
+		if stAM == nil || stAM.quotaResetSeq != 2 || !stAM.QuotaResetFenceAt.Equal(t2) || !stAM.UpdatedAt.IsZero() {
+			t.Fatalf("unexpected target missing model state after named reset: %+v", stAM)
+		}
+		if stBM == nil || stBM.quotaResetSeq != 2 || !stBM.QuotaResetFenceAt.Equal(t2) || !stBM.UpdatedAt.IsZero() {
+			t.Fatalf("unexpected peer missing model state after named reset: %+v", stBM)
+		}
+
+		seq2ModelResult := func(authID, model string) Result {
+			return Result{
+				AuthID:          authID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    2,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}
+		}
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, seq2ModelResult(a.ID, model1), t3, policy)
+		ApplyCredentialResultToAccountGroup(a, nil, seq2ModelResult(a.ID, model1), t3, policy)
+		ApplyCredentialResultToAccountGroup(b, nil, seq2ModelResult(b.ID, model1), t3, policy)
+		ApplyCredentialResultToAccountGroup(c, []*Auth{a, b}, seq2ModelResult(c.ID, model1), t3, policy)
+		for label, auth := range map[string]*Auth{"a": a, "b": b, "c": c} {
+			if st := existingModelState(auth, key1); st != nil && (st.Quota.Exceeded || st.Unavailable) {
+				t.Fatalf("seq 2 model1 failure re-cooled %s: %+v", label, st)
+			}
+		}
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, seq2ModelResult(a.ID, modelMissing), t3, policy)
+		for label, auth := range map[string]*Auth{"a": a, "b": b} {
+			if st := existingModelState(auth, keyMissing); st != nil && (st.Quota.Exceeded || st.Unavailable) {
+				t.Fatalf("seq 2 modelMissing failure re-cooled %s: %+v", label, st)
+			}
+		}
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, seq2ModelResult(a.ID, model2), t3, policy)
+		for label, auth := range map[string]*Auth{"a": a, "b": b} {
+			if st := existingModelState(auth, key2); st == nil || !st.Quota.Exceeded {
+				t.Fatalf("expected unrelated model2 seq 2 failure to cool %s: %+v", label, st)
+			}
+		}
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model1,
+			ExecutionSeq:    3,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t3, policy)
+		for label, auth := range map[string]*Auth{"a": a, "b": b} {
+			if st := existingModelState(auth, key1); st == nil || !st.Quota.Exceeded {
+				t.Fatalf("expected model1 seq 3 failure to cool %s: %+v", label, st)
+			}
+		}
+
+		h1 := claudeLoginAuth("sa-seq-healthy-1-"+uuid.NewString(), accountA, base)
+		h2 := claudeLoginAuth("sa-seq-healthy-2-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		h1.QuotaResetAt = t2
+		h2.QuotaResetAt = t2
+		h1.ModelStates = map[string]*ModelState{key1: {Status: StatusActive, QuotaResetFenceAt: t2}}
+		h2.ModelStates = map[string]*ModelState{key1: {Status: StatusActive, QuotaResetFenceAt: t2}}
+
+		_, changedFullSeq := ResetAccountGroupCredentialQuota(h1, []*Auth{h2}, nil, 4, t2)
+		if len(changedFullSeq) != 1 || changedFullSeq[0] != h2 || h1.quotaResetSeq != 4 || h2.quotaResetSeq != 4 {
+			t.Fatalf("sequence-only full reset = (changed=%v, h1=%d, h2=%d), want [h2] and 4", changedFullSeq, h1.quotaResetSeq, h2.quotaResetSeq)
+		}
+		if _, changedFullSeqAgain := ResetAccountGroupCredentialQuota(h1, []*Auth{h2}, nil, 4, t2); len(changedFullSeqAgain) != 0 {
+			t.Fatalf("idempotent sequence-only full reset changedPeers = %d, want 0", len(changedFullSeqAgain))
+		}
+
+		_, changedModelSeq := ResetAccountGroupCredentialQuota(h1, []*Auth{h2}, []string{model1}, 5, t2)
+		if len(changedModelSeq) != 1 || changedModelSeq[0] != h2 ||
+			h1.ModelStates[key1].quotaResetSeq != 5 || h2.ModelStates[key1].quotaResetSeq != 5 {
+			t.Fatalf("sequence-only model reset = (changed=%v, h1=%d, h2=%d), want [h2] and 5", changedModelSeq, h1.ModelStates[key1].quotaResetSeq, h2.ModelStates[key1].quotaResetSeq)
+		}
+		if _, changedModelSeqAgain := ResetAccountGroupCredentialQuota(h1, []*Auth{h2}, []string{model1}, 5, t2); len(changedModelSeqAgain) != 0 {
+			t.Fatalf("idempotent sequence-only model reset changedPeers = %d, want 0", len(changedModelSeqAgain))
 		}
 	})
 }
