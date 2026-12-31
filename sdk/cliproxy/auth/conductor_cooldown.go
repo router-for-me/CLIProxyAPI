@@ -2548,6 +2548,18 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					releasedModelQuota = true
 				}
 			}
+			if releasedCredentialQuota {
+				m.releaseAccountGroupQuotaLocked(accountGroupKey(auth), "", true, result.ExecutionSeq, recoverySeq, result.ObservedAt, result.StartedAt, now)
+			}
+			if releasedModelQuota && modelKey != "" {
+				m.releaseAccountGroupQuotaLocked(accountGroupKey(auth), modelKey, false, result.ExecutionSeq, recoverySeq, result.ObservedAt, result.StartedAt, now)
+			}
+		}
+		if !result.Success && isQuotaCooldownResultError(result.Error) && !policy.DisableCooling &&
+			!isAuthDisabled(auth) && !hasUnauthorizedAuthFailure(auth) && accountGroupKey(auth) != "" {
+			if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(auth, modelKey, result.CredentialScope, now); ok {
+				m.recordAccountGroupQuotaLocked(accountGroupKey(auth), modelKey, result.CredentialScope, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+			}
 		}
 		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)

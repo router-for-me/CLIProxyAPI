@@ -6378,3 +6378,171 @@ func TestAccountGroupCopiedQuotaDoesNotAdvanceNonQuotaExpiryFence(t *testing.T) 
 		}
 	})
 }
+
+func TestAccountGroupPreservesQuotaAcrossReporterRemoval(t *testing.T) {
+	retryLong := 5 * time.Minute
+
+	seedAcceptedQuota := func(t *testing.T, manager *Manager, authID, model string, credentialScope bool, quotaSeq uint64) *Auth {
+		t.Helper()
+		now := time.Now()
+		modelKey := canonicalModelKey(model)
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		a := manager.auths[authID]
+		applyCredentialResult(context.Background(), a, Result{
+			AuthID:          authID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    quotaSeq,
+			Success:         false,
+			CredentialScope: credentialScope,
+			RetryAfter:      &retryLong,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+		}, modelKey, now, nil, CredentialResultPolicy{}, false, func() uint64 { return quotaSeq })
+		if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(a, modelKey, credentialScope, now); ok {
+			manager.recordAccountGroupQuotaLocked(accountGroupKey(a), modelKey, credentialScope, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+		}
+		return a.Clone()
+	}
+
+	t.Run("credential quota propagates after reporter removal", func(t *testing.T) {
+		model := "claude-remove-cred-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		quotaSeq := manager.NextExecutionSeq()
+		staleA := seedAcceptedQuota(t, manager, pool.aPrimary, model, true, quotaSeq)
+
+		if !manager.RemoveIf(context.Background(), pool.aPrimary, nil) {
+			t.Fatalf("RemoveIf(%s) returned false", pool.aPrimary)
+		}
+		if standby := mustAccountGroupAuth(t, manager, pool.aStandby); standby.Quota.Exceeded {
+			t.Fatalf("standby unexpectedly cooled before propagation sweep: %+v", standby.Quota)
+		}
+
+		manager.coolAccountGroupSiblings(context.Background(), staleA, canonicalModelKey(model), model, true)
+		standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if !standby.Quota.Exceeded || standby.Quota.Reason != "credential_quota" {
+			t.Fatalf("standby did not inherit accepted credential quota after reporter removal: %+v", standby.Quota)
+		}
+	})
+
+	t.Run("model quota propagates after reporter removal", func(t *testing.T) {
+		model := "claude-remove-model-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		quotaSeq := manager.NextExecutionSeq()
+		staleA := seedAcceptedQuota(t, manager, pool.aPrimary, model, false, quotaSeq)
+
+		if !manager.RemoveIf(context.Background(), pool.aPrimary, nil) {
+			t.Fatalf("RemoveIf(%s) returned false", pool.aPrimary)
+		}
+		manager.coolAccountGroupSiblings(context.Background(), staleA, modelKey, model, false)
+		standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+		stB := existingModelState(standby, modelKey)
+		if stB == nil || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" {
+			t.Fatalf("standby did not inherit accepted model quota after reporter removal: %+v", stB)
+		}
+	})
+
+	t.Run("verified recovery fences stale snapshot after reporter removal", func(t *testing.T) {
+		model := "claude-remove-fence-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		quotaSeq := manager.NextExecutionSeq()
+		staleA := seedAcceptedQuota(t, manager, pool.aPrimary, model, true, quotaSeq)
+		group := accountGroupKey(staleA)
+
+		if !manager.RemoveIf(context.Background(), pool.aPrimary, nil) {
+			t.Fatalf("RemoveIf(%s) returned false", pool.aPrimary)
+		}
+
+		// Pre-429 verify must not clear the retained group quota.
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aStandby,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      quotaSeq,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+		manager.mu.RLock()
+		stillActive := manager.accountGroupQuotas[group] != nil && manager.accountGroupQuotas[group].credential.cooldown.Exceeded
+		manager.mu.RUnlock()
+		if !stillActive {
+			t.Fatal("pre-429 verify cleared retained account-group quota")
+		}
+
+		// Post-429 verify clears the retained group quota and fences stale propagation.
+		verifySeq := manager.NextExecutionSeq()
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aStandby,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      verifySeq,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+		manager.mu.RLock()
+		afterVerify := manager.accountGroupQuotas[group] != nil && manager.accountGroupQuotas[group].credential.cooldown.Exceeded
+		manager.mu.RUnlock()
+		if afterVerify {
+			t.Fatal("post-429 verify did not clear retained account-group quota")
+		}
+
+		afterStandby := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if afterStandby.quotaResetSeq != verifySeq {
+			t.Fatalf("standby quotaResetSeq = %d, want %d", afterStandby.quotaResetSeq, verifySeq)
+		}
+		manager.coolAccountGroupSiblings(context.Background(), staleA, modelKey, model, true)
+		if finalB := mustAccountGroupAuth(t, manager, pool.aStandby); finalB.Quota.Exceeded {
+			t.Fatalf("stale snapshot cooled verified standby after reporter removal: %+v", finalB.Quota)
+		}
+	})
+
+	t.Run("newly registered sibling inherits retained quota until verified recovery", func(t *testing.T) {
+		model := "claude-remove-join-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		standbyBefore := mustAccountGroupAuth(t, manager, pool.aStandby)
+		accountA := standbyBefore.Metadata["account_uuid"].(string)
+		orgA, _ := standbyBefore.Metadata["organization_uuid"].(string)
+
+		quotaSeq := manager.NextExecutionSeq()
+		_ = seedAcceptedQuota(t, manager, pool.aPrimary, model, true, quotaSeq)
+		if !manager.RemoveIf(context.Background(), pool.aPrimary, nil) {
+			t.Fatalf("RemoveIf(%s) returned false", pool.aPrimary)
+		}
+
+		third := claudeLoginAuth(pool.aPrimary+"-third", accountA, time.Date(2026, time.January, 5, 0, 0, 0, 0, time.UTC))
+		if orgA != "" {
+			third.Metadata["organization_uuid"] = orgA
+		}
+		if _, errReg := manager.Register(WithSkipPersist(context.Background()), third); errReg != nil {
+			t.Fatalf("Register(third): %v", errReg)
+		}
+		if got := mustAccountGroupAuth(t, manager, third.ID); !got.Quota.Exceeded || got.Quota.Reason != "credential_quota" {
+			t.Fatalf("newly registered sibling did not inherit retained quota: %+v", got.Quota)
+		}
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aStandby,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      manager.NextExecutionSeq(),
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		fourth := claudeLoginAuth(pool.aPrimary+"-fourth", accountA, time.Date(2026, time.January, 6, 0, 0, 0, 0, time.UTC))
+		if orgA != "" {
+			fourth.Metadata["organization_uuid"] = orgA
+		}
+		if _, errReg := manager.Register(WithSkipPersist(context.Background()), fourth); errReg != nil {
+			t.Fatalf("Register(fourth): %v", errReg)
+		}
+		if got := mustAccountGroupAuth(t, manager, fourth.ID); got.Quota.Exceeded {
+			t.Fatalf("newly registered sibling inherited cleared quota after verified recovery: %+v", got.Quota)
+		}
+	})
+}

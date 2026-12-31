@@ -279,7 +279,9 @@ type Manager struct {
 	auths                       map[string]*Auth
 	authEpochs                  map[string]uint64
 	// removedAuthGroups retains the last known account-group key of removed auths so session failover after removal can still prefer a surviving sibling of the same account.
-	removedAuthGroups  map[string]string
+	removedAuthGroups map[string]string
+	// accountGroupQuotas retains accepted account-group quota cooldowns and verified-recovery fences across individual login removal so an accepted 429 still propagates to surviving or newly registered siblings while verified recoveries still fence stale snapshots.
+	accountGroupQuotas map[string]*accountGroupQuotaState
 	authChangeWatchers map[string]map[chan struct{}]struct{}
 	scheduler          *authScheduler
 	// startedAt anchors the process-level restart restore boundary across selector rebuilds.

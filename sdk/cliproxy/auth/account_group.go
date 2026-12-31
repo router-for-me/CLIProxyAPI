@@ -565,6 +565,334 @@ func InheritAccountGroupQuotaCooldowns(target *Auth, peers []*Auth, now time.Tim
 	return changed
 }
 
+type accountGroupQuotaEntry struct {
+	cooldown      QuotaState
+	lastErr       *Error
+	statusMessage string
+	recordedSeq   uint64
+	observedAt    time.Time
+	resetSeq      uint64
+	resetAt       time.Time
+}
+
+type accountGroupQuotaState struct {
+	credential accountGroupQuotaEntry
+	models     map[string]*accountGroupQuotaEntry
+}
+
+func (m *Manager) ensureAccountGroupQuotaStateLocked(group string) *accountGroupQuotaState {
+	if m.accountGroupQuotas == nil {
+		m.accountGroupQuotas = make(map[string]*accountGroupQuotaState)
+	}
+	gs := m.accountGroupQuotas[group]
+	if gs == nil {
+		gs = &accountGroupQuotaState{}
+		m.accountGroupQuotas[group] = gs
+	}
+	return gs
+}
+
+func (m *Manager) accountGroupQuotaFencedLocked(group, modelKey string, credentialScope bool, recordedSeq uint64, observedAt time.Time) bool {
+	if m == nil || group == "" {
+		return false
+	}
+	gs := m.accountGroupQuotas[group]
+	if gs == nil {
+		return false
+	}
+	if (recordedSeq > 0 && gs.credential.resetSeq > 0 && recordedSeq <= gs.credential.resetSeq) ||
+		(!observedAt.IsZero() && !gs.credential.resetAt.IsZero() && !observedAt.After(gs.credential.resetAt)) {
+		return true
+	}
+	if !credentialScope && modelKey != "" {
+		if entry := gs.models[modelKey]; entry != nil {
+			if (recordedSeq > 0 && entry.resetSeq > 0 && recordedSeq <= entry.resetSeq) ||
+				(!observedAt.IsZero() && !entry.resetAt.IsZero() && !observedAt.After(entry.resetAt)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *Manager) accountGroupQuotaAllowsCopyLocked(group, modelKey string, credentialScope bool, recordedSeq uint64, observedAt, now time.Time) bool {
+	if m.accountGroupQuotaFencedLocked(group, modelKey, credentialScope, recordedSeq, observedAt) {
+		return false
+	}
+	gs := m.accountGroupQuotas[group]
+	if gs == nil {
+		return false
+	}
+	if credentialScope || modelKey == "" {
+		return gs.credential.cooldown.Exceeded && gs.credential.cooldown.NextRecoverAt.After(now)
+	}
+	entry := gs.models[modelKey]
+	return entry != nil && entry.cooldown.Exceeded && entry.cooldown.NextRecoverAt.After(now)
+}
+
+func (m *Manager) recordAccountGroupQuotaLocked(group, modelKey string, credentialScope bool, cooldown QuotaState, lastErr *Error, statusMessage string, recordedSeq uint64, observedAt, now time.Time) {
+	if !credentialScope && modelKey == "" {
+		credentialScope = true
+	}
+	if m == nil || group == "" || !cooldown.Exceeded || !cooldown.NextRecoverAt.After(now) {
+		return
+	}
+	if m.accountGroupQuotaFencedLocked(group, modelKey, credentialScope, recordedSeq, observedAt) {
+		return
+	}
+	gs := m.ensureAccountGroupQuotaStateLocked(group)
+	var entry *accountGroupQuotaEntry
+	if credentialScope {
+		entry = &gs.credential
+	} else {
+		if gs.models == nil {
+			gs.models = make(map[string]*accountGroupQuotaEntry)
+		}
+		entry = gs.models[modelKey]
+		if entry == nil {
+			entry = &accountGroupQuotaEntry{}
+			gs.models[modelKey] = entry
+		}
+	}
+	if entry.cooldown.Exceeded && entry.cooldown.NextRecoverAt.After(now) && !cooldown.NextRecoverAt.After(entry.cooldown.NextRecoverAt) {
+		if recordedSeq > entry.recordedSeq {
+			entry.recordedSeq = recordedSeq
+		}
+		entry.observedAt = laterTime(entry.observedAt, observedAt)
+		return
+	}
+	entry.cooldown = cooldown.Clone()
+	entry.lastErr = cloneError(lastErr)
+	entry.statusMessage = statusMessage
+	if recordedSeq > entry.recordedSeq {
+		entry.recordedSeq = recordedSeq
+	}
+	entry.observedAt = laterTime(entry.observedAt, observedAt)
+}
+
+func (m *Manager) releaseAccountGroupQuotaLocked(group, modelKey string, credentialScope bool, executionSeq, recoverySeq uint64, observedAt, startedAt, now time.Time) {
+	if m == nil || group == "" || (!credentialScope && modelKey == "") {
+		return
+	}
+	resetFence := verificationResetFenceAt(observedAt, startedAt)
+	gs := m.accountGroupQuotas[group]
+	if gs == nil {
+		if recoverySeq == 0 && resetFence.IsZero() {
+			return
+		}
+		gs = m.ensureAccountGroupQuotaStateLocked(group)
+	}
+	var entry *accountGroupQuotaEntry
+	if credentialScope {
+		entry = &gs.credential
+	} else {
+		entry = gs.models[modelKey]
+		if entry == nil {
+			if recoverySeq == 0 && resetFence.IsZero() {
+				return
+			}
+			if gs.models == nil {
+				gs.models = make(map[string]*accountGroupQuotaEntry)
+			}
+			entry = &accountGroupQuotaEntry{}
+			gs.models[modelKey] = entry
+		}
+	}
+	if !observedAt.IsZero() && !entry.observedAt.IsZero() && !observedAt.After(entry.observedAt) {
+		return
+	}
+	if !resetFence.IsZero() && !entry.resetAt.IsZero() && !resetFence.After(entry.resetAt) {
+		return
+	}
+	if !startedAt.IsZero() && !entry.observedAt.IsZero() && !startedAt.After(entry.observedAt) {
+		return
+	}
+	if executionSeq > 0 && entry.recordedSeq > 0 && executionSeq <= entry.recordedSeq {
+		return
+	}
+	entry.cooldown = QuotaState{}
+	entry.lastErr = nil
+	entry.statusMessage = ""
+	entry.recordedSeq = 0
+	entry.observedAt = time.Time{}
+	if recoverySeq > entry.resetSeq {
+		entry.resetSeq = recoverySeq
+	}
+	if !resetFence.IsZero() {
+		entry.resetAt = laterTime(entry.resetAt, resetFence)
+	}
+}
+
+func foldAccountGroupQuotaFence(entry *accountGroupQuotaEntry, resetSeq uint64, resetAt time.Time) {
+	if entry == nil {
+		return
+	}
+	if resetSeq > entry.resetSeq {
+		entry.resetSeq = resetSeq
+	}
+	if !resetAt.IsZero() {
+		entry.resetAt = laterTime(entry.resetAt, resetAt)
+	}
+	if entry.cooldown.Exceeded &&
+		((entry.recordedSeq > 0 && entry.resetSeq > 0 && entry.recordedSeq <= entry.resetSeq) ||
+			(!entry.observedAt.IsZero() && !entry.resetAt.IsZero() && !entry.observedAt.After(entry.resetAt))) {
+		entry.cooldown = QuotaState{}
+		entry.lastErr = nil
+		entry.statusMessage = ""
+		entry.recordedSeq = 0
+		entry.observedAt = time.Time{}
+	}
+}
+
+func (m *Manager) captureRemovedAuthAccountGroupQuotasLocked(auth *Auth, now time.Time) {
+	if m == nil || auth == nil {
+		return
+	}
+	group := accountGroupKey(auth)
+	if group == "" {
+		return
+	}
+	if auth.quotaResetSeq > 0 || !auth.QuotaResetAt.IsZero() {
+		gs := m.ensureAccountGroupQuotaStateLocked(group)
+		foldAccountGroupQuotaFence(&gs.credential, auth.quotaResetSeq, auth.QuotaResetAt)
+	}
+	if len(auth.ModelStates) > 0 {
+		modelKeys := make([]string, 0, len(auth.ModelStates))
+		for modelKey := range auth.ModelStates {
+			if modelKey != "" {
+				modelKeys = append(modelKeys, modelKey)
+			}
+		}
+		sort.Strings(modelKeys)
+		for _, modelKey := range modelKeys {
+			state := auth.ModelStates[modelKey]
+			if state == nil {
+				continue
+			}
+			resetSeq := state.quotaResetSeq
+			resetAt := laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)
+			if shadow := state.credentialQuotaShadow; shadow != nil {
+				if shadow.quotaResetSeq > resetSeq {
+					resetSeq = shadow.quotaResetSeq
+				}
+				resetAt = laterTime(resetAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
+			}
+			if resetSeq > 0 || !resetAt.IsZero() {
+				gs := m.ensureAccountGroupQuotaStateLocked(group)
+				if gs.models == nil {
+					gs.models = make(map[string]*accountGroupQuotaEntry)
+				}
+				entry := gs.models[modelKey]
+				if entry == nil {
+					entry = &accountGroupQuotaEntry{}
+					gs.models[modelKey] = entry
+				}
+				foldAccountGroupQuotaFence(entry, resetSeq, resetAt)
+			}
+		}
+	}
+	if isAuthDisabled(auth) || hasUnauthorizedAuthFailure(auth) || m.cooldownDisabledForAuth(auth) {
+		return
+	}
+	if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(auth, "", true, now); ok {
+		m.recordAccountGroupQuotaLocked(group, "", true, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+	}
+	if len(auth.ModelStates) == 0 {
+		return
+	}
+	modelKeys := make([]string, 0, len(auth.ModelStates))
+	for modelKey := range auth.ModelStates {
+		if modelKey != "" {
+			modelKeys = append(modelKeys, modelKey)
+		}
+	}
+	sort.Strings(modelKeys)
+	for _, modelKey := range modelKeys {
+		if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(auth, modelKey, false, now); ok {
+			m.recordAccountGroupQuotaLocked(group, modelKey, false, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+		}
+	}
+}
+
+func accountGroupQuotaEntryReleasableCredential(entry *accountGroupQuotaEntry, result Result, modelKey string, now time.Time) bool {
+	if entry == nil || !entry.cooldown.Exceeded || !entry.cooldown.NextRecoverAt.After(now) {
+		return false
+	}
+	if !((result.OperatorVerify && result.CompletedResponse) || (modelKey == "" && entry.cooldown.Reason == "quota")) {
+		return false
+	}
+	if result.ExecutionSeq > 0 && entry.recordedSeq > 0 && result.ExecutionSeq <= entry.recordedSeq {
+		return false
+	}
+	resetFence := verificationResetFenceAt(result.ObservedAt, result.StartedAt)
+	if !result.ObservedAt.IsZero() && !entry.observedAt.IsZero() && !result.ObservedAt.After(entry.observedAt) {
+		return false
+	}
+	if !resetFence.IsZero() && !entry.resetAt.IsZero() && !resetFence.After(entry.resetAt) {
+		return false
+	}
+	if !result.StartedAt.IsZero() && !entry.observedAt.IsZero() && !result.StartedAt.After(entry.observedAt) {
+		return false
+	}
+	return true
+}
+
+func accountGroupQuotaEntryReleasableModel(entry *accountGroupQuotaEntry, executionSeq uint64, observedAt, startedAt, now time.Time) bool {
+	if entry == nil || !entry.cooldown.Exceeded || !entry.cooldown.NextRecoverAt.After(now) {
+		return false
+	}
+	if executionSeq > 0 && entry.recordedSeq > 0 && executionSeq <= entry.recordedSeq {
+		return false
+	}
+	resetFence := verificationResetFenceAt(observedAt, startedAt)
+	if !observedAt.IsZero() && !entry.observedAt.IsZero() && !observedAt.After(entry.observedAt) {
+		return false
+	}
+	if !resetFence.IsZero() && !entry.resetAt.IsZero() && !resetFence.After(entry.resetAt) {
+		return false
+	}
+	if !startedAt.IsZero() && !entry.observedAt.IsZero() && !startedAt.After(entry.observedAt) {
+		return false
+	}
+	return true
+}
+
+func (m *Manager) applyRetainedAccountGroupQuotasLocked(target *Auth, group string, now time.Time) bool {
+	if m == nil || target == nil || group == "" || isAuthDisabled(target) || hasUnauthorizedAuthFailure(target) || m.cooldownDisabledForAuth(target) {
+		return false
+	}
+	gs := m.accountGroupQuotas[group]
+	if gs == nil {
+		return false
+	}
+	changed := false
+	if gs.credential.cooldown.Exceeded && gs.credential.cooldown.NextRecoverAt.After(now) &&
+		!m.accountGroupQuotaFencedLocked(group, "", true, gs.credential.recordedSeq, gs.credential.observedAt) {
+		changed = applySiblingCredentialQuota(target, gs.credential.cooldown, gs.credential.lastErr, gs.credential.statusMessage, gs.credential.recordedSeq, gs.credential.observedAt, now) || changed
+	}
+	if len(gs.models) > 0 {
+		modelKeys := make([]string, 0, len(gs.models))
+		for modelKey := range gs.models {
+			if modelKey != "" {
+				modelKeys = append(modelKeys, modelKey)
+			}
+		}
+		sort.Strings(modelKeys)
+		for _, modelKey := range modelKeys {
+			entry := gs.models[modelKey]
+			if entry == nil || !entry.cooldown.Exceeded || !entry.cooldown.NextRecoverAt.After(now) ||
+				m.accountGroupQuotaFencedLocked(group, modelKey, false, entry.recordedSeq, entry.observedAt) {
+				continue
+			}
+			changed = applySiblingModelQuota(target, modelKey, entry.cooldown, entry.lastErr, entry.statusMessage, entry.recordedSeq, entry.observedAt, now) || changed
+		}
+	}
+	if changed {
+		target.UpdatedAt = now
+	}
+	return changed
+}
+
 // inheritAccountGroupCooldownsLocked reconciles active group cooldowns onto a newly registered or updated login while holding m.mu.
 func (m *Manager) inheritAccountGroupCooldownsLocked(target *Auth, now time.Time) bool {
 	if m == nil || target == nil || AccountGroupKey(target) == "" || isAuthDisabled(target) ||
@@ -579,15 +907,22 @@ func (m *Manager) inheritAccountGroupCooldownsLocked(target *Auth, now time.Time
 		}
 		peers = append(peers, peer)
 	}
-	if len(peers) == 0 {
+	if len(peers) == 0 && m.accountGroupQuotas[group] == nil {
 		return false
 	}
-	return InheritAccountGroupQuotaCooldowns(target, peers, now, CredentialResultPolicy{})
+	changed := false
+	if len(peers) > 0 {
+		changed = InheritAccountGroupQuotaCooldowns(target, peers, now, CredentialResultPolicy{})
+	}
+	if m.applyRetainedAccountGroupQuotasLocked(target, group, now) {
+		changed = true
+	}
+	return changed
 }
 
 // reconcileAccountGroupCooldownsLocked propagates active credential-wide and model-scoped quota cooldowns across every eligible loaded member of each account group while holding m.mu, returning the auths whose state changed.
 func (m *Manager) reconcileAccountGroupCooldownsLocked(now time.Time) []*Auth {
-	if m == nil || len(m.auths) < 2 {
+	if m == nil || (len(m.auths) < 2 && len(m.accountGroupQuotas) == 0) {
 		return nil
 	}
 	groups := make(map[string][]*Auth)
@@ -606,7 +941,7 @@ func (m *Manager) reconcileAccountGroupCooldownsLocked(now time.Time) []*Auth {
 	}
 	groupKeys := make([]string, 0, len(groups))
 	for group, members := range groups {
-		if len(members) >= 2 {
+		if len(members) >= 2 || m.accountGroupQuotas[group] != nil {
 			groupKeys = append(groupKeys, group)
 		}
 	}
@@ -616,7 +951,14 @@ func (m *Manager) reconcileAccountGroupCooldownsLocked(now time.Time) []*Auth {
 		members := groups[group]
 		sort.Slice(members, func(i, j int) bool { return members[i].ID < members[j].ID })
 		for _, target := range members {
-			if InheritAccountGroupQuotaCooldowns(target, members, now, CredentialResultPolicy{}) {
+			updated := false
+			if len(members) >= 2 {
+				updated = InheritAccountGroupQuotaCooldowns(target, members, now, CredentialResultPolicy{})
+			}
+			if m.applyRetainedAccountGroupQuotasLocked(target, group, now) {
+				updated = true
+			}
+			if updated {
 				changed = append(changed, target)
 			}
 		}
@@ -871,6 +1213,9 @@ func (m *Manager) hasReleasableAccountGroupPeerCredentialQuotaLocked(reporter *A
 			return true
 		}
 	}
+	if gs := m.accountGroupQuotas[group]; gs != nil && accountGroupQuotaEntryReleasableCredential(&gs.credential, result, modelKey, now) {
+		return true
+	}
 	return false
 }
 
@@ -887,6 +1232,9 @@ func (m *Manager) hasReleasableAccountGroupPeerModelQuotaLocked(reporter *Auth, 
 		if peerHasReleasableModelQuota(peer, modelKey, executionSeq, observedAt, startedAt, now) {
 			return true
 		}
+	}
+	if gs := m.accountGroupQuotas[group]; gs != nil && accountGroupQuotaEntryReleasableModel(gs.models[modelKey], executionSeq, observedAt, startedAt, now) {
+		return true
 	}
 	return false
 }
@@ -1006,12 +1354,17 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 		}
 	}
 	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, credentialScope, func(sibling *Auth, seq uint64) bool {
-		// Revalidate the live reporter under the manager lock so a stale 429 snapshot cannot re-cool siblings after a subsequent verified recovery cleared the quota.
-		liveReporter := m.auths[reporter.ID]
-		if liveReporter == nil {
+		// Revalidate the live reporter (or retained group quota after removal) under the manager lock so a stale 429 snapshot cannot re-cool siblings after a subsequent verified recovery cleared the quota.
+		group := accountGroupKey(reporter)
+		if m.accountGroupQuotaFencedLocked(group, modelKey, credentialScope, recordedSeq, observedAt) {
 			return false
 		}
-		if credentialScope {
+		liveReporter := m.auths[reporter.ID]
+		if liveReporter == nil {
+			if !m.accountGroupQuotaAllowsCopyLocked(group, modelKey, credentialScope, recordedSeq, observedAt, now) {
+				return false
+			}
+		} else if credentialScope {
 			if !hasActiveAuthQuotaCooldown(liveReporter, now) {
 				return false
 			}

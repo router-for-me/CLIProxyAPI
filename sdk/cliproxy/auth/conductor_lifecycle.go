@@ -1335,6 +1335,7 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 			m.removedAuthGroups = make(map[string]string)
 		}
 		m.removedAuthGroups[id] = group
+		m.captureRemovedAuthAccountGroupQuotasLocked(existing, time.Now())
 	} else if m.removedAuthGroups != nil {
 		delete(m.removedAuthGroups, id)
 	}
@@ -1530,6 +1531,11 @@ func (m *Manager) Load(ctx context.Context) error {
 		m.auths[auth.ID] = auth.Clone()
 		if m.removedAuthGroups != nil {
 			delete(m.removedAuthGroups, auth.ID)
+		}
+	}
+	for prevID, prevAuth := range previousAuths {
+		if _, exists := m.auths[prevID]; !exists {
+			m.captureRemovedAuthAccountGroupQuotasLocked(prevAuth, now)
 		}
 	}
 	_ = m.reconcileAccountGroupCooldownsLocked(now)
