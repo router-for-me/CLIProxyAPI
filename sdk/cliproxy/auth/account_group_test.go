@@ -2291,6 +2291,8 @@ func TestClaudeAccountGroupingSiblingQuotaReleasePreservesNonQuotaFailures(t *te
 					standby := manager.auths[pool.aStandby]
 					standby.ModelStates = nil
 					standby.Unavailable = false
+					standby.Quota = QuotaState{}
+					standby.NextRetryAfter = time.Time{}
 					standby.Status = StatusActive
 					standby.LastError = nil
 					standby.StatusMessage = ""
@@ -2964,6 +2966,8 @@ func TestClaudeAccountGroupingSiblingNonQuotaRecoveryDoesNotBlockQuotaCopy(t *te
 		standby := manager.auths[pool.aStandby]
 		standby.ModelStates = nil
 		standby.Unavailable = false
+		standby.Quota = QuotaState{}
+		standby.NextRetryAfter = time.Time{}
 		standby.Status = StatusActive
 		standby.LastError = nil
 		standby.StatusMessage = ""
