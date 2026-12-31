@@ -1811,7 +1811,6 @@ func ReconcileAccountGroupQuotaCooldowns(member *Auth, peers []*Auth, now time.T
 	if group == "" {
 		return false, nil
 	}
-	memberChanged = InheritAccountGroupQuotaCooldowns(member, peers, now, policy)
 	allMembers := make([]*Auth, 0, len(peers)+1)
 	allMembers = append(allMembers, member)
 	for _, peer := range peers {
@@ -1820,17 +1819,7 @@ func ReconcileAccountGroupQuotaCooldowns(member *Auth, peers []*Auth, now time.T
 		}
 		allMembers = append(allMembers, peer)
 	}
-	seen := make(map[*Auth]struct{})
-	appendUnique := func(peer *Auth) {
-		if peer == nil {
-			return
-		}
-		if _, ok := seen[peer]; ok {
-			return
-		}
-		seen[peer] = struct{}{}
-		changedPeers = append(changedPeers, peer)
-	}
+	memberChanged = inheritAccountGroupQuotaCooldowns(member, allMembers, nil, now, policy)
 	processedPeers := make(map[*Auth]struct{}, len(peers))
 	for _, peer := range peers {
 		if peer == nil || peer == member || peer.ID == member.ID || AccountGroupKey(peer) != group ||
@@ -1841,30 +1830,8 @@ func ReconcileAccountGroupQuotaCooldowns(member *Auth, peers []*Auth, now time.T
 			continue
 		}
 		processedPeers[peer] = struct{}{}
-		fences := collectAccountGroupRecoveryFences(peer, allMembers, nil)
-		if applyAccountGroupRecoveryFences(peer, fences, now) {
-			peer.UpdatedAt = now
-			appendUnique(peer)
-		}
-	}
-	if isAuthDisabled(member) || hasUnauthorizedAuthFailure(member) {
-		return memberChanged, changedPeers
-	}
-	for _, peer := range ApplyAccountGroupQuotaCooldown(member, peers, "", true, now, policy) {
-		appendUnique(peer)
-	}
-	if len(member.ModelStates) > 0 {
-		modelKeys := make([]string, 0, len(member.ModelStates))
-		for modelKey := range member.ModelStates {
-			if modelKey != "" {
-				modelKeys = append(modelKeys, modelKey)
-			}
-		}
-		sort.Strings(modelKeys)
-		for _, modelKey := range modelKeys {
-			for _, peer := range ApplyAccountGroupQuotaCooldown(member, peers, modelKey, false, now, policy) {
-				appendUnique(peer)
-			}
+		if inheritAccountGroupQuotaCooldowns(peer, allMembers, nil, now, policy) {
+			changedPeers = append(changedPeers, peer)
 		}
 	}
 	return memberChanged, changedPeers

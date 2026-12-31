@@ -15335,3 +15335,171 @@ func TestAccountGroupApplyResetFencesBeforeMergingSiblingQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountGroupReconcilePropagatesPeerQuotasWhenMemberCannotRelay(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 22, 0, 0, 0, time.UTC)
+	t0 := base
+	t1 := base.Add(time.Second)
+	t2 := base.Add(2 * time.Second)
+	t3 := base.Add(3 * time.Second)
+	retryHour := time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	policy := CredentialResultPolicy{}
+
+	for _, reverseOrder := range []bool{false, true} {
+		name := "member with disabled model reconciles active peer model quota/b then c"
+		if reverseOrder {
+			name = "member with disabled model reconciles active peer model quota/c then b"
+		}
+		t.Run(name, func(t *testing.T) {
+			accountA := uuid.NewString()
+			model := "claude-relay-dis-model-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+
+			a := claudeLoginAuth("rdm-a-"+uuid.NewString(), accountA, base)
+			a.ModelStates = map[string]*ModelState{modelKey: {Status: StatusDisabled}}
+			b := claudeLoginAuth("rdm-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+			c := claudeLoginAuth("rdm-c-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+			disabled := claudeLoginAuth("rdm-dis-"+uuid.NewString(), accountA, base.Add(3*time.Minute))
+			disabled.Disabled = true
+			disabled.Status = StatusDisabled
+			unauth := claudeLoginAuth("rdm-unauth-"+uuid.NewString(), accountA, base.Add(4*time.Minute))
+			unauth.LastError = &Error{HTTPStatus: http.StatusUnauthorized, Code: "unauthorized"}
+			unauth.Status = StatusError
+			unauth.Unavailable = true
+
+			ApplyCredentialResult(b, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				StartedAt:       t1,
+				ObservedAt:      t1,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, t1, policy)
+
+			peers := []*Auth{b, c, disabled, unauth}
+			if reverseOrder {
+				peers = []*Auth{c, b, disabled, unauth}
+			}
+			memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(a, peers, t2, policy)
+			if memberChanged || len(changedPeers) != 1 || changedPeers[0] != c {
+				t.Fatalf("ReconcileAccountGroupQuotaCooldowns = (%v, %v), want (false, [c])", memberChanged, changedPeers)
+			}
+			if stA := existingModelState(a, modelKey); stA == nil || stA.Status != StatusDisabled || stA.Quota.Exceeded {
+				t.Fatalf("member disabled model state changed unexpectedly: %+v", stA)
+			}
+			if stC := existingModelState(c, modelKey); stC == nil || !stC.Quota.Exceeded || stC.Quota.Reason != "quota" {
+				t.Fatalf("healthy peer c did not receive active model quota from b: %+v", stC)
+			}
+			if existingModelState(disabled, modelKey) != nil || existingModelState(unauth, modelKey) != nil {
+				t.Fatalf("reconcile touched disabled or unauthorized peer")
+			}
+			if memberChanged2, changedPeers2 := ReconcileAccountGroupQuotaCooldowns(a, peers, t2, policy); memberChanged2 || len(changedPeers2) != 0 {
+				t.Fatalf("idempotent reconcile = (%v, %v), want (false, [])", memberChanged2, changedPeers2)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "disabled member reconciles active peer model quota without exporting its own", credentialScope: false},
+		{name: "disabled member reconciles active peer credential quota without exporting its own", credentialScope: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accountA := uuid.NewString()
+			model := "claude-relay-dis-m-" + uuid.NewString()
+			fencedModel := "claude-relay-dis-fence-" + uuid.NewString()
+			otherModel := "claude-relay-dis-other-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			fencedKey := canonicalModelKey(fencedModel)
+			otherKey := canonicalModelKey(otherModel)
+
+			a := claudeLoginAuth("rdl-a-"+uuid.NewString(), accountA, base)
+			b := claudeLoginAuth("rdl-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+			c := claudeLoginAuth("rdl-c-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+
+			ApplyCredentialResultToAccountGroup(a, []*Auth{c}, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           fencedModel,
+				StartedAt:       t0,
+				ObservedAt:      t0,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, t0, policy)
+			ApplyCredentialResultToAccountGroup(a, nil, Result{
+				AuthID:     a.ID,
+				Provider:   "claude",
+				Model:      fencedModel,
+				StartedAt:  t2,
+				ObservedAt: t2,
+				Success:    true,
+			}, t2, policy)
+			ApplyCredentialResult(a, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           otherModel,
+				StartedAt:       t3,
+				ObservedAt:      t3,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, t3, policy)
+			a.Disabled = true
+			a.Status = StatusDisabled
+
+			ApplyCredentialResult(b, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				StartedAt:       t1,
+				ObservedAt:      t1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, t1, policy)
+
+			memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(a, []*Auth{b, c}, t3, policy)
+			if memberChanged || len(changedPeers) != 2 || changedPeers[0] != b || changedPeers[1] != c {
+				t.Fatalf("ReconcileAccountGroupQuotaCooldowns = (%v, %v), want (false, [b c])", memberChanged, changedPeers)
+			}
+			if stBFenced := existingModelState(b, fencedKey); stBFenced == nil || !stBFenced.QuotaResetFenceAt.Equal(t2) {
+				t.Fatalf("peer b did not receive fencedModel fence from disabled member a: %+v", stBFenced)
+			}
+			stCFenced := existingModelState(c, fencedKey)
+			if stCFenced == nil || !stCFenced.QuotaResetFenceAt.Equal(t2) {
+				t.Fatalf("peer c did not receive fencedModel fence from disabled member a: %+v", stCFenced)
+			}
+			if tc.credentialScope {
+				if !c.Quota.Exceeded || c.Quota.Reason != "credential_quota" {
+					t.Fatalf("peer c did not receive credential_quota from b: %+v", c.Quota)
+				}
+				if stCFenced.credentialQuotaShadow != nil {
+					t.Fatalf("peer c retained stale fencedModel shadow under credential_quota: %+v", stCFenced)
+				}
+			} else {
+				if stCModel := existingModelState(c, modelKey); stCModel == nil || !stCModel.Quota.Exceeded || stCModel.Quota.Reason != "quota" {
+					t.Fatalf("peer c did not receive active model quota from b: %+v", stCModel)
+				}
+				if stCFenced.Quota.Exceeded {
+					t.Fatalf("peer c retained stale fencedModel quota: %+v", stCFenced)
+				}
+			}
+			if existingModelState(b, otherKey) != nil || existingModelState(c, otherKey) != nil {
+				t.Fatalf("disabled member a exported active unrelated otherModel quota")
+			}
+			if memberChanged2, changedPeers2 := ReconcileAccountGroupQuotaCooldowns(a, []*Auth{b, c}, t3, policy); memberChanged2 || len(changedPeers2) != 0 {
+				t.Fatalf("idempotent reconcile = (%v, %v), want (false, [])", memberChanged2, changedPeers2)
+			}
+		})
+	}
+}
