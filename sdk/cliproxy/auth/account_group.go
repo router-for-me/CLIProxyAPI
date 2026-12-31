@@ -3046,7 +3046,10 @@ func resetSiblingQuotaWithGuard(sibling *Auth, models []string, resetSeq uint64,
 				s = state.credentialQuotaShadow
 			}
 			if s == nil {
-				changed = stampModelFence(state) || changed
+				// The state only wraps the credential quota, so a superseded reset must leave its fence alone.
+				if !credProtected {
+					changed = stampModelFence(state) || changed
+				}
 				continue
 			}
 			if isNewerThanReset(modelStateQuotaRecordedSeq(s, now), modelStateQuotaObservedAt(s, now)) {
