@@ -8086,3 +8086,188 @@ func TestAccountGroupDisableCoolingExemptionDoesNotResetGroupQuota(t *testing.T)
 		})
 	}
 }
+
+func TestAccountGroupRecoveryFencePreservesTransientRateLimit(t *testing.T) {
+	retryAfter := 2 * time.Minute
+
+	newGroup := func(prefix string, base time.Time) func(label string, offset time.Duration) *Auth {
+		accountID := uuid.NewString()
+		orgID := uuid.NewString()
+		return func(label string, offset time.Duration) *Auth {
+			auth := claudeLoginAuth(prefix+"-"+label+"-"+uuid.NewString(), accountID, base.Add(offset))
+			auth.Metadata["organization_uuid"] = orgID
+			return auth
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential recovery", credentialScope: true},
+		{name: "model recovery", credentialScope: false},
+	} {
+		t.Run("standalone ApplyCredentialResultToAccountGroup/"+tc.name, func(t *testing.T) {
+			base := time.Date(2026, time.January, 12, 12, 0, 0, 0, time.UTC)
+			t0 := base.Add(-10 * time.Second)
+			t1 := base
+			t2 := base.Add(10 * time.Second)
+			t3 := base.Add(20 * time.Second)
+			t4 := base.Add(30 * time.Second)
+			model := "claude-transient-fence-standalone-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			makeAuth := newGroup("transient-fence-standalone", base)
+			a := makeAuth("a", 0)
+			b := makeAuth("b", time.Minute)
+			b2 := makeAuth("b2", 2*time.Minute)
+
+			ApplyCredentialResultToAccountGroup(a, nil, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t0,
+				ObservedAt:      t0,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			}, t0, CredentialResultPolicy{})
+			ApplyCredentialResultToAccountGroup(a, nil, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+				StartedAt:         t2,
+				ObservedAt:        t3,
+			}, t3, CredentialResultPolicy{})
+
+			_, changed := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t1,
+				ObservedAt:      t1,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Code: ErrorCodeTransientRateLimit, Message: "transient capacity"},
+			}, t4, CredentialResultPolicy{})
+			if len(changed) != 0 {
+				t.Fatalf("transient 429 unexpectedly propagated to peers: %v", changed)
+			}
+			stB := existingModelState(b, modelKey)
+			if stB == nil || !stB.Unavailable || !stB.NextRetryAfter.After(t4) {
+				t.Fatalf("transient 429 was suppressed by recovery fence: %+v", stB)
+			}
+			if a.Unavailable {
+				t.Fatalf("transient 429 affected recovered peer a: unavail=%v", a.Unavailable)
+			}
+			if stA := existingModelState(a, modelKey); stA != nil && stA.Unavailable {
+				t.Fatalf("transient 429 affected recovered peer a model state: %+v", stA)
+			}
+
+			_, quotaChanged := ApplyCredentialResultToAccountGroup(b2, []*Auth{a}, Result{
+				AuthID:          b2.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t1,
+				ObservedAt:      t1,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			}, t4, CredentialResultPolicy{})
+			if len(quotaChanged) != 0 || b2.Unavailable || existingModelState(b2, modelKey) != nil {
+				t.Fatalf("stale quota 429 was not fenced: changed=%v unavail=%v model=%+v", quotaChanged, b2.Unavailable, existingModelState(b2, modelKey))
+			}
+		})
+
+		for _, sequenced := range []bool{false, true} {
+			mode := "timestamped"
+			if sequenced {
+				mode = "sequenced"
+			}
+			t.Run("manager MarkResult/"+mode+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				now := time.Now()
+				t1 := now.Add(-20 * time.Second)
+				t2 := now.Add(-10 * time.Second)
+				t3 := now.Add(-5 * time.Second)
+				model := "claude-transient-fence-mgr-" + uuid.NewString()
+				modelKey := canonicalModelKey(model)
+				targetModelKey := ""
+				if !tc.credentialScope {
+					targetModelKey = modelKey
+				}
+				makeAuth := newGroup("transient-fence-mgr", now.Add(-time.Hour))
+				a := makeAuth("a", 0)
+				b := makeAuth("b", time.Minute)
+				c := makeAuth("c", 2*time.Minute)
+
+				manager := NewManager(nil, &RoundRobinSelector{}, nil)
+				for _, auth := range []*Auth{a, b, c} {
+					if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+						t.Fatalf("Register(%s): %v", auth.ID, errReg)
+					}
+				}
+
+				var seq2, seq3 uint64
+				if sequenced {
+					seq2 = manager.NextExecutionSeq()
+					seq3 = manager.NextExecutionSeq()
+				}
+				manager.mu.Lock()
+				if sequenced {
+					manager.releaseAccountGroupQuotaLocked(accountGroupKey(a), targetModelKey, tc.credentialScope, seq3, seq3, time.Time{}, time.Time{}, now)
+				} else {
+					manager.releaseAccountGroupQuotaLocked(accountGroupKey(a), targetModelKey, tc.credentialScope, 0, 0, t3, t2, now)
+				}
+				manager.mu.Unlock()
+
+				transientRes := Result{
+					AuthID:          b.ID,
+					Provider:        "claude",
+					Model:           model,
+					ExecutionSeq:    seq2,
+					Success:         false,
+					CredentialScope: false,
+					RetryAfter:      &retryAfter,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Code: ErrorCodeTransientRateLimit, Message: "transient capacity"},
+				}
+				quotaRes := Result{
+					AuthID:          c.ID,
+					Provider:        "claude",
+					Model:           model,
+					ExecutionSeq:    seq2,
+					Success:         false,
+					CredentialScope: false,
+					RetryAfter:      &retryAfter,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+				}
+				if !sequenced {
+					transientRes.StartedAt = t1
+					transientRes.ObservedAt = t1
+					quotaRes.StartedAt = t1
+					quotaRes.ObservedAt = t1
+				}
+
+				manager.MarkResult(ctx, transientRes)
+				stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+				if stB == nil || !stB.Unavailable || !stB.NextRetryAfter.After(now) {
+					t.Fatalf("transient 429 was suppressed by manager recovery fence: %+v", stB)
+				}
+				if gotA := mustAccountGroupAuth(t, manager, a.ID); gotA.Unavailable {
+					t.Fatalf("transient 429 affected peer a: unavail=%v", gotA.Unavailable)
+				}
+
+				manager.MarkResult(ctx, quotaRes)
+				gotC := mustAccountGroupAuth(t, manager, c.ID)
+				if gotC.Unavailable || existingModelState(gotC, modelKey) != nil {
+					t.Fatalf("stale quota 429 was not fenced: unavail=%v model=%+v", gotC.Unavailable, existingModelState(gotC, modelKey))
+				}
+			})
+		}
+	}
+}

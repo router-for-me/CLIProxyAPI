@@ -2518,7 +2518,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		if normalizeAccountGroupQuotaScope(auth, modelKey, scopedResult) {
 			scopedResult.CredentialScope = true
 		}
-		if !result.Success && !policy.DisableCooling && isQuotaOrRateLimitFailure(scopedResult, policy) &&
+		if !result.Success && !policy.DisableCooling && isAccountGroupQuotaFailure(scopedResult) &&
 			m.isAccountGroupQuotaFailureFencedLocked(auth, scopedResult, modelKey) {
 			m.mu.Unlock()
 			releaseMutation()

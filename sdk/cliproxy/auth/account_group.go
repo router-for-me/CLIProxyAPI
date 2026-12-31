@@ -1571,6 +1571,13 @@ func (m *Manager) isAccountGroupQuotaFailureFencedLocked(auth *Auth, result Resu
 	return false
 }
 
+func isAccountGroupQuotaFailure(result Result) bool {
+	if result.Success || shouldSkipCredentialCooldown(result.Error) || isModelSupportResultError(result.Error) {
+		return false
+	}
+	return isQuotaCooldownResultError(result.Error)
+}
+
 // ApplyCredentialResultToAccountGroup applies result to reporter using the standalone availability rules and propagates resulting quota cooldowns or verified quota releases to eligible peers in the same account group.
 func ApplyCredentialResultToAccountGroup(reporter *Auth, peers []*Auth, result Result, now time.Time, policy CredentialResultPolicy) (credentialScope bool, changedPeers []*Auth) {
 	if reporter == nil || now.IsZero() {
@@ -1582,7 +1589,7 @@ func ApplyCredentialResultToAccountGroup(reporter *Auth, peers []*Auth, result R
 	if normalizeAccountGroupQuotaScope(reporter, modelKey, scopedResult) {
 		scopedResult.CredentialScope = true
 	}
-	if !result.Success && !policy.DisableCooling && isQuotaOrRateLimitFailure(scopedResult, policy) &&
+	if !result.Success && !policy.DisableCooling && isAccountGroupQuotaFailure(scopedResult) &&
 		hasAccountGroupPeerQuotaResetFence(reporter, peers, scopedResult, modelKey) {
 		return scopedResult.CredentialScope, nil
 	}
