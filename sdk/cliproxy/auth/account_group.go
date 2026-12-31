@@ -2315,7 +2315,6 @@ func wrapFreshModelStateWithActiveCredentialQuota(auth *Auth, state *ModelState,
 	state.Unavailable = true
 	state.Status = StatusError
 	state.NextRetryAfter = auth.Quota.NextRecoverAt
-	state.UpdatedAt = now
 	applyCooldownFields(&state.Quota, QuotaState{
 		Exceeded:        true,
 		Reason:          "credential_quota",

@@ -13520,3 +13520,100 @@ func TestAccountGroupDelayedReleaseRevalidatesAgainstCurrentQuota(t *testing.T) 
 		}
 	})
 }
+
+func TestAccountGroupResetQuotaWrapperPreservesExecutionClock(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 17, 0, 0, 0, time.UTC)
+	t1 := base.Add(time.Second)
+	t2 := base.Add(2 * time.Second)
+	t3 := base.Add(3 * time.Second)
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	local403 := &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden on login"}
+
+	for _, activeOnly := range []bool{false, true} {
+		name := "activeOnly=false"
+		if activeOnly {
+			name = "activeOnly=true"
+		}
+		t.Run(name, func(t *testing.T) {
+			accountA := uuid.NewString()
+			model := "claude-wrap-clock-" + uuid.NewString()
+			key := canonicalModelKey(model)
+
+			seedCredQuota := func(id string, offset time.Duration) *Auth {
+				auth := claudeLoginAuth(id, accountA, base.Add(offset))
+				auth.Quota = QuotaState{
+					Exceeded:      true,
+					Reason:        "credential_quota",
+					NextRecoverAt: t1.Add(time.Hour),
+				}
+				auth.QuotaObservedAt = t1
+				auth.Unavailable = true
+				auth.Status = StatusError
+				auth.NextRetryAfter = t1.Add(time.Hour)
+				auth.LastError = quotaErr
+				return auth
+			}
+			a := seedCredQuota("wc-a-"+uuid.NewString(), 0)
+			b := seedCredQuota("wc-b-"+uuid.NewString(), time.Minute)
+
+			makeLocal403 := func(auth *Auth) *Auth {
+				local := auth.Clone()
+				local.Quota = QuotaState{}
+				local.ModelStates = map[string]*ModelState{
+					key: {
+						Status:         StatusError,
+						Unavailable:    true,
+						NextRetryAfter: t1.Add(30 * time.Minute),
+						UpdatedAt:      t1,
+						LastError:      local403,
+					},
+				}
+				return local
+			}
+			localA := makeLocal403(a)
+			localB := makeLocal403(b)
+
+			ResetAccountGroupCredentialQuota(a, []*Auth{b}, []string{model}, t2)
+
+			for label, auth := range map[string]*Auth{"target": a, "peer": b} {
+				st := existingModelState(auth, key)
+				if st == nil {
+					t.Fatalf("%s missing materialized model state", label)
+				}
+				if !st.AccountEventAt.Equal(t2) {
+					t.Fatalf("%s AccountEventAt = %v, want %v", label, st.AccountEventAt, t2)
+				}
+				if !st.UpdatedAt.IsZero() {
+					t.Fatalf("%s UpdatedAt = %v, want zero", label, st.UpdatedAt)
+				}
+				if !st.QuotaResetFenceAt.Equal(t2) {
+					t.Fatalf("%s QuotaResetFenceAt = %v, want %v", label, st.QuotaResetFenceAt, t2)
+				}
+				if !st.credentialQuotaPropagated {
+					t.Fatalf("%s expected credentialQuotaPropagated=true", label)
+				}
+			}
+
+			if !MergeCredentialModelFeedback(a, localA, t2, false, activeOnly) {
+				t.Fatalf("MergeCredentialModelFeedback discarded independent 403 on target")
+			}
+			if !MergeCredentialModelFeedback(b, localB, t2, false, activeOnly) {
+				t.Fatalf("MergeCredentialModelFeedback discarded independent 403 on peer")
+			}
+			for label, auth := range map[string]*Auth{"target": a, "peer": b} {
+				st := existingModelState(auth, key)
+				if st == nil || st.credentialQuotaShadow == nil || st.credentialQuotaShadow.LastError == nil || st.credentialQuotaShadow.LastError.HTTPStatus != http.StatusForbidden {
+					t.Fatalf("%s shadow lost independent 403 after merge: %+v", label, st)
+				}
+			}
+
+			ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, t3)
+			for label, auth := range map[string]*Auth{"target": a, "peer": b} {
+				st := existingModelState(auth, key)
+				if st == nil || !st.Unavailable || st.LastError == nil || st.LastError.HTTPStatus != http.StatusForbidden {
+					t.Fatalf("%s lost independent 403 after releasing credential_quota: %+v", label, st)
+				}
+			}
+		})
+	}
+}
