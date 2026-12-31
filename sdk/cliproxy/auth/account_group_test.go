@@ -15052,3 +15052,286 @@ func TestAccountGroupReconcilePropagatesRecoveryFencesToPeers(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupApplyResetFencesBeforeMergingSiblingQuota(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 21, 0, 0, 0, time.UTC)
+	t1 := base.Add(time.Second)
+	t2 := base.Add(2 * time.Second)
+	t3 := base.Add(3 * time.Second)
+	retryHour := time.Hour
+	retryTenMin := 10 * time.Minute
+	retryMinute := time.Minute
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	policy := CredentialResultPolicy{}
+
+	for _, scope := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "manager post-reset shorter model quota strips stale 1h sibling quota before delayed reset sweep", credentialScope: false},
+		{name: "manager post-reset shorter credential quota strips stale 1h sibling credential quota", credentialScope: true},
+	} {
+		t.Run(scope.name, func(t *testing.T) {
+			ctx := context.Background()
+			accountA := uuid.NewString()
+			model := "claude-reset-before-merge-mgr-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+
+			a := claudeLoginAuth("rbm-mgr-a-"+uuid.NewString(), accountA, base)
+			b := claudeLoginAuth("rbm-mgr-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), a); errReg != nil {
+				t.Fatalf("Register(a): %v", errReg)
+			}
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), b); errReg != nil {
+				t.Fatalf("Register(b): %v", errReg)
+			}
+
+			seq1 := mgr.NextExecutionSeq()
+			mgr.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq1,
+				Success:         false,
+				CredentialScope: scope.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+			staleB := mustAccountGroupAuth(t, mgr, b.ID)
+
+			resetSnap, _, errReset := mgr.ResetQuota(ctx, a.ID)
+			if errReset != nil {
+				t.Fatalf("ResetQuota(a): %v", errReset)
+			}
+			liveAAfterReset := mustAccountGroupAuth(t, mgr, a.ID)
+			resetSeq := liveAAfterReset.fullQuotaResetSeq
+			resetAt := liveAAfterReset.FullQuotaResetAt
+
+			// Restore B's pre-reset snapshot to simulate a post-reset 429 reaching B before the delayed reset sweep.
+			mgr.mu.Lock()
+			mgr.auths[b.ID] = staleB
+			mgr.mu.Unlock()
+
+			seq2 := mgr.NextExecutionSeq()
+			beforePostReset := time.Now()
+			mgr.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq2,
+				Success:         false,
+				CredentialScope: scope.credentialScope,
+				RetryAfter:      &retryMinute,
+				Error:           quotaErr,
+			})
+
+			checkShort := func(stage string) {
+				t.Helper()
+				liveB := mustAccountGroupAuth(t, mgr, b.ID)
+				if scope.credentialScope {
+					if !liveB.Quota.Exceeded || liveB.Quota.Reason != "credential_quota" || liveB.quotaRecordedSeq != seq2 {
+						t.Fatalf("%s: unexpected credential quota on b: quota=%+v seq=%d wantSeq=%d", stage, liveB.Quota, liveB.quotaRecordedSeq, seq2)
+					}
+					if !liveB.Quota.NextRecoverAt.Before(beforePostReset.Add(retryTenMin)) {
+						t.Fatalf("%s: b retained stale 1h credential deadline: recoverAt=%v beforePostReset=%v", stage, liveB.Quota.NextRecoverAt, beforePostReset)
+					}
+					return
+				}
+				stB := existingModelState(liveB, modelKey)
+				if stB == nil || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" || stB.quotaRecordedSeq != seq2 {
+					t.Fatalf("%s: unexpected model quota on b: state=%+v wantSeq=%d", stage, stB, seq2)
+				}
+				if !stB.Quota.NextRecoverAt.Before(beforePostReset.Add(retryTenMin)) {
+					t.Fatalf("%s: b retained stale 1h model deadline: recoverAt=%v beforePostReset=%v", stage, stB.Quota.NextRecoverAt, beforePostReset)
+				}
+			}
+
+			checkShort("after post-reset 1m propagation")
+			mgr.resetAccountGroupSiblingQuotas(ctx, resetSnap, resetSeq, resetAt)
+			checkShort("after delayed reset sweep")
+
+			aSnap := mustAccountGroupAuth(t, mgr, a.ID)
+			bSnap := mustAccountGroupAuth(t, mgr, b.ID)
+			ReconcileAccountGroupQuotaCooldowns(aSnap, []*Auth{bSnap}, time.Now(), policy)
+			if scope.credentialScope {
+				if !aSnap.Quota.NextRecoverAt.Before(beforePostReset.Add(retryTenMin)) {
+					t.Fatalf("reconcile re-cooled a with stale 1h credential deadline: %+v", aSnap.Quota)
+				}
+			} else if stA := existingModelState(aSnap, modelKey); stA == nil || !stA.Quota.NextRecoverAt.Before(beforePostReset.Add(retryTenMin)) {
+				t.Fatalf("reconcile re-cooled a with stale 1h model deadline: %+v", stA)
+			}
+		})
+	}
+
+	for _, sequenced := range []bool{false, true} {
+		name := "standalone wrapped shadow strips stale 1h model shadow before merging post-reset 1m shadow/timestamp"
+		if sequenced {
+			name = "standalone wrapped shadow strips stale 1h model shadow before merging post-reset 1m shadow/sequence"
+		}
+		t.Run(name, func(t *testing.T) {
+			accountA := uuid.NewString()
+			model := "claude-reset-before-merge-shadow-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+
+			a := claudeLoginAuth("rbm-sh-a-"+uuid.NewString(), accountA, base)
+			b := claudeLoginAuth("rbm-sh-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+			shadow := &ModelState{
+				Status:         StatusError,
+				Unavailable:    true,
+				NextRetryAfter: t1.Add(retryHour),
+				LastError:      quotaErr,
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: t1.Add(retryHour),
+				},
+			}
+			aState := &ModelState{
+				Status:         StatusError,
+				Unavailable:    true,
+				NextRetryAfter: t3.Add(retryMinute),
+				LastError:      quotaErr,
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: t3.Add(retryMinute),
+				},
+			}
+			b.Quota = QuotaState{
+				Exceeded:      true,
+				Reason:        "credential_quota",
+				NextRecoverAt: t3.Add(retryTenMin),
+			}
+			b.Unavailable = true
+			b.Status = StatusError
+			b.NextRetryAfter = t3.Add(retryTenMin)
+			b.LastError = quotaErr
+			if sequenced {
+				shadow.cooldownRecordedSeq = 1
+				shadow.quotaRecordedSeq = 1
+				aState.QuotaResetFenceAt = t2
+				aState.quotaResetSeq = 2
+				aState.cooldownRecordedSeq = 3
+				aState.quotaRecordedSeq = 3
+				b.cooldownRecordedSeq = 3
+				b.quotaRecordedSeq = 3
+			} else {
+				shadow.QuotaObservedAt = t1
+				aState.QuotaResetFenceAt = t2
+				aState.QuotaObservedAt = t3
+				b.QuotaObservedAt = t3
+			}
+			a.ModelStates = map[string]*ModelState{modelKey: aState}
+			b.ModelStates = map[string]*ModelState{
+				modelKey: {
+					Status:                    StatusError,
+					Unavailable:               true,
+					NextRetryAfter:            t1.Add(retryHour),
+					credentialQuotaPropagated: true,
+					credentialQuotaShadow:     shadow,
+					Quota: QuotaState{
+						Exceeded:      true,
+						Reason:        "credential_quota",
+						NextRecoverAt: t3.Add(retryTenMin),
+					},
+					LastError: quotaErr,
+				},
+			}
+
+			changed := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, false, t3, policy)
+			if len(changed) != 1 || changed[0] != b {
+				t.Fatalf("ApplyAccountGroupQuotaCooldown = %v, want [b]", changed)
+			}
+			if !b.Quota.Exceeded || b.Quota.Reason != "credential_quota" || !b.Quota.NextRecoverAt.Equal(t3.Add(retryTenMin)) {
+				t.Fatalf("b lost active credential_quota wrapper: %+v", b.Quota)
+			}
+			stB := existingModelState(b, modelKey)
+			if stB == nil || stB.credentialQuotaShadow == nil || !stB.credentialQuotaShadow.Quota.NextRecoverAt.Equal(t3.Add(retryMinute)) {
+				t.Fatalf("b shadow retained stale 1h deadline instead of 1m: %+v", stB)
+			}
+			if sequenced && stB.credentialQuotaShadow.quotaRecordedSeq != 3 {
+				t.Fatalf("b shadow quotaRecordedSeq = %d, want 3", stB.credentialQuotaShadow.quotaRecordedSeq)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+		sequenced       bool
+	}{
+		{name: "standalone/credential/timestamp", credentialScope: true, sequenced: false},
+		{name: "standalone/credential/sequence", credentialScope: true, sequenced: true},
+		{name: "standalone/model/timestamp", credentialScope: false, sequenced: false},
+		{name: "standalone/model/sequence", credentialScope: false, sequenced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accountA := uuid.NewString()
+			model := "claude-reset-before-merge-sa-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+
+			a := claudeLoginAuth("rbm-sa-a-"+uuid.NewString(), accountA, base)
+			b := claudeLoginAuth("rbm-sa-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+			fail1h := Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}
+			fail1m := Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryMinute,
+				Error:           quotaErr,
+			}
+			var resetSeq uint64
+			if tc.sequenced {
+				fail1h.ExecutionSeq = 1
+				resetSeq = 2
+				fail1m.ExecutionSeq = 3
+			} else {
+				fail1h.StartedAt = t1
+				fail1h.ObservedAt = t1
+				fail1m.StartedAt = t3
+				fail1m.ObservedAt = t3
+			}
+
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, fail1h, t1, policy)
+			ResetAccountGroupCredentialQuota(a, nil, nil, resetSeq, t2)
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, fail1m, t3, policy)
+
+			checkPeer := func(stage string) {
+				t.Helper()
+				if tc.credentialScope {
+					if !b.Quota.Exceeded || !b.Quota.NextRecoverAt.Equal(t3.Add(retryMinute)) {
+						t.Fatalf("%s: b retained stale credential deadline: %+v", stage, b.Quota)
+					}
+					if tc.sequenced && b.quotaRecordedSeq != 3 {
+						t.Fatalf("%s: b.quotaRecordedSeq = %d, want 3", stage, b.quotaRecordedSeq)
+					}
+					return
+				}
+				stB := existingModelState(b, modelKey)
+				if stB == nil || !stB.Quota.Exceeded || !stB.Quota.NextRecoverAt.Equal(t3.Add(retryMinute)) {
+					t.Fatalf("%s: b retained stale model deadline: %+v", stage, stB)
+				}
+				if tc.sequenced && stB.quotaRecordedSeq != 3 {
+					t.Fatalf("%s: b model quotaRecordedSeq = %d, want 3", stage, stB.quotaRecordedSeq)
+				}
+			}
+
+			checkPeer("after ApplyCredentialResultToAccountGroup")
+			ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, resetSeq, t2)
+			checkPeer("after delayed standalone reset")
+		})
+	}
+}

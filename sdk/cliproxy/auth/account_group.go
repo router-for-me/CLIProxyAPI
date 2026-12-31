@@ -801,7 +801,7 @@ func collectAccountGroupRecoveryFences(target *Auth, peers []*Auth, groupState *
 	return fences
 }
 
-func applyAccountGroupRecoveryFences(target *Auth, fences accountGroupRecoveryFences, now time.Time) bool {
+func applyAccountGroupAuthRecoveryFences(target *Auth, fences accountGroupRecoveryFences, now time.Time) bool {
 	if target == nil {
 		return false
 	}
@@ -846,6 +846,82 @@ func applyAccountGroupRecoveryFences(target *Auth, fences accountGroupRecoveryFe
 		target.FullQuotaResetAt = fences.allModelsResetAt
 		changed = true
 	}
+	return changed
+}
+
+func applyAccountGroupModelRecoveryFence(target *Auth, modelKey string, fences accountGroupRecoveryFences, materializeMissing bool, now time.Time) bool {
+	if target == nil || modelKey == "" {
+		return false
+	}
+	mSeq := fences.modelResetSeq[modelKey]
+	mAt := fences.modelResetAt[modelKey]
+	rSeq := max(mSeq, fences.allModelsResetSeq)
+	rAt := laterTime(mAt, fences.allModelsResetAt)
+	if rSeq == 0 && rAt.IsZero() {
+		return false
+	}
+	hasAllModelsFence := fences.allModelsResetSeq > 0 || !fences.allModelsResetAt.IsZero()
+	changed := false
+	state := existingModelState(target, modelKey)
+	if state == nil {
+		if !materializeMissing {
+			return false
+		}
+		preserveAuthOnlyRetryBeforeModelState(target, now)
+		promoteLegacyAuthQuotaBeforeModelState(target, now)
+		wrappedCred := target.Quota.Reason == "credential_quota" && target.Quota.NextRecoverAt.After(now)
+		state = ensureModelState(target, modelKey)
+		state.Status = StatusActive
+		if wrappedCred {
+			wrapFreshModelStateWithActiveCredentialQuota(target, state, now)
+		}
+		changed = true
+	} else if state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now) {
+		qSeq := modelStateQuotaRecordedSeq(state, now)
+		qObs := modelStateQuotaObservedAt(state, now)
+		fullFenced := hasAllModelsFence &&
+			accountGroupQuotaValuesFencedByValues(qSeq, qObs, fences.allModelsResetSeq, fences.allModelsResetAt)
+		verifyFenced := !state.quotaForceCooldownUntil.After(now) &&
+			accountGroupQuotaValuesFencedByValues(qSeq, qObs, mSeq, mAt)
+		if fullFenced || verifyFenced {
+			if fullFenced {
+				clearModelQuotaForceDeadline(state)
+			}
+			stripDirectModelQuota(target, state, rSeq, rAt, now)
+			changed = true
+		}
+	} else if shadow := state.credentialQuotaShadow; shadow != nil && shadow.Quota.Exceeded && shadow.Quota.Reason == "quota" && shadow.Quota.NextRecoverAt.After(now) {
+		shadowSeq := max(modelStateQuotaRecordedSeq(shadow, now), state.quotaRecordedSeq)
+		shadowObs := laterTime(modelStateQuotaObservedAt(shadow, now), state.QuotaObservedAt)
+		fullFenced := hasAllModelsFence &&
+			accountGroupQuotaValuesFencedByValues(shadowSeq, shadowObs, fences.allModelsResetSeq, fences.allModelsResetAt)
+		verifyFenced := !shadow.quotaForceCooldownUntil.After(now) &&
+			accountGroupQuotaValuesFencedByValues(shadowSeq, shadowObs, mSeq, mAt)
+		if fullFenced || verifyFenced {
+			if fullFenced {
+				clearModelQuotaForceDeadline(shadow)
+			}
+			stripWrappedShadowModelQuota(target, state, rSeq, rAt, now)
+			changed = true
+		}
+	}
+	if rSeq > state.quotaResetSeq {
+		state.quotaResetSeq = rSeq
+		changed = true
+	}
+	if !rAt.IsZero() && rAt.After(state.QuotaResetFenceAt) {
+		state.QuotaResetFenceAt = rAt
+		changed = true
+	}
+	return changed
+}
+
+func applyAccountGroupRecoveryFences(target *Auth, fences accountGroupRecoveryFences, now time.Time) bool {
+	if target == nil {
+		return false
+	}
+	changed := applyAccountGroupAuthRecoveryFences(target, fences, now)
+	hasAllModelsFence := fences.allModelsResetSeq > 0 || !fences.allModelsResetAt.IsZero()
 	if len(fences.modelResetSeq) == 0 && len(fences.modelResetAt) == 0 && (!hasAllModelsFence || len(target.ModelStates) == 0) {
 		return changed
 	}
@@ -879,63 +955,79 @@ func applyAccountGroupRecoveryFences(target *Auth, fences accountGroupRecoveryFe
 	}
 	sort.Strings(modelKeys)
 	for _, modelKey := range modelKeys {
-		mSeq := fences.modelResetSeq[modelKey]
-		mAt := fences.modelResetAt[modelKey]
-		rSeq := max(mSeq, fences.allModelsResetSeq)
-		rAt := laterTime(mAt, fences.allModelsResetAt)
-		if rSeq == 0 && rAt.IsZero() {
-			continue
-		}
-		state := existingModelState(target, modelKey)
-		if state == nil {
-			preserveAuthOnlyRetryBeforeModelState(target, now)
-			promoteLegacyAuthQuotaBeforeModelState(target, now)
-			wrappedCred := target.Quota.Reason == "credential_quota" && target.Quota.NextRecoverAt.After(now)
-			state = ensureModelState(target, modelKey)
-			state.Status = StatusActive
-			if wrappedCred {
-				wrapFreshModelStateWithActiveCredentialQuota(target, state, now)
-			}
-			changed = true
-		} else if state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now) {
-			qSeq := modelStateQuotaRecordedSeq(state, now)
-			qObs := modelStateQuotaObservedAt(state, now)
-			fullFenced := hasAllModelsFence &&
-				accountGroupQuotaValuesFencedByValues(qSeq, qObs, fences.allModelsResetSeq, fences.allModelsResetAt)
-			verifyFenced := !state.quotaForceCooldownUntil.After(now) &&
-				accountGroupQuotaValuesFencedByValues(qSeq, qObs, mSeq, mAt)
-			if fullFenced || verifyFenced {
-				if fullFenced {
-					clearModelQuotaForceDeadline(state)
-				}
-				stripDirectModelQuota(target, state, rSeq, rAt, now)
-				changed = true
-			}
-		} else if shadow := state.credentialQuotaShadow; shadow != nil && shadow.Quota.Exceeded && shadow.Quota.Reason == "quota" && shadow.Quota.NextRecoverAt.After(now) {
-			shadowSeq := max(modelStateQuotaRecordedSeq(shadow, now), state.quotaRecordedSeq)
-			shadowObs := laterTime(modelStateQuotaObservedAt(shadow, now), state.QuotaObservedAt)
-			fullFenced := hasAllModelsFence &&
-				accountGroupQuotaValuesFencedByValues(shadowSeq, shadowObs, fences.allModelsResetSeq, fences.allModelsResetAt)
-			verifyFenced := !shadow.quotaForceCooldownUntil.After(now) &&
-				accountGroupQuotaValuesFencedByValues(shadowSeq, shadowObs, mSeq, mAt)
-			if fullFenced || verifyFenced {
-				if fullFenced {
-					clearModelQuotaForceDeadline(shadow)
-				}
-				stripWrappedShadowModelQuota(target, state, rSeq, rAt, now)
-				changed = true
-			}
-		}
-		if rSeq > state.quotaResetSeq {
-			state.quotaResetSeq = rSeq
-			changed = true
-		}
-		if !rAt.IsZero() && rAt.After(state.QuotaResetFenceAt) {
-			state.QuotaResetFenceAt = rAt
+		if applyAccountGroupModelRecoveryFence(target, modelKey, fences, true, now) {
 			changed = true
 		}
 	}
 	return changed
+}
+
+func applyAccountGroupRecoveryFencesForScope(target *Auth, fences accountGroupRecoveryFences, modelKey string, credentialScope bool, now time.Time) bool {
+	if target == nil {
+		return false
+	}
+	changed := applyAccountGroupAuthRecoveryFences(target, fences, now)
+	hasAllModelsFence := fences.allModelsResetSeq > 0 || !fences.allModelsResetAt.IsZero()
+	if credentialScope {
+		if hasAllModelsFence && len(target.ModelStates) > 0 {
+			modelKeys := make([]string, 0, len(target.ModelStates))
+			for key, state := range target.ModelStates {
+				if key != "" && state != nil {
+					modelKeys = append(modelKeys, key)
+				}
+			}
+			sort.Strings(modelKeys)
+			for _, key := range modelKeys {
+				if applyAccountGroupModelRecoveryFence(target, key, fences, false, now) {
+					changed = true
+				}
+			}
+		}
+		if modelKey != "" && (fences.modelResetSeq[modelKey] > 0 || !fences.modelResetAt[modelKey].IsZero()) {
+			if applyAccountGroupModelRecoveryFence(target, modelKey, fences, true, now) {
+				changed = true
+			}
+		}
+		return changed
+	}
+	if modelKey != "" {
+		materialize := fences.modelResetSeq[modelKey] > 0 || !fences.modelResetAt[modelKey].IsZero()
+		if applyAccountGroupModelRecoveryFence(target, modelKey, fences, materialize, now) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func accountGroupQuotaFencedByRecoveryFences(fences accountGroupRecoveryFences, modelKey string, credentialScope bool, recordedSeq uint64, observedAt time.Time) bool {
+	if accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, fences.allModelsResetSeq, fences.allModelsResetAt) {
+		return true
+	}
+	if credentialScope || modelKey == "" {
+		if accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, fences.credResetSeq, fences.credResetAt) {
+			return true
+		}
+	}
+	if modelKey != "" {
+		if accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, fences.modelResetSeq[modelKey], fences.modelResetAt[modelKey]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) collectAccountGroupRecoveryFencesLocked(target *Auth, group string) accountGroupRecoveryFences {
+	if m == nil || target == nil || group == "" {
+		return accountGroupRecoveryFences{}
+	}
+	var peers []*Auth
+	for id, peer := range m.auths {
+		if id == target.ID || peer == nil || accountGroupKey(peer) != group || m.cooldownDisabledForAuth(peer) {
+			continue
+		}
+		peers = append(peers, peer)
+	}
+	return collectAccountGroupRecoveryFences(target, peers, m.accountGroupQuotas[group])
 }
 
 func inheritAccountGroupQuotaCooldowns(target *Auth, peers []*Auth, groupState *accountGroupQuotaState, now time.Time, policy CredentialResultPolicy) bool {
@@ -1830,19 +1922,29 @@ func ApplyAccountGroupQuotaCooldown(reporter *Auth, peers []*Auth, model string,
 			return nil
 		}
 	}
+	allMembers := make([]*Auth, 0, len(peers)+1)
+	allMembers = append(allMembers, reporter)
+	for _, peer := range peers {
+		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group {
+			continue
+		}
+		allMembers = append(allMembers, peer)
+	}
 	var changed []*Auth
 	for _, peer := range peers {
 		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
 			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
 			continue
 		}
+		fences := collectAccountGroupRecoveryFences(peer, allMembers, nil)
+		fencesChanged := applyAccountGroupRecoveryFencesForScope(peer, fences, modelKey, credentialScope, now)
 		var updated bool
 		if credentialScope {
 			updated = applySiblingCredentialQuota(peer, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
 		} else {
 			updated = applySiblingModelQuota(peer, modelKey, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
 		}
-		if updated {
+		if fencesChanged || updated {
 			peer.UpdatedAt = now
 			changed = append(changed, peer)
 		}
@@ -2196,7 +2298,8 @@ func syncAccountGroupQuotasForSuccess(target *Auth, peers []*Auth, groupState *a
 			return
 		}
 		blockedCred = true
-		if applySiblingCredentialQuota(target, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now) {
+		fencesChanged := applyAccountGroupRecoveryFencesForScope(target, fences, "", true, now)
+		if applySiblingCredentialQuota(target, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now) || fencesChanged {
 			syncedCred = true
 		}
 	}
@@ -2212,7 +2315,8 @@ func syncAccountGroupQuotasForSuccess(target *Auth, peers []*Auth, groupState *a
 			return
 		}
 		blockedModel = true
-		if applySiblingModelQuota(target, modelKey, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now) {
+		fencesChanged := applyAccountGroupRecoveryFencesForScope(target, fences, modelKey, false, now)
+		if applySiblingModelQuota(target, modelKey, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now) || fencesChanged {
 			syncedModel = true
 		}
 	}
@@ -2416,13 +2520,19 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 			}
 			copyCooldown = copyCooldown.Clone()
 		}
+		fences := m.collectAccountGroupRecoveryFencesLocked(sibling, group)
+		if accountGroupQuotaFencedByRecoveryFences(fences, modelKey, credentialScope, copySeq, copyObs) {
+			return false
+		}
 		if credentialScope {
 			if modelKey != "" && accountGroupQuotaValuesFencedByPeerModel(sibling, modelKey, copySeq, copyObs) {
 				return false
 			}
-			return applySiblingCredentialQuota(sibling, copyCooldown, copyErr, copyMsg, copySeq, copyObs, now)
+			fencesChanged := applyAccountGroupRecoveryFencesForScope(sibling, fences, modelKey, true, now)
+			return applySiblingCredentialQuota(sibling, copyCooldown, copyErr, copyMsg, copySeq, copyObs, now) || fencesChanged
 		}
-		return applySiblingModelQuota(sibling, modelKey, copyCooldown, copyErr, copyMsg, copySeq, copyObs, now)
+		fencesChanged := applyAccountGroupRecoveryFencesForScope(sibling, fences, modelKey, false, now)
+		return applySiblingModelQuota(sibling, modelKey, copyCooldown, copyErr, copyMsg, copySeq, copyObs, now) || fencesChanged
 	})
 }
 
@@ -2874,11 +2984,13 @@ func (m *Manager) updateAccountGroupSiblings(ctx context.Context, reporter *Auth
 		if m.cooldownStore != nil {
 			recordsBefore = m.cooldownStateRecordsForAuthLocked(sibling, now)
 		}
+		hadCredQuota := hasActiveAuthQuotaCooldown(sibling, now)
 		if !apply(sibling, m.currentExecutionSeq()) {
 			m.mu.Unlock()
 			release()
 			continue
 		}
+		refreshCredScope := credentialScope || (hadCredQuota && !hasActiveAuthQuotaCooldown(sibling, now))
 		sibling.Generation++
 		sibling.UpdatedAt = now
 		_ = m.persistLocked(ctx, sibling)
@@ -2888,7 +3000,7 @@ func (m *Manager) updateAccountGroupSiblings(ctx context.Context, reporter *Auth
 		release()
 
 		if m.scheduler != nil {
-			m.scheduler.upsertAuthResult(snapshot, targetModels, credentialScope)
+			m.scheduler.upsertAuthResult(snapshot, targetModels, refreshCredScope)
 		}
 		if cooldownChanged {
 			m.persistCooldownStates(context.Background())
