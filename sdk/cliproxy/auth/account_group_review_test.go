@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
@@ -31,6 +32,40 @@ func reviewQuotaExceeded(auth *Auth, model string, credentialScope bool) bool {
 	}
 	state := existingModelState(auth, model)
 	return state != nil && state.Quota.Exceeded
+}
+
+func TestAccountGroupUnsequencedQuotaIsNotCopiedPastPeerReset(t *testing.T) {
+	const model = "claude-review-fenced-source"
+	for name, credentialScope := range map[string]bool{"credential": true, "model": false} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			a, b := reviewQuotaPair(now.Add(-time.Hour))
+			ApplyCredentialResult(a, reviewQuotaFailure(a.ID, model, credentialScope), now, CredentialResultPolicy{})
+			staleA := a.Clone()
+			ResetAccountGroupCredentialQuota(b, nil, nil, 0, now.Add(time.Second))
+
+			ApplyAccountGroupQuotaCooldown(staleA, []*Auth{b}, model, credentialScope, now.Add(2*time.Second), CredentialResultPolicy{})
+			if reviewQuotaExceeded(b, model, credentialScope) {
+				t.Fatalf("SDK propagation reinstated a pre-reset quota: %+v %+v", b.Quota, existingModelState(b, model))
+			}
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, login := range []*Auth{staleA, b} {
+				if _, err := manager.Register(WithSkipPersist(context.Background()), login.Clone()); err != nil {
+					t.Fatalf("Register: %v", err)
+				}
+			}
+			manager.mu.Lock()
+			manager.auths[a.ID] = staleA.Clone()
+			manager.auths[b.ID] = b.Clone()
+			manager.accountGroupQuotas = nil
+			manager.mu.Unlock()
+			manager.coolAccountGroupSiblings(context.Background(), staleA.Clone(), model, "", credentialScope)
+			if got := mustAccountGroupAuth(t, manager, b.ID); reviewQuotaExceeded(got, model, credentialScope) {
+				t.Fatalf("manager sweep reinstated a pre-reset quota: %+v %+v", got.Quota, existingModelState(got, model))
+			}
+		})
+	}
 }
 
 func TestAccountGroupDisabledModelQuotaStillSupersedesRelease(t *testing.T) {

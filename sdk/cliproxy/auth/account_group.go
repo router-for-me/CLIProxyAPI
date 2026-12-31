@@ -1186,6 +1186,14 @@ func peerModelQuotaFencedByGroup(peer *Auth, modelKey string, groupFences accoun
 			(modelFenceAdvances && untracked))
 }
 
+// accountGroupQuotaSourceFenced reports whether source's quota predates a recovery fence of its account group, judged against source's own reset watermarks so that unsequenced quotas are covered.
+func accountGroupQuotaSourceFenced(source *Auth, modelKey string, credentialScope bool, groupFences accountGroupRecoveryFences, recordedSeq uint64, observedAt, now time.Time) bool {
+	if credentialScope {
+		return peerCredentialQuotaFencedByGroup(source, groupFences, recordedSeq, observedAt, now)
+	}
+	return peerModelQuotaFencedByGroup(source, modelKey, groupFences, recordedSeq, observedAt, now)
+}
+
 func copyAccountGroupPeerQuotas(target *Auth, peers []*Auth, groupState *accountGroupQuotaState, now time.Time) bool {
 	if target == nil || now.IsZero() || isAuthDisabled(target) || hasUnauthorizedAuthFailure(target) {
 		return false
@@ -2266,6 +2274,11 @@ func ApplyAccountGroupQuotaCooldown(reporter *Auth, peers []*Auth, model string,
 		}
 		allMembers = append(allMembers, peer)
 	}
+	// The reporter may not have been reached by a peer's reset yet, so fence its quota against the whole group before copying it.
+	groupFences := collectAccountGroupRecoveryFencesForGroup(group, "", allMembers, nil)
+	if accountGroupQuotaSourceFenced(reporter, modelKey, credentialScope, groupFences, recordedSeq, observedAt, now) {
+		return nil
+	}
 	var changed []*Auth
 	for _, peer := range peers {
 		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
@@ -2845,6 +2858,9 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 				accountGroupQuotaValuesFencedByPeer(liveReporter, modelKey, copySeq, copyObs) {
 				return false
 			}
+			if accountGroupQuotaSourceFenced(liveReporter, modelKey, true, m.collectAccountGroupRecoveryFencesLocked(liveReporter, group), copySeq, copyObs, now) {
+				return false
+			}
 			copyCooldown = copyCooldown.Clone()
 		} else {
 			if accountGroupQuotaValuesFencedByPeerModel(liveReporter, modelKey, recordedSeq, observedAt) {
@@ -2855,7 +2871,8 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 				return false
 			}
 			if m.accountGroupQuotaFencedLocked(group, modelKey, false, copySeq, copyObs) ||
-				accountGroupQuotaValuesFencedByPeerModel(liveReporter, modelKey, copySeq, copyObs) {
+				accountGroupQuotaValuesFencedByPeerModel(liveReporter, modelKey, copySeq, copyObs) ||
+				accountGroupQuotaSourceFenced(liveReporter, modelKey, false, m.collectAccountGroupRecoveryFencesLocked(liveReporter, group), copySeq, copyObs, now) {
 				return false
 			}
 			copyCooldown = copyCooldown.Clone()
