@@ -23,6 +23,11 @@ import (
 // turn order, resolves synthetic parents, and verifies one rule evaluation per send.
 func runCodexDuplexPayloadTurns(t *testing.T, rules config.PayloadConfig, turns []string, compat, useSIWC bool, clientHeaders ...http.Header) [][]byte {
 	t.Helper()
+	return runCodexDuplexPayloadTurnsWithManager(t, nil, rules, turns, compat, useSIWC, clientHeaders...)
+}
+
+func runCodexDuplexPayloadTurnsWithManager(t *testing.T, manager *cliproxyauth.Manager, rules config.PayloadConfig, turns []string, compat, useSIWC bool, clientHeaders ...http.Header) [][]byte {
+	t.Helper()
 	captured := make(chan []byte, len(turns))
 	serverDone := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +65,9 @@ func runCodexDuplexPayloadTurns(t *testing.T, rules config.PayloadConfig, turns 
 				continue
 			}
 			if ojson.GetBytes(body, "type").String() == "response.steer" {
-				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer.accepted","steer":{"id":"s1","previous_response_id":"r0"}}`)); errWrite != nil {
+				parent := ojson.GetBytes(body, "previous_response_id").String()
+				accepted := fmt.Sprintf(`{"type":"response.steer.accepted","steer":{"id":"s1","previous_response_id":%q}}`, parent)
+				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(accepted)); errWrite != nil {
 					t.Error(errWrite)
 					return
 				}
@@ -96,6 +103,11 @@ func runCodexDuplexPayloadTurns(t *testing.T, rules config.PayloadConfig, turns 
 	opts := core.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, ResponseFormat: sdktranslator.FormatOpenAIResponse, Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name(), core.FinalizedResponseFormatCallbackMetadataKey: func(string) { finalized.Add(1) }}}
 	if len(clientHeaders) > 0 {
 		opts.Headers = clientHeaders[0].Clone()
+	}
+	if manager != nil {
+		manager.SetConfig(cfg)
+		ctx = cliproxyauth.WithFreshRequestContinuitySession(ctx)
+		manager.PinPayloadSnapshot(ctx, &opts)
 	}
 	before := helps.PayloadConfigEvaluationCount()
 	result, errExecute := exec.ExecuteStream(ctx, auth, core.Request{Model: model, Payload: []byte(turns[0])}, opts)
@@ -145,6 +157,41 @@ func runCodexDuplexPayloadTurns(t *testing.T, rules config.PayloadConfig, turns 
 	}
 	<-serverDone
 	return bodies
+}
+
+func TestCodexDuplexPayloadSnapshotPerExplicitTurn(t *testing.T) {
+	rules := func(version string) *config.PayloadConfig {
+		return &config.PayloadConfig{Override: []config.PayloadRule{{
+			Models: []config.PayloadModelRule{{Name: "*"}},
+			Params: map[string]any{"metadata.version": version},
+		}}}
+	}
+	versions := []*config.PayloadConfig{rules("first"), rules("second"), {}, nil}
+	var calls atomic.Int32
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.SetPayloadProvider(func() *config.PayloadConfig {
+		i := int(calls.Add(1)) - 1
+		if i >= len(versions) {
+			t.Error("unexpected provider call")
+			return nil
+		}
+		return versions[i]
+	})
+	bodies := runCodexDuplexPayloadTurnsWithManager(t, manager, *rules("static"), []string{
+		`{"input":[]}`,
+		`{"type":"response.create","input":[]}`,
+		`{"type":"response.steer","previous_response_id":"r1","input":"continue"}`,
+		`{"type":"response.append","input":[]}`,
+		`{"type":"response.create","input":[]}`,
+	}, false, false)
+	for i, want := range []string{"first", "second", "second", "", "static"} {
+		if got := ojson.GetBytes(bodies[i], "metadata.version").String(); got != want {
+			t.Errorf("frame %d: version = %q, want %q", i, got, want)
+		}
+	}
+	if got := int(calls.Load()); got != len(versions) {
+		t.Errorf("provider called %d times, want %d", got, len(versions))
+	}
 }
 
 func TestCodexDuplexPayloadInstructionsDoNotAccumulate(t *testing.T) {

@@ -363,6 +363,9 @@ type Options struct {
 	// PayloadSnapshot replaces the executor's configured rules for this execution.
 	// It is read-only, including all nested slices and maps.
 	PayloadSnapshot *config.PayloadConfig `json:"-" yaml:"-"`
+	// WebsocketTurnPayload supplies a fresh snapshot only for explicit follow-up
+	// turns on a duplex stream. Retries and steering reuse the turn's snapshot.
+	WebsocketTurnPayload func() *config.PayloadConfig `json:"-" yaml:"-"`
 	// KeepTopLevelEffort tells SIWC request-body rules to keep the resolved
 	// top-level reasoning.effort when configuration_update items are collapsed.
 	KeepTopLevelEffort bool

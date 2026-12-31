@@ -458,6 +458,11 @@ func (m *Manager) PinPayloadSnapshot(ctx context.Context, opts *cliproxyexecutor
 	if m == nil || opts == nil || opts.PayloadSnapshot != nil {
 		return
 	}
+	if cliproxyexecutor.WebsocketInputFromContext(ctx) != nil {
+		// Follow-up turns bypass dispatch and must not reuse the initial
+		// continuity session or capture a provider that may be replaced.
+		opts.WebsocketTurnPayload = m.websocketTurnPayload
+	}
 	provider := m.payloadProvider.Load()
 	if session := continuitySessionFromContext(ctx); session != nil {
 		provider = session.requestPayloadProvider(m, provider)
@@ -465,6 +470,13 @@ func (m *Manager) PinPayloadSnapshot(ctx context.Context, opts *cliproxyexecutor
 	if provider != nil {
 		opts.PayloadSnapshot = provider.load()
 	}
+}
+
+func (m *Manager) websocketTurnPayload() *internalconfig.PayloadConfig {
+	if provider := m.payloadProvider.Load(); provider != nil {
+		return provider.load()
+	}
+	return nil
 }
 
 // SetResultPolicy sets an execution result policy invoked before in-memory quota mutations and persistence.

@@ -455,6 +455,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			nextReq.Payload = payload
 			nextOpts.OriginalRequest = payload
 			nextOpts.Headers = turnHeaders
+			if opts.WebsocketTurnPayload != nil {
+				nextOpts.PayloadSnapshot = opts.WebsocketTurnPayload()
+			}
 			turnBaseModel := thinking.ParseSuffix(nextReq.Model).ModelName
 			if turnIsCompat := e.resolveCodexModelIsCompat(auth, nextReq, turnBaseModel); e.shouldCompactCompatResponsesTrigger(turnIsCompat, nextReq, nextOpts) {
 				if _, errExpand := e.expandCodexResponsesCompaction(streamCtx, auth, &nextReq, &nextOpts, turnBaseModel); errExpand != nil {
@@ -500,6 +503,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					_ = snapshotDoc.SetRawBytes("service_tier", []byte(serviceTier.Raw))
 				}
 				compactionSettings := &codexWebsocketPrepared{
+					payloadSnapshot:          nextOpts.PayloadSnapshot,
 					to:                       sdktranslator.FromString("codex"),
 					clientBody:               snapshotDoc.Bytes(),
 					unconfiguredInstructions: strings.Clone(snapshotDoc.Get("instructions").Raw),
@@ -720,6 +724,20 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					steerOpts := opts
 					steerOpts.OriginalRequest = payload
 					steerOpts.Headers = steerHeaders
+					// Select by the submitted parent before user rules can rewrite it.
+					if opts.WebsocketTurnPayload != nil {
+						parent := ojson.GetBytesNoCopy(payload, "previous_response_id").String()
+						metadataMu.Lock()
+						if parent == "" {
+							parent = latestTurnResponseID
+						}
+						settings := responseSettings[parent]
+						if settings == nil {
+							settings = current
+						}
+						steerOpts.PayloadSnapshot = settings.payloadSnapshot
+						metadataMu.Unlock()
+					}
 					steerBaseModel := thinking.ParseSuffix(req.Model).ModelName
 					steerIsCompat, errExpand := e.expandCodexResponsesCompaction(streamCtx, auth, &steerReq, &steerOpts, steerBaseModel)
 					if errExpand != nil {
