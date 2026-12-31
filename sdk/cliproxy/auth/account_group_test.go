@@ -9662,3 +9662,161 @@ func TestAccountGroupExpiredCredentialWrapUsesIndependentNonQuotaSeq(t *testing.
 		})
 	}
 }
+
+func TestAccountGroupSequenceOnlyRecoveryFenceReportsChangedPeers(t *testing.T) {
+	base := time.Date(2026, time.January, 16, 12, 0, 0, 0, time.UTC)
+	now := base.Add(10 * time.Minute)
+	retryLong := 2 * time.Hour
+	policy := CredentialResultPolicy{}
+
+	newGroup := func(prefix string) func(label string, offset time.Duration) *Auth {
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		return func(label string, offset time.Duration) *Auth {
+			auth := claudeLoginAuth(prefix+"-"+label+"-"+uuid.NewString(), accountUUID, base.Add(offset))
+			auth.Metadata["organization_uuid"] = orgUUID
+			return auth
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scope", credentialScope: true},
+		{name: "model scope", credentialScope: false},
+	} {
+		t.Run("ApplyAccountGroupQuotaRelease reports healthy peer fence mutation/"+tc.name, func(t *testing.T) {
+			model := "claude-seq-fence-rel-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			makeAuth := newGroup("seq-fence-rel")
+			a := makeAuth("a", 0)
+			b := makeAuth("b", time.Minute)
+
+			changed := ApplyAccountGroupQuotaRelease(a, []*Auth{b}, model, tc.credentialScope, 3, time.Time{}, time.Time{}, now, policy)
+			if len(changed) != 1 || changed[0] != b {
+				t.Fatalf("first release changed = %v, want [b]", changed)
+			}
+			if tc.credentialScope {
+				if b.quotaResetSeq != 3 {
+					t.Fatalf("b.quotaResetSeq = %d, want 3", b.quotaResetSeq)
+				}
+			} else if stB := existingModelState(b, modelKey); stB == nil || stB.quotaResetSeq != 3 {
+				t.Fatalf("b model quotaResetSeq = %+v, want 3", stB)
+			}
+
+			repeat := ApplyAccountGroupQuotaRelease(a, []*Auth{b}, model, tc.credentialScope, 3, time.Time{}, time.Time{}, now, policy)
+			if len(repeat) != 0 {
+				t.Fatalf("repeated release changed = %v, want empty", repeat)
+			}
+
+			if !tc.credentialScope {
+				bExisting := makeAuth("b-existing", 2*time.Minute)
+				bExisting.ModelStates = map[string]*ModelState{modelKey: {Status: StatusActive}}
+				changedExisting := ApplyAccountGroupQuotaRelease(a, []*Auth{bExisting}, model, false, 3, time.Time{}, time.Time{}, now, policy)
+				if len(changedExisting) != 1 || changedExisting[0] != bExisting {
+					t.Fatalf("existing healthy model state release changed = %v, want [bExisting]", changedExisting)
+				}
+				if st := existingModelState(bExisting, modelKey); st == nil || st.quotaResetSeq != 3 {
+					t.Fatalf("bExisting model quotaResetSeq = %+v, want 3", st)
+				}
+				if repeatExisting := ApplyAccountGroupQuotaRelease(a, []*Auth{bExisting}, model, false, 3, time.Time{}, time.Time{}, now, policy); len(repeatExisting) != 0 {
+					t.Fatalf("repeated existing healthy model state release changed = %v, want empty", repeatExisting)
+				}
+			}
+		})
+
+		t.Run("ApplyCredentialResultToAccountGroup returns peer holding fence after verifier removed/"+tc.name, func(t *testing.T) {
+			model := "claude-seq-fence-combined-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			makeAuth := newGroup("seq-fence-combined")
+			a := makeAuth("a", 0)
+			b := makeAuth("b", time.Minute)
+
+			ApplyCredentialResultToAccountGroup(a, nil, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryLong,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			}, now, policy)
+
+			_, changedPeers := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      3,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+			}, now.Add(time.Second), policy)
+			if len(changedPeers) != 1 || changedPeers[0] != b {
+				t.Fatalf("verify changedPeers = %v, want [b]", changedPeers)
+			}
+
+			committedB := b.Clone()
+			ApplyCredentialResultToAccountGroup(committedB, nil, Result{
+				AuthID:          committedB.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    2,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryLong,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "stale pre-verify quota"},
+			}, now.Add(2*time.Second), policy)
+			if committedB.Unavailable || committedB.Quota.Exceeded {
+				t.Fatalf("stale seq2 quota 429 was not fenced after verifier removal: unavail=%v quota=%+v", committedB.Unavailable, committedB.Quota)
+			}
+			if stB := existingModelState(committedB, modelKey); stB != nil && (stB.Unavailable || stB.Quota.Exceeded) {
+				t.Fatalf("stale seq2 model quota 429 was not fenced after verifier removal: %+v", stB)
+			}
+		})
+
+		t.Run("Inherit and Reconcile report sequence-only fence import/"+tc.name, func(t *testing.T) {
+			model := "claude-seq-fence-import-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			makeAuth := newGroup("seq-fence-import")
+			a := makeAuth("a", 0)
+			if tc.credentialScope {
+				a.quotaResetSeq = 3
+			} else {
+				a.ModelStates = map[string]*ModelState{modelKey: {Status: StatusActive, quotaResetSeq: 3}}
+			}
+
+			c := makeAuth("c", time.Minute)
+			if !InheritAccountGroupQuotaCooldowns(c, []*Auth{a}, now, policy) {
+				t.Fatal("InheritAccountGroupQuotaCooldowns returned false for sequence-only fence import")
+			}
+			if tc.credentialScope {
+				if c.quotaResetSeq != 3 {
+					t.Fatalf("c.quotaResetSeq = %d, want 3", c.quotaResetSeq)
+				}
+			} else if stC := existingModelState(c, modelKey); stC == nil || stC.quotaResetSeq != 3 {
+				t.Fatalf("c model quotaResetSeq = %+v, want 3", stC)
+			}
+			if InheritAccountGroupQuotaCooldowns(c, []*Auth{a}, now, policy) {
+				t.Fatal("repeated InheritAccountGroupQuotaCooldowns returned true for unchanged fence")
+			}
+
+			d := makeAuth("d", 2*time.Minute)
+			memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(d, []*Auth{a}, now, policy)
+			if !memberChanged || len(changedPeers) != 0 {
+				t.Fatalf("ReconcileAccountGroupQuotaCooldowns = (%v, %v), want (true, [])", memberChanged, changedPeers)
+			}
+			if tc.credentialScope {
+				if d.quotaResetSeq != 3 {
+					t.Fatalf("d.quotaResetSeq = %d, want 3", d.quotaResetSeq)
+				}
+			} else if stD := existingModelState(d, modelKey); stD == nil || stD.quotaResetSeq != 3 {
+				t.Fatalf("d model quotaResetSeq = %+v, want 3", stD)
+			}
+			if memberChanged2, changedPeers2 := ReconcileAccountGroupQuotaCooldowns(d, []*Auth{a}, now, policy); memberChanged2 || len(changedPeers2) != 0 {
+				t.Fatalf("repeated ReconcileAccountGroupQuotaCooldowns = (%v, %v), want (false, [])", memberChanged2, changedPeers2)
+			}
+		})
+	}
+}

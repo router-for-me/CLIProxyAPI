@@ -295,15 +295,16 @@ func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallba
 		if executionSeq > 0 && sibling.quotaRecordedSeq > 0 && executionSeq <= sibling.quotaRecordedSeq {
 			return false
 		}
+		advanced := false
 		if recoverySeq > sibling.quotaResetSeq {
 			sibling.quotaResetSeq = recoverySeq
+			advanced = true
 		}
-		if !releaseFenceAt.IsZero() {
-			advanced := releaseFenceAt.After(sibling.QuotaResetAt)
-			sibling.QuotaResetAt = laterTime(sibling.QuotaResetAt, releaseFenceAt)
-			return advanced
+		if !releaseFenceAt.IsZero() && releaseFenceAt.After(sibling.QuotaResetAt) {
+			sibling.QuotaResetAt = releaseFenceAt
+			advanced = true
 		}
-		return false
+		return advanced
 	}
 	if siblingRecordedSeq := authQuotaRecordedSeq(sibling, now); executionSeq > 0 && siblingRecordedSeq > 0 && executionSeq <= siblingRecordedSeq {
 		return false
@@ -462,16 +463,15 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 	}
 	if state == nil {
 		if recoverySeq > 0 || !releaseFenceAt.IsZero() {
-			promoted := preserveAuthOnlyRetryBeforeModelState(sibling, now)
-			promotedQuota := promoteLegacyAuthQuotaBeforeModelState(sibling, now)
+			preserveAuthOnlyRetryBeforeModelState(sibling, now)
+			promoteLegacyAuthQuotaBeforeModelState(sibling, now)
 			state = ensureModelState(sibling, modelKey)
 			state.Status = StatusActive
 			state.quotaResetSeq = recoverySeq
 			if !releaseFenceAt.IsZero() {
 				state.QuotaResetFenceAt = releaseFenceAt
-				return true
 			}
-			return promoted || promotedQuota
+			return true
 		}
 		return false
 	}
@@ -504,6 +504,7 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 		if !startedBeforeSiblingQuota && !(executionSeq > 0 && stateQuotaSeq > 0 && executionSeq <= stateQuotaSeq) {
 			if recoverySeq > state.quotaResetSeq {
 				state.quotaResetSeq = recoverySeq
+				fenceAdvanced = true
 			}
 			if !releaseFenceAt.IsZero() {
 				if releaseFenceAt.After(state.QuotaResetFenceAt) {
@@ -609,6 +610,7 @@ func applyAccountGroupRecoveryFences(target *Auth, credResetSeq uint64, credRese
 	}
 	if credResetSeq > target.quotaResetSeq {
 		target.quotaResetSeq = credResetSeq
+		changed = true
 	}
 	if !credResetAt.IsZero() && credResetAt.After(target.QuotaResetAt) {
 		target.QuotaResetAt = credResetAt
@@ -653,6 +655,7 @@ func applyAccountGroupRecoveryFences(target *Auth, credResetSeq uint64, credRese
 			promoteLegacyAuthQuotaBeforeModelState(target, now)
 			state = ensureModelState(target, modelKey)
 			state.Status = StatusActive
+			changed = true
 		} else if state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now) {
 			if !state.quotaForceCooldownUntil.After(now) &&
 				accountGroupQuotaValuesFencedByValues(modelStateQuotaRecordedSeq(state, now), modelStateQuotaObservedAt(state, now), rSeq, rAt) {
@@ -670,6 +673,7 @@ func applyAccountGroupRecoveryFences(target *Auth, credResetSeq uint64, credRese
 		}
 		if rSeq > state.quotaResetSeq {
 			state.quotaResetSeq = rSeq
+			changed = true
 		}
 		if !rAt.IsZero() && rAt.After(state.QuotaResetFenceAt) {
 			state.QuotaResetFenceAt = rAt
