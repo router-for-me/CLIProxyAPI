@@ -861,6 +861,124 @@ func (m *Manager) recordAccountGroupQuotaLocked(group, modelKey string, credenti
 	entry.observedAt = laterTime(entry.observedAt, observedAt)
 }
 
+func (m *Manager) retainAuthAccountGroupQuotasLocked(auth *Auth, now time.Time) {
+	if m == nil || auth == nil || isAuthDisabled(auth) || hasUnauthorizedAuthFailure(auth) || m.cooldownDisabledForAuth(auth) {
+		return
+	}
+	group := accountGroupKey(auth)
+	if group == "" {
+		return
+	}
+	if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(auth, "", true, now); ok {
+		m.recordAccountGroupQuotaLocked(group, "", true, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+	}
+	if len(auth.ModelStates) == 0 {
+		return
+	}
+	modelKeys := make([]string, 0, len(auth.ModelStates))
+	for modelKey := range auth.ModelStates {
+		if modelKey != "" {
+			modelKeys = append(modelKeys, modelKey)
+		}
+	}
+	sort.Strings(modelKeys)
+	for _, modelKey := range modelKeys {
+		if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(auth, modelKey, false, now); ok {
+			m.recordAccountGroupQuotaLocked(group, modelKey, false, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+		}
+	}
+}
+
+func authHasAccountCooldownState(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	return auth.Unavailable ||
+		auth.Quota.Exceeded ||
+		!auth.NextRetryAfter.IsZero() ||
+		!auth.Quota.NextRecoverAt.IsZero() ||
+		!auth.QuotaObservedAt.IsZero() ||
+		!auth.QuotaResetAt.IsZero() ||
+		!auth.CredentialObservedAt.IsZero() ||
+		!auth.forceCooldownUntil.IsZero() ||
+		!auth.credentialRetryAfter.IsZero() ||
+		!auth.nonQuotaCooldownUntil.IsZero() ||
+		len(auth.ModelStates) > 0
+}
+
+func discardAccountGroupQuotaStateForIdentityChange(auth *Auth, now time.Time) bool {
+	if auth == nil {
+		return false
+	}
+	changed := authHasAccountCooldownState(auth) ||
+		auth.LastError != nil ||
+		auth.cooldownRecordedSeq != 0 ||
+		auth.quotaRecordedSeq != 0 ||
+		auth.nonQuotaCooldownRecordedSeq != 0 ||
+		auth.availabilityRecoveredSeq != 0 ||
+		auth.quotaResetSeq != 0 ||
+		auth.cooldownExpiredSeq != 0 ||
+		!auth.Quota.ObservedAt.IsZero() ||
+		len(auth.Quota.Signals) > 0
+	auth.Quota = QuotaState{}
+	auth.QuotaObservedAt = time.Time{}
+	auth.QuotaResetAt = time.Time{}
+	auth.CredentialObservedAt = time.Time{}
+	auth.cooldownRecordedSeq = 0
+	auth.quotaRecordedSeq = 0
+	auth.nonQuotaCooldownRecordedSeq = 0
+	auth.availabilityRecoveredSeq = 0
+	auth.quotaResetSeq = 0
+	auth.cooldownExpiredSeq = 0
+	auth.forceCooldownUntil = time.Time{}
+	auth.quotaForceCooldownUntil = time.Time{}
+	auth.credQuotaForceUntil = time.Time{}
+	auth.credentialRetryAfter = time.Time{}
+	auth.authCredentialRebindUntil = time.Time{}
+	auth.nonAuthCredentialRetryAfter = time.Time{}
+	auth.nonAuthCredentialLastError = nil
+	auth.nonAuthCredentialRebindUntil = time.Time{}
+	auth.nonQuotaCooldownUntil = time.Time{}
+	auth.forceCooldownSeeded = false
+	if !auth.Disabled && auth.Status != StatusDisabled {
+		auth.Unavailable = false
+		auth.NextRetryAfter = time.Time{}
+		auth.LastError = nil
+		auth.StatusMessage = ""
+		auth.Status = StatusActive
+	} else {
+		auth.NextRetryAfter = time.Time{}
+	}
+	for modelKey, state := range auth.ModelStates {
+		if state == nil || state.Status != StatusDisabled {
+			delete(auth.ModelStates, modelKey)
+			changed = true
+			continue
+		}
+		resetModelStateExecutionSeqWatermarks(state)
+		state.Quota = QuotaState{}
+		state.NextRetryAfter = time.Time{}
+		state.LastError = nil
+		state.QuotaObservedAt = time.Time{}
+		state.QuotaResetAt = time.Time{}
+		state.QuotaResetFenceAt = time.Time{}
+		state.NonQuota = nil
+		state.forceCooldownUntil = time.Time{}
+		state.quotaForceCooldownUntil = time.Time{}
+		state.nonQuotaCooldownUntil = time.Time{}
+		state.nonCapacityCooldownUntil = time.Time{}
+		state.nonAuthNonQuotaCooldownUntil = time.Time{}
+		state.nonAuthNonCapacityCooldownUntil = time.Time{}
+		state.credentialQuotaShadow = nil
+		state.credentialQuotaPropagated = false
+		state.UpdatedAt = now
+	}
+	if len(auth.ModelStates) == 0 {
+		auth.ModelStates = nil
+	}
+	return changed
+}
+
 func (m *Manager) releaseAccountGroupQuotaLocked(group, modelKey string, credentialScope bool, executionSeq, recoverySeq uint64, observedAt, startedAt, now time.Time) {
 	if m == nil || group == "" || (!credentialScope && modelKey == "") {
 		return

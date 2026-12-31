@@ -9307,3 +9307,191 @@ func TestAccountGroupRecoveryFenceImportClearsSupersededQuotas(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupIdentityChangeDiscardsOldAccountQuota(t *testing.T) {
+	base := time.Date(2026, time.January, 15, 12, 0, 0, 0, time.UTC)
+
+	newLogin := func(id, accountUUID, orgUUID string, offset time.Duration) *Auth {
+		auth := claudeLoginAuth(id, accountUUID, base.Add(offset))
+		auth.Metadata["organization_uuid"] = orgUUID
+		return auth
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scope", credentialScope: true},
+		{name: "model scope", credentialScope: false},
+	} {
+		t.Run("fresh replacement auth switches account/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-identity-switch-acct-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			accountA, orgA := uuid.NewString(), uuid.NewString()
+			accountB, orgB := uuid.NewString(), uuid.NewString()
+			a1 := newLogin("identity-a1-"+uuid.NewString(), accountA, orgA, 0)
+			b1 := newLogin("identity-b1-"+uuid.NewString(), accountB, orgB, time.Minute)
+			a2 := newLogin("identity-a2-"+uuid.NewString(), accountA, orgA, 2*time.Minute)
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a1, b1} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			retryHour := time.Hour
+			manager.MarkResult(ctx, Result{
+				AuthID:          a1.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    manager.NextExecutionSeq(),
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account A quota"},
+			})
+
+			replacement := newLogin(a1.ID, accountB, orgB, 3*time.Minute)
+			if _, errUpd := manager.Update(WithSkipPersist(ctx), replacement); errUpd != nil {
+				t.Fatalf("Update(replacement): %v", errUpd)
+			}
+
+			gotA1 := mustAccountGroupAuth(t, manager, a1.ID)
+			gotB1 := mustAccountGroupAuth(t, manager, b1.ID)
+			for label, got := range map[string]*Auth{"a1": gotA1, "b1": gotB1} {
+				if got.Unavailable || got.Quota.Exceeded {
+					t.Fatalf("%s unexpectedly carried old account quota: unavail=%v quota=%+v", label, got.Unavailable, got.Quota)
+				}
+				if st := existingModelState(got, modelKey); st != nil && (st.Unavailable || st.Quota.Exceeded) {
+					t.Fatalf("%s unexpectedly carried old account model quota: %+v", label, st)
+				}
+			}
+
+			if _, errReg := manager.Register(WithSkipPersist(ctx), a2); errReg != nil {
+				t.Fatalf("Register(a2): %v", errReg)
+			}
+			gotA2 := mustAccountGroupAuth(t, manager, a2.ID)
+			if tc.credentialScope {
+				if !gotA2.Unavailable || !gotA2.Quota.Exceeded || gotA2.Quota.Reason != "credential_quota" {
+					t.Fatalf("new account A login a2 did not inherit retained quota: unavail=%v quota=%+v", gotA2.Unavailable, gotA2.Quota)
+				}
+			} else if stA2 := existingModelState(gotA2, modelKey); stA2 == nil || !stA2.Unavailable || !stA2.Quota.Exceeded || stA2.Quota.Reason != "quota" {
+				t.Fatalf("new account A login a2 did not inherit retained model quota: %+v", stA2)
+			}
+		})
+
+		t.Run("cloned auth switches organization/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-identity-switch-org-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			accountA, org1, org2 := uuid.NewString(), uuid.NewString(), uuid.NewString()
+			a1 := newLogin("identity-org-a1-"+uuid.NewString(), accountA, org1, 0)
+			b1 := newLogin("identity-org-b1-"+uuid.NewString(), accountA, org2, time.Minute)
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a1, b1} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			retryHour := time.Hour
+			manager.MarkResult(ctx, Result{
+				AuthID:          a1.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    manager.NextExecutionSeq(),
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "org1 quota"},
+			})
+
+			switched := mustAccountGroupAuth(t, manager, a1.ID)
+			switched.Metadata["organization_uuid"] = org2
+			if _, errUpd := manager.Update(WithSkipPersist(ctx), switched); errUpd != nil {
+				t.Fatalf("Update(switched org): %v", errUpd)
+			}
+
+			gotA1 := mustAccountGroupAuth(t, manager, a1.ID)
+			gotB1 := mustAccountGroupAuth(t, manager, b1.ID)
+			for label, got := range map[string]*Auth{"a1": gotA1, "b1": gotB1} {
+				if got.Unavailable || got.Quota.Exceeded {
+					t.Fatalf("%s unexpectedly carried org1 quota into org2: unavail=%v quota=%+v", label, got.Unavailable, got.Quota)
+				}
+				if st := existingModelState(got, modelKey); st != nil && (st.Unavailable || st.Quota.Exceeded) {
+					t.Fatalf("%s unexpectedly carried org1 model quota into org2: %+v", label, st)
+				}
+			}
+		})
+
+		t.Run("replacement inherits new account active quota instead of old account quota/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-identity-switch-inherit-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			accountA, orgA := uuid.NewString(), uuid.NewString()
+			accountB, orgB := uuid.NewString(), uuid.NewString()
+			a1 := newLogin("identity-inh-a1-"+uuid.NewString(), accountA, orgA, 0)
+			b1 := newLogin("identity-inh-b1-"+uuid.NewString(), accountB, orgB, time.Minute)
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a1, b1} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			retryTwoHours := 2 * time.Hour
+			retryShort := 15 * time.Minute
+			manager.MarkResult(ctx, Result{
+				AuthID:          a1.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    manager.NextExecutionSeq(),
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryTwoHours,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account A long quota"},
+			})
+			manager.MarkResult(ctx, Result{
+				AuthID:          b1.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    manager.NextExecutionSeq(),
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryShort,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account B short quota"},
+			})
+
+			replacement := newLogin(a1.ID, accountB, orgB, 2*time.Minute)
+			if _, errUpd := manager.Update(WithSkipPersist(ctx), replacement); errUpd != nil {
+				t.Fatalf("Update(replacement): %v", errUpd)
+			}
+
+			now := time.Now()
+			cutoff := now.Add(time.Hour)
+			gotA1 := mustAccountGroupAuth(t, manager, a1.ID)
+			gotB1 := mustAccountGroupAuth(t, manager, b1.ID)
+			if tc.credentialScope {
+				if !gotA1.Quota.Exceeded || !gotA1.Quota.NextRecoverAt.After(now) || !gotA1.Quota.NextRecoverAt.Before(cutoff) {
+					t.Fatalf("a1 did not inherit account B's short credential quota: %+v (cutoff=%v)", gotA1.Quota, cutoff)
+				}
+				if !gotB1.Quota.Exceeded || !gotB1.Quota.NextRecoverAt.Before(cutoff) {
+					t.Fatalf("b1 credential quota was unexpectedly extended by account A: %+v (cutoff=%v)", gotB1.Quota, cutoff)
+				}
+			} else {
+				stA1 := existingModelState(gotA1, modelKey)
+				stB1 := existingModelState(gotB1, modelKey)
+				if stA1 == nil || !stA1.Quota.Exceeded || !stA1.Quota.NextRecoverAt.After(now) || !stA1.Quota.NextRecoverAt.Before(cutoff) {
+					t.Fatalf("a1 did not inherit account B's short model quota: %+v (cutoff=%v)", stA1, cutoff)
+				}
+				if stB1 == nil || !stB1.Quota.Exceeded || !stB1.Quota.NextRecoverAt.Before(cutoff) {
+					t.Fatalf("b1 model quota was unexpectedly extended by account A: %+v (cutoff=%v)", stB1, cutoff)
+				}
+			}
+		})
+	}
+}
