@@ -892,7 +892,9 @@ func applyAccountGroupModelRecoveryFence(target *Auth, modelKey string, fences a
 	changed := false
 	state := existingModelState(target, canonKey)
 	if state == nil {
-		if !materializeMissing {
+		// The target's own full-reset watermark already fences every model, so a placeholder state would add nothing.
+		coveredByFullFence := mSeq <= target.fullQuotaResetSeq && !mAt.After(target.FullQuotaResetAt)
+		if !materializeMissing || coveredByFullFence {
 			return false
 		}
 		preserveAuthOnlyRetryBeforeModelState(target, now)
