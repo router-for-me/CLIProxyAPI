@@ -13783,3 +13783,242 @@ func TestAccountGroupRestoredQuotaMetadataUpdatePreservesUnknownSequence(t *test
 		}
 	})
 }
+
+func TestAccountGroupDisabledModelDoesNotResurrectExpiredNonQuotaFailure(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 18, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	retry30m := 30 * time.Minute
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	err503 := &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "upstream unavailable"}
+	tosErr := &Error{HTTPStatus: http.StatusForbidden, Code: "tos_violation", Message: "tos_violation"}
+
+	t.Run("direct model quota release drops expired 503 on disabled model", func(t *testing.T) {
+		ctx := context.Background()
+		accountA := uuid.NewString()
+		model := "claude-disabled-exp-503-dir-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("de503-dir-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("de503-dir-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		mgr.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+		mgr.MarkResult(ctx, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry30m,
+			Error:           err503,
+		})
+
+		disabledB := mustAccountGroupAuth(t, mgr, b.ID).Clone()
+		disabledB.ModelStates[modelKey].Status = StatusDisabled
+		if _, errUpd := mgr.Update(WithSkipPersist(ctx), disabledB); errUpd != nil {
+			t.Fatalf("Update(disabledB): %v", errUpd)
+		}
+
+		now := time.Now()
+		mgr.mu.Lock()
+		stLive := mgr.auths[b.ID].ModelStates[modelKey]
+		stLive.nonQuotaCooldownUntil = now.Add(-time.Minute)
+		stLive.Quota.NextRecoverAt = now.Add(time.Hour)
+		stLive.NextRetryAfter = stLive.Quota.NextRecoverAt
+		mgr.mu.Unlock()
+
+		mgr.MarkResult(ctx, Result{
+			AuthID:            a.ID,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			CompletedResponse: true,
+		})
+
+		stB := existingModelState(mustAccountGroupAuth(t, mgr, b.ID), modelKey)
+		if stB == nil || stB.Status != StatusDisabled || stB.Unavailable || !stB.NextRetryAfter.IsZero() || stB.LastError != nil {
+			t.Fatalf("disabled model resurrected expired 503 after direct quota release: %+v", stB)
+		}
+
+		reenabledB := mustAccountGroupAuth(t, mgr, b.ID).Clone()
+		reenabledB.ModelStates[modelKey].Status = StatusActive
+		if _, errUpd := mgr.Update(WithSkipPersist(ctx), reenabledB); errUpd != nil {
+			t.Fatalf("Update(reenabledB): %v", errUpd)
+		}
+		gotB := mustAccountGroupAuth(t, mgr, b.ID)
+		if blocked, reason, next := isAuthBlockedForModel(gotB, model, time.Now()); blocked {
+			t.Fatalf("re-enabled model remained blocked after expired 503: reason=%v next=%v", reason, next)
+		}
+	})
+
+	t.Run("credential wrap release drops expired 503 on disabled model", func(t *testing.T) {
+		ctx := context.Background()
+		accountA := uuid.NewString()
+		model := "claude-disabled-exp-503-wrap-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("de503-wrap-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("de503-wrap-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		mgr.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    mgr.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+
+		now := time.Now()
+		mgr.mu.Lock()
+		liveB := mgr.auths[b.ID]
+		if liveB.ModelStates == nil {
+			liveB.ModelStates = make(map[string]*ModelState)
+		}
+		liveB.ModelStates[modelKey] = &ModelState{
+			Status:                    StatusDisabled,
+			Unavailable:               true,
+			credentialQuotaPropagated: true,
+			Quota: QuotaState{
+				Exceeded:      true,
+				Reason:        "credential_quota",
+				NextRecoverAt: now.Add(time.Hour),
+			},
+			NextRetryAfter: now.Add(time.Hour),
+			LastError:      err503,
+			StatusMessage:  "upstream unavailable",
+			credentialQuotaShadow: &ModelState{
+				Status:                StatusError,
+				Unavailable:           true,
+				NextRetryAfter:        now.Add(-time.Minute),
+				nonQuotaCooldownUntil: now.Add(-time.Minute),
+				LastError:             err503,
+				StatusMessage:         "upstream unavailable",
+			},
+		}
+		mgr.mu.Unlock()
+
+		mgr.MarkResult(ctx, Result{
+			AuthID:            a.ID,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      mgr.NextExecutionSeq(),
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		stB := existingModelState(mustAccountGroupAuth(t, mgr, b.ID), modelKey)
+		if stB == nil || stB.Status != StatusDisabled || stB.Unavailable || !stB.NextRetryAfter.IsZero() || stB.LastError != nil {
+			t.Fatalf("disabled model resurrected expired 503 after credential wrap release: %+v", stB)
+		}
+
+		reenabledB := mustAccountGroupAuth(t, mgr, b.ID).Clone()
+		reenabledB.ModelStates[modelKey].Status = StatusActive
+		if _, errUpd := mgr.Update(WithSkipPersist(ctx), reenabledB); errUpd != nil {
+			t.Fatalf("Update(reenabledB): %v", errUpd)
+		}
+		gotB := mustAccountGroupAuth(t, mgr, b.ID)
+		if blocked, reason, next := isAuthBlockedForModel(gotB, model, time.Now()); blocked {
+			t.Fatalf("re-enabled model remained blocked after credential wrap release: reason=%v next=%v", reason, next)
+		}
+	})
+
+	t.Run("standalone reset drops expired 503 on disabled model", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-disabled-exp-503-reset-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("de503-rst-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("de503-rst-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		b.ModelStates = map[string]*ModelState{
+			modelKey: {
+				Status:                StatusDisabled,
+				Unavailable:           true,
+				NextRetryAfter:        base.Add(time.Hour),
+				nonQuotaCooldownUntil: base.Add(30 * time.Minute),
+				LastError:             err503,
+				StatusMessage:         "upstream unavailable",
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: base.Add(time.Hour),
+				},
+			},
+		}
+
+		resetAt := base.Add(40 * time.Minute)
+		ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, resetAt)
+		stB := existingModelState(b, modelKey)
+		if stB == nil || stB.Status != StatusDisabled || stB.Unavailable || !stB.NextRetryAfter.IsZero() || stB.LastError != nil {
+			t.Fatalf("standalone reset resurrected expired 503 on disabled model: %+v", stB)
+		}
+
+		stB.Status = StatusActive
+		if blocked, reason, next := isAuthBlockedForModel(b, model, resetAt); blocked {
+			t.Fatalf("re-enabled model remained blocked after standalone reset: reason=%v next=%v", reason, next)
+		}
+	})
+
+	t.Run("indefinite tos_violation survives across disabled model quota stripping paths", func(t *testing.T) {
+		model := "claude-disabled-tos-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		now := base.Add(10 * time.Minute)
+
+		makeState := func(reason string, wrapped bool) *ModelState {
+			return &ModelState{
+				Status:                    StatusDisabled,
+				Unavailable:               true,
+				NextRetryAfter:            now.Add(time.Hour),
+				LastError:                 tosErr,
+				StatusMessage:             "tos_violation",
+				credentialQuotaPropagated: wrapped,
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        reason,
+					NextRecoverAt: now.Add(time.Hour),
+				},
+			}
+		}
+
+		dirAuth := claudeLoginAuth("tos-dir-"+uuid.NewString(), uuid.NewString(), base)
+		dirState := makeState("quota", false)
+		dirAuth.ModelStates = map[string]*ModelState{modelKey: dirState}
+		stripDirectModelQuota(dirAuth, dirState, 0, time.Time{}, now)
+		if dirState.Status != StatusDisabled || !dirState.Unavailable || dirState.StatusMessage != "tos_violation" {
+			t.Fatalf("stripDirectModelQuota dropped tos_violation: %+v", dirState)
+		}
+
+		wrapState := makeState("credential_quota", true)
+		releaseDisabledModelWrap(wrapState, now)
+		if wrapState.Status != StatusDisabled || !wrapState.Unavailable || wrapState.StatusMessage != "tos_violation" {
+			t.Fatalf("releaseDisabledModelWrap dropped tos_violation: %+v", wrapState)
+		}
+
+		stripState := makeState("quota", false)
+		stripModelQuota(stripState, now)
+		if stripState.Status != StatusDisabled || !stripState.Unavailable || stripState.StatusMessage != "tos_violation" || !stripState.NextRetryAfter.IsZero() {
+			t.Fatalf("stripModelQuota dropped tos_violation: %+v", stripState)
+		}
+	})
+}

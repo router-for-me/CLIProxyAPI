@@ -534,11 +534,43 @@ func stripWrappedShadowModelQuota(sibling *Auth, state *ModelState, recoverySeq 
 	finalizeSiblingModelQuotaRelease(sibling, now)
 }
 
+func isIndefiniteDisabledModelFailure(state *ModelState, lastErr *Error, statusMessage string, unavailable bool) bool {
+	if !unavailable {
+		return false
+	}
+	if isTOSViolationResultError(lastErr) || strings.EqualFold(strings.TrimSpace(statusMessage), "tos_violation") {
+		return true
+	}
+	if lastErr == nil || isQuotaCooldownResultError(lastErr) {
+		return false
+	}
+	if state != nil {
+		if !state.nonQuotaCooldownUntil.IsZero() {
+			return false
+		}
+		if !state.forceCooldownUntil.IsZero() && !state.forceCooldownUntil.Equal(state.quotaForceCooldownUntil) {
+			return false
+		}
+		if state.NonQuota != nil && (!state.NonQuota.ForceUntil.IsZero() || !state.NonQuota.Challenge.NextRecoverAt.IsZero()) {
+			return false
+		}
+		if shadow := state.credentialQuotaShadow; shadow != nil &&
+			(!shadow.NextRetryAfter.IsZero() || !shadow.nonQuotaCooldownUntil.IsZero() || !shadow.forceCooldownUntil.IsZero() || !shadow.Quota.NextRecoverAt.IsZero()) {
+			return false
+		}
+	}
+	if status := statusCodeFromResult(lastErr); status != 0 && LegacyRequestCooldownStatus(status) {
+		return false
+	}
+	return true
+}
+
 func stripDirectModelQuota(sibling *Auth, state *ModelState, recoverySeq uint64, releaseFenceAt, now time.Time) {
 	wasDisabled := state.Status == StatusDisabled
 	prevLastError := state.LastError
 	prevStatusMessage := state.StatusMessage
 	prevUnavailable := state.Unavailable
+	keepIndefinite := wasDisabled && isIndefiniteDisabledModelFailure(state, prevLastError, prevStatusMessage, prevUnavailable)
 	if restoreModelNonQuotaAfterQuotaRelease(state, now) {
 		if wasDisabled {
 			state.Status = StatusDisabled
@@ -555,7 +587,7 @@ func stripDirectModelQuota(sibling *Auth, state *ModelState, recoverySeq uint64,
 		state.AccountEventAt = laterTime(prevAccountEventAt, now)
 		if wasDisabled {
 			state.Status = StatusDisabled
-			if prevLastError != nil && !isQuotaCooldownResultError(prevLastError) {
+			if keepIndefinite {
 				state.LastError = cloneError(prevLastError)
 				state.StatusMessage = prevStatusMessage
 				state.Unavailable = prevUnavailable

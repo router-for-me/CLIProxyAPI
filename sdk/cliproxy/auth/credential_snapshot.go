@@ -118,6 +118,7 @@ func stripModelQuota(s *ModelState, now time.Time) bool {
 			s.StatusMessage = cooldownReason("", f.Challenge, f.Error)
 		}
 	}
+	keepIndefiniteDisabled := s.Status == StatusDisabled && isIndefiniteDisabledModelFailure(s, s.LastError, s.StatusMessage, s.Unavailable)
 	s.forceCooldownUntil, s.quotaForceCooldownUntil = force, time.Time{}
 	applyCooldownFields(&s.Quota, QuotaState{})
 	if f := s.NonQuota; f != nil && f.Challenge.NextRecoverAt.After(now) {
@@ -129,10 +130,17 @@ func stripModelQuota(s *ModelState, now time.Time) bool {
 	s.NextRetryAfter = laterTime(nonQuota, force)
 	if s.Status == StatusDisabled {
 		if !s.NextRetryAfter.After(now) {
-			s.NextRetryAfter = time.Time{}
-			if s.LastError == nil {
-				s.StatusMessage = ""
-				s.Unavailable = false
+			if keepIndefiniteDisabled {
+				s.NextRetryAfter = time.Time{}
+				s.nonQuotaCooldownUntil = time.Time{}
+			} else {
+				if s.nonQuotaCooldownRecordedSeq > s.cooldownExpiredSeq {
+					s.cooldownExpiredSeq = s.nonQuotaCooldownRecordedSeq
+				}
+				prevAccountEventAt := s.AccountEventAt
+				resetModelState(s, s.UpdatedAt)
+				s.Status = StatusDisabled
+				s.AccountEventAt = prevAccountEventAt
 			}
 		}
 		return true

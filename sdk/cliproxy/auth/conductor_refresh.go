@@ -1384,9 +1384,10 @@ func releaseDisabledModelWrap(state *ModelState, now time.Time) {
 	prevStatusMessage := state.StatusMessage
 	prevUnavailable := state.Unavailable
 	hadActiveShadow := isModelStateActiveCooldown(state.credentialQuotaShadow, now)
+	keepIndefinite := !hadActiveShadow && isIndefiniteDisabledModelFailure(state, prevLastError, prevStatusMessage, prevUnavailable)
 	releaseModelWrap(state, now)
 	state.Status = StatusDisabled
-	if !hadActiveShadow && prevLastError != nil && !isQuotaCooldownResultError(prevLastError) {
+	if keepIndefinite {
 		state.LastError = cloneError(prevLastError)
 		state.StatusMessage = prevStatusMessage
 		state.Unavailable = prevUnavailable
