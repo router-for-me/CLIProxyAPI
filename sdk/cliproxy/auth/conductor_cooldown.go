@@ -2519,6 +2519,21 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
+		scopedResult := result
+		scopedResult.CredentialScope = policy.CredentialScopedFailure(auth.Provider, result.Error, result.CredentialScope)
+		if normalizeAccountGroupQuotaScope(auth, modelKey, scopedResult) {
+			scopedResult.CredentialScope = true
+		}
+		if !result.Success && !policy.DisableCooling && isQuotaOrRateLimitFailure(scopedResult, policy) &&
+			m.isAccountGroupQuotaFailureFencedLocked(auth, scopedResult, modelKey) {
+			m.mu.Unlock()
+			releaseMutation()
+			if !result.stateOnly {
+				m.hook.onResult(ctx, result, snapshot)
+			}
+			m.publishErrorEvent(result, nil)
+			return false
+		}
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
 		if effect.stale {
 			m.mu.Unlock()

@@ -1306,12 +1306,114 @@ func stampAccountGroupModelRecoveryFence(reporter *Auth, modelKey string, recove
 	}
 }
 
+func accountGroupQuotaResultFencedByValues(result Result, resetSeq uint64, resetAt time.Time) bool {
+	if result.ExecutionSeq > 0 && resetSeq > 0 && result.ExecutionSeq <= resetSeq {
+		return true
+	}
+	if !resetAt.IsZero() &&
+		((!result.ObservedAt.IsZero() && !result.ObservedAt.After(resetAt)) ||
+			(!result.StartedAt.IsZero() && !result.StartedAt.After(resetAt))) {
+		return true
+	}
+	return false
+}
+
+func accountGroupQuotaResultFencedByPeer(peer *Auth, result Result, modelKey string, credentialScope bool) bool {
+	if peer == nil {
+		return false
+	}
+	if accountGroupQuotaResultFencedByValues(result, peer.quotaResetSeq, peer.QuotaResetAt) {
+		return true
+	}
+	if !credentialScope && modelKey != "" {
+		if state := existingModelState(peer, modelKey); state != nil {
+			resetSeq := state.quotaResetSeq
+			resetAt := laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)
+			if shadow := state.credentialQuotaShadow; shadow != nil {
+				if shadow.quotaResetSeq > resetSeq {
+					resetSeq = shadow.quotaResetSeq
+				}
+				resetAt = laterTime(resetAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
+			}
+			if accountGroupQuotaResultFencedByValues(result, resetSeq, resetAt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasAccountGroupPeerQuotaResetFence(reporter *Auth, peers []*Auth, result Result, modelKey string) bool {
+	group := AccountGroupKey(reporter)
+	if group == "" || isAuthDisabled(reporter) || hasUnauthorizedAuthFailure(reporter) {
+		return false
+	}
+	credentialScope := result.CredentialScope
+	if !credentialScope && modelKey == "" {
+		credentialScope = true
+	}
+	for _, peer := range peers {
+		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+			continue
+		}
+		if accountGroupQuotaResultFencedByPeer(peer, result, modelKey, credentialScope) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) isAccountGroupQuotaFailureFencedLocked(auth *Auth, result Result, modelKey string) bool {
+	if m == nil || auth == nil || isAuthDisabled(auth) || hasUnauthorizedAuthFailure(auth) {
+		return false
+	}
+	group := accountGroupKey(auth)
+	if group == "" {
+		return false
+	}
+	credentialScope := result.CredentialScope
+	if !credentialScope && modelKey == "" {
+		credentialScope = true
+	}
+	if gs := m.accountGroupQuotas[group]; gs != nil {
+		if accountGroupQuotaResultFencedByValues(result, gs.credential.resetSeq, gs.credential.resetAt) {
+			return true
+		}
+		if !credentialScope && modelKey != "" {
+			if entry := gs.models[modelKey]; entry != nil &&
+				accountGroupQuotaResultFencedByValues(result, entry.resetSeq, entry.resetAt) {
+				return true
+			}
+		}
+	}
+	for _, peer := range m.auths {
+		if peer == nil || peer == auth || peer.ID == auth.ID || accountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) || m.cooldownDisabledForAuth(peer) {
+			continue
+		}
+		if accountGroupQuotaResultFencedByPeer(peer, result, modelKey, credentialScope) {
+			return true
+		}
+	}
+	return false
+}
+
 // ApplyCredentialResultToAccountGroup applies result to reporter using the standalone availability rules and propagates resulting quota cooldowns or verified quota releases to eligible peers in the same account group.
 func ApplyCredentialResultToAccountGroup(reporter *Auth, peers []*Auth, result Result, now time.Time, policy CredentialResultPolicy) (credentialScope bool, changedPeers []*Auth) {
 	if reporter == nil || now.IsZero() {
 		return false, nil
 	}
 	modelKey := canonicalModelKey(result.Model)
+	scopedResult := result
+	scopedResult.CredentialScope = policy.CredentialScopedFailure(reporter.Provider, result.Error, result.CredentialScope)
+	if normalizeAccountGroupQuotaScope(reporter, modelKey, scopedResult) {
+		scopedResult.CredentialScope = true
+	}
+	if !result.Success && !policy.DisableCooling && isQuotaOrRateLimitFailure(scopedResult, policy) &&
+		hasAccountGroupPeerQuotaResetFence(reporter, peers, scopedResult, modelKey) {
+		return scopedResult.CredentialScope, nil
+	}
 	effect := applyCredentialResult(context.Background(), reporter, result, modelKey, now, nil, policy, rejectsAccessToken(result), func() uint64 { return 0 })
 	if effect.stale {
 		return effect.credentialScope, nil
