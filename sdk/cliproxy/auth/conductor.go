@@ -142,12 +142,10 @@ type Result struct {
 	StartedAt time.Time
 	// ObservedAt is the original feedback time if supplied by a remote executor.
 	ObservedAt time.Time
-	// ExecutionSeq is the manager-local monotonic sequence assigned when the
-	// execution was dispatched upstream. It orders in-flight executions so a
-	// success dispatched before a cooldown was recorded cannot clear that
-	// cooldown. Zero means unknown (direct MarkResult callers) and is exempt
-	// from the ordering guard.
+	// ExecutionSeq is the manager-local monotonic sequence assigned when the execution was dispatched upstream. It orders in-flight executions so a success dispatched before a cooldown was recorded cannot clear that cooldown. Zero means unknown (direct MarkResult callers) and is exempt from the ordering guard.
 	ExecutionSeq uint64
+	// ObservedSeq is the optional caller-local monotonic sequence captured when feedback is recorded. Standalone helpers (ApplyCredentialResult, ApplyCredentialFeedback, and ApplyCredentialResultToAccountGroup) record cooldown and quota watermarks at max(ObservedSeq, ExecutionSeq), falling back to ExecutionSeq when ObservedSeq is zero.
+	ObservedSeq uint64
 }
 
 // Selector chooses an auth candidate for execution.

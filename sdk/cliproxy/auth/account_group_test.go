@@ -10934,3 +10934,186 @@ func TestAccountGroupInheritCooldownsWhenModelReenabled(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupStandaloneFeedbackObservationWatermark(t *testing.T) {
+	now := time.Date(2026, time.January, 25, 12, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	policy := CredentialResultPolicy{}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scope", credentialScope: true},
+		{name: "model scope", credentialScope: false},
+	} {
+		t.Run("account group/"+tc.name, func(t *testing.T) {
+			accountUUID := uuid.NewString()
+			model := "claude-standalone-obs-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			a := claudeLoginAuth("standalone-obs-a-"+uuid.NewString(), accountUUID, now)
+			b := claudeLoginAuth("standalone-obs-b-"+uuid.NewString(), accountUUID, now.Add(time.Minute))
+
+			// Request 1 dispatched at seq 1, verify 2 dispatched at seq 2, then request 1 fails at obs 2.
+			_, changed := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    1,
+				ObservedSeq:     2,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, now, policy)
+			if len(changed) != 1 || changed[0] != b {
+				t.Fatalf("obs2 quota changed peers = %v, want [b]", changed)
+			}
+			if tc.credentialScope {
+				if a.quotaRecordedSeq != 2 || a.cooldownRecordedSeq != 2 || b.quotaRecordedSeq != 2 || b.cooldownRecordedSeq != 2 {
+					t.Fatalf("obs2 credential watermarks missing: a=(q:%d c:%d) b=(q:%d c:%d)", a.quotaRecordedSeq, a.cooldownRecordedSeq, b.quotaRecordedSeq, b.cooldownRecordedSeq)
+				}
+			} else {
+				stA, stB := existingModelState(a, modelKey), existingModelState(b, modelKey)
+				if stA == nil || stB == nil || stA.quotaRecordedSeq != 2 || stA.cooldownRecordedSeq != 2 || stB.quotaRecordedSeq != 2 || stB.cooldownRecordedSeq != 2 {
+					t.Fatalf("obs2 model watermarks missing: a=%+v b=%+v", stA, stB)
+				}
+			}
+
+			// Verify dispatched at seq 2 was already in flight when obs 2 was recorded, so both stay cooled.
+			_, changed = ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      2,
+				ObservedSeq:       2,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: true,
+			}, now.Add(time.Second), policy)
+			if len(changed) != 0 {
+				t.Fatalf("in-flight seq2 verify unexpectedly changed peers: %v", changed)
+			}
+			if tc.credentialScope {
+				if !a.Quota.Exceeded || !b.Quota.Exceeded {
+					t.Fatalf("in-flight seq2 verify cleared obs2 credential quota: a=%+v b=%+v", a.Quota, b.Quota)
+				}
+			} else if !existingModelState(a, modelKey).Quota.Exceeded || !existingModelState(b, modelKey).Quota.Exceeded {
+				t.Fatalf("in-flight seq2 verify cleared obs2 model quota: a=%+v b=%+v", existingModelState(a, modelKey), existingModelState(b, modelKey))
+			}
+
+			// Verify dispatched at seq 3 (observed at 4) clears both and fences at dispatch seq 3, not obs 4.
+			_, changed = ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      3,
+				ObservedSeq:       4,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: true,
+			}, now.Add(2*time.Second), policy)
+			if len(changed) != 1 || changed[0] != b {
+				t.Fatalf("seq3 verify changed peers = %v, want [b]", changed)
+			}
+			if tc.credentialScope {
+				if a.Quota.Exceeded || b.Quota.Exceeded || a.quotaResetSeq != 3 || b.quotaResetSeq != 3 {
+					t.Fatalf("seq3 verify did not clear credential quota with resetSeq=3: a=(reset:%d quota:%+v) b=(reset:%d quota:%+v)", a.quotaResetSeq, a.Quota, b.quotaResetSeq, b.Quota)
+				}
+			} else {
+				stA, stB := existingModelState(a, modelKey), existingModelState(b, modelKey)
+				if stA.Quota.Exceeded || stB.Quota.Exceeded || stA.quotaResetSeq != 3 || stB.quotaResetSeq != 3 {
+					t.Fatalf("seq3 verify did not clear model quota with resetSeq=3: a=%+v b=%+v", stA, stB)
+				}
+			}
+
+			// A later failure dispatched at seq 4 (after verify 3) must be accepted rather than fenced by obs 4.
+			_, changed = ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    4,
+				ObservedSeq:     4,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, now.Add(3*time.Second), policy)
+			if len(changed) != 1 || changed[0] != b {
+				t.Fatalf("seq4 quota after seq3 verify was unexpectedly fenced: changed=%v", changed)
+			}
+			if tc.credentialScope {
+				if !a.Quota.Exceeded || !b.Quota.Exceeded {
+					t.Fatalf("seq4 credential quota was not applied: a=%+v b=%+v", a.Quota, b.Quota)
+				}
+			} else if !existingModelState(a, modelKey).Quota.Exceeded || !existingModelState(b, modelKey).Quota.Exceeded {
+				t.Fatalf("seq4 model quota was not applied: a=%+v b=%+v", existingModelState(a, modelKey), existingModelState(b, modelKey))
+			}
+		})
+
+		for _, entry := range []struct {
+			name  string
+			apply func(*Auth, Result, time.Time)
+		}{
+			{name: "ApplyCredentialResult", apply: func(a *Auth, r Result, ts time.Time) {
+				ApplyCredentialResult(a, r, ts, policy)
+			}},
+			{name: "ApplyCredentialFeedback", apply: func(a *Auth, r Result, ts time.Time) {
+				ApplyCredentialFeedback(a, r, ts, policy)
+			}},
+		} {
+			t.Run(entry.name+"/"+tc.name, func(t *testing.T) {
+				model := "claude-single-obs-" + uuid.NewString()
+				a := claudeLoginAuth("single-obs-a-"+uuid.NewString(), uuid.NewString(), now)
+
+				entry.apply(a, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           model,
+					ExecutionSeq:    1,
+					ObservedSeq:     2,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryHour,
+					Error:           quotaErr,
+				}, now)
+				entry.apply(a, Result{
+					AuthID:            a.ID,
+					Provider:          "claude",
+					Model:             model,
+					ExecutionSeq:      2,
+					ObservedSeq:       2,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: true,
+				}, now.Add(time.Second))
+				if tc.credentialScope {
+					if !a.Quota.Exceeded || a.quotaRecordedSeq != 2 {
+						t.Fatalf("%s seq2 verify cleared obs2 credential quota: seq=%d quota=%+v", entry.name, a.quotaRecordedSeq, a.Quota)
+					}
+				} else if stA := existingModelState(a, model); stA == nil || !stA.Quota.Exceeded || stA.quotaRecordedSeq != 2 {
+					t.Fatalf("%s seq2 verify cleared obs2 model quota: %+v", entry.name, stA)
+				}
+
+				entry.apply(a, Result{
+					AuthID:            a.ID,
+					Provider:          "claude",
+					Model:             model,
+					ExecutionSeq:      3,
+					ObservedSeq:       4,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: true,
+				}, now.Add(2*time.Second))
+				if tc.credentialScope {
+					if a.Quota.Exceeded || a.quotaResetSeq != 3 {
+						t.Fatalf("%s seq3 verify did not clear credential quota with resetSeq=3: reset=%d quota=%+v", entry.name, a.quotaResetSeq, a.Quota)
+					}
+				} else if stA := existingModelState(a, model); stA == nil || stA.Quota.Exceeded || stA.quotaResetSeq != 3 {
+					t.Fatalf("%s seq3 verify did not clear model quota with resetSeq=3: %+v", entry.name, stA)
+				}
+			})
+		}
+	}
+}

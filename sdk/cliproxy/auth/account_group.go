@@ -1810,22 +1810,26 @@ func ApplyCredentialResultToAccountGroup(reporter *Auth, peers []*Auth, result R
 		hasAccountGroupPeerQuotaResetFence(reporter, peers, scopedResult, modelKey) {
 		return scopedResult.CredentialScope, nil
 	}
-	effect := applyCredentialResult(context.Background(), reporter, result, modelKey, now, nil, policy, rejectsAccessToken(result), func() uint64 { return result.ExecutionSeq })
+	effect := applyCredentialResult(context.Background(), reporter, result, modelKey, now, nil, policy, rejectsAccessToken(result), func() uint64 { return standaloneObservationSeq(result) })
 	if effect.stale {
 		return effect.credentialScope, nil
 	}
 	if result.Success && !result.SkipQuotaObservation && !effect.retainedCooldown &&
 		!policy.DisableCooling && !isAuthDisabled(reporter) && !hasUnauthorizedAuthFailure(reporter) && AccountGroupKey(reporter) != "" {
+		recoverySeq := result.ExecutionSeq
+		if recoverySeq == 0 {
+			recoverySeq = result.ObservedSeq
+		}
 		if !effect.releasedCredentialQuota && !hasActiveAuthQuotaCooldown(reporter, now) &&
 			hasReleasablePeerCredentialQuota(reporter, peers, result, modelKey, now) {
-			stampAccountGroupCredentialRecoveryFence(reporter, result.ExecutionSeq, result.ObservedAt, result.StartedAt)
+			stampAccountGroupCredentialRecoveryFence(reporter, recoverySeq, result.ObservedAt, result.StartedAt)
 			effect.releasedCredentialQuota = true
 		}
 		if modelKey != "" && !effect.releasedModelQuota && !hasActiveAuthQuotaCooldown(reporter, now) {
 			existing := existingModelState(reporter, modelKey)
 			if (existing == nil || existing.Status != StatusDisabled) && !modelStateHasActiveModelQuota(existing, now) &&
 				hasReleasablePeerModelQuota(reporter, peers, modelKey, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now) {
-				stampAccountGroupModelRecoveryFence(reporter, modelKey, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now)
+				stampAccountGroupModelRecoveryFence(reporter, modelKey, recoverySeq, result.ObservedAt, result.StartedAt, now)
 				effect.releasedModelQuota = true
 			}
 		}
