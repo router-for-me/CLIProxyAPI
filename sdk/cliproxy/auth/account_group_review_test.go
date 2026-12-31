@@ -200,3 +200,75 @@ func authQuotaRecordedSeqForScope(auth *Auth, model string, credentialScope bool
 	}
 	return modelStateQuotaRecordedSeq(existingModelState(auth, model), now)
 }
+
+func TestAccountGroupModelRecoveryFenceIgnoresModelCase(t *testing.T) {
+	const resetModel, lateModel = "CLAUDE-REVIEW-CASE", "claude-review-case"
+	verifyResult := func(authID string, seq uint64) Result {
+		return Result{AuthID: authID, Provider: "claude", Model: resetModel, ExecutionSeq: seq, Success: true, OperatorVerify: true, CompletedResponse: true}
+	}
+	lateFailure := func(authID string, seq uint64) Result {
+		failure := reviewQuotaFailure(authID, lateModel, false)
+		failure.ExecutionSeq = seq
+		failure.Error = &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model quota limit"}
+		return failure
+	}
+
+	now := time.Now()
+	a, b := reviewQuotaPair(now.Add(-time.Hour))
+	ApplyCredentialResult(a, reviewQuotaFailure(a.ID, resetModel, false), now, CredentialResultPolicy{})
+	ApplyCredentialResult(a, verifyResult(a.ID, 2), now.Add(time.Second), CredentialResultPolicy{})
+	if state := existingModelState(a, resetModel); state == nil || state.quotaResetSeq != 2 {
+		t.Fatalf("setup: want a named reset fence at sequence 2 on a: %+v", state)
+	}
+
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	for _, login := range []*Auth{a, b} {
+		if _, err := manager.Register(WithSkipPersist(ctx), login.Clone()); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+	}
+	// Register drops runtime sequences, so the reset fence is restored onto the live login.
+	manager.mu.Lock()
+	manager.auths[a.ID] = a.Clone()
+	manager.mu.Unlock()
+	manager.NextExecutionSeq()
+	manager.NextExecutionSeq()
+	manager.MarkResult(ctx, lateFailure(b.ID, 1))
+	if got := mustAccountGroupAuth(t, manager, b.ID); reviewQuotaExceeded(got, lateModel, false) {
+		t.Fatalf("manager path cooled b with a pre-reset 429 reported under another model case: %+v", existingModelState(got, lateModel))
+	}
+
+	ApplyCredentialResultToAccountGroup(b, []*Auth{a}, lateFailure(b.ID, 1), now.Add(2*time.Second), CredentialResultPolicy{})
+	if reviewQuotaExceeded(b, lateModel, false) {
+		t.Fatalf("SDK path cooled b with a pre-reset 429 reported under another model case: %+v", existingModelState(b, lateModel))
+	}
+}
+
+func TestAccountGroupRetainedModelQuotaReleaseIgnoresModelCase(t *testing.T) {
+	const quotaModel, releaseModel = "CLAUDE-REVIEW-RETAINED", "claude-review-retained"
+	ctx := context.Background()
+	now := time.Now()
+	a, b := reviewQuotaPair(now.Add(-time.Hour))
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	for _, login := range []*Auth{a, b} {
+		if _, err := manager.Register(WithSkipPersist(ctx), login); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+	}
+	failure := reviewQuotaFailure(a.ID, quotaModel, false)
+	failure.ExecutionSeq = manager.NextExecutionSeq()
+	failure.Error = &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model quota limit"}
+	manager.MarkResult(ctx, failure)
+
+	releaseSeq := manager.NextExecutionSeq()
+	group := accountGroupKey(a)
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	manager.releaseAccountGroupQuotaLocked(group, releaseModel, false, releaseSeq, releaseSeq, time.Time{}, time.Time{}, now)
+	for _, model := range []string{quotaModel, releaseModel} {
+		if _, _, _, _, _, ok := manager.accountGroupQuotaForCopyLocked(group, model, false, 0, time.Time{}, now); ok {
+			t.Fatalf("retained group quota for %q survived a release reported under another model case", model)
+		}
+	}
+}

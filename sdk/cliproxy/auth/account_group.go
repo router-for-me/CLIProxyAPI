@@ -711,8 +711,17 @@ type accountGroupRecoveryFences struct {
 	credResetAt       time.Time
 	allModelsResetSeq uint64
 	allModelsResetAt  time.Time
-	modelResetSeq     map[string]uint64
-	modelResetAt      map[string]time.Time
+	// modelResetSeq and modelResetAt are keyed by canonicalModelLookupKey, so a fence matches every case spelling of its model, as existingModelState does.
+	modelResetSeq map[string]uint64
+	modelResetAt  map[string]time.Time
+	// modelNames maps each lookup key to the model spelling used when a missing model state is materialised for its fence.
+	modelNames map[string]string
+}
+
+// model returns the group's reset fence for modelKey, matched case-insensitively.
+func (f accountGroupRecoveryFences) model(modelKey string) (uint64, time.Time) {
+	key := canonicalModelLookupKey(modelKey)
+	return f.modelResetSeq[key], f.modelResetAt[key]
 }
 
 func clearModelQuotaForceDeadline(state *ModelState) {
@@ -736,10 +745,18 @@ func collectAccountGroupRecoveryFencesForGroup(group, excludeID string, members 
 	if group == "" {
 		return fences
 	}
-	foldModel := func(modelKey string, rSeq uint64, rAt time.Time) {
-		modelKey = canonicalModelKey(modelKey)
+	foldModel := func(modelName string, rSeq uint64, rAt time.Time) {
+		modelName = canonicalModelKey(modelName)
+		modelKey := canonicalModelLookupKey(modelName)
 		if modelKey == "" || (rSeq == 0 && rAt.IsZero()) {
 			return
+		}
+		if fences.modelNames == nil {
+			fences.modelNames = make(map[string]string)
+		}
+		// Peers may spell the model differently; the smallest spelling keeps materialisation independent of map order.
+		if name, ok := fences.modelNames[modelKey]; !ok || modelName < name {
+			fences.modelNames[modelKey] = modelName
 		}
 		if rSeq > 0 {
 			if fences.modelResetSeq == nil {
@@ -772,11 +789,11 @@ func collectAccountGroupRecoveryFencesForGroup(group, excludeID string, members 
 		}
 		fences.credResetAt = laterTime(fences.credResetAt, groupState.credential.resetAt)
 		foldAllModels(groupState.allModelsResetSeq, groupState.allModelsResetAt)
-		for modelKey, entry := range groupState.models {
+		for _, entry := range groupState.models {
 			if entry == nil {
 				continue
 			}
-			foldModel(modelKey, entry.resetSeq, entry.resetAt)
+			foldModel(entry.model, entry.resetSeq, entry.resetAt)
 		}
 	}
 	for _, peer := range members {
@@ -884,8 +901,7 @@ func applyAccountGroupModelRecoveryFence(target *Auth, modelKey string, fences a
 	if canonKey == "" {
 		return false
 	}
-	mSeq := fences.modelResetSeq[canonKey]
-	mAt := fences.modelResetAt[canonKey]
+	mSeq, mAt := fences.model(canonKey)
 	rSeq := max(mSeq, fences.allModelsResetSeq)
 	rAt := laterTime(mAt, fences.allModelsResetAt)
 	if rSeq == 0 && rAt.IsZero() {
@@ -977,36 +993,45 @@ func applyAccountGroupRecoveryFences(target *Auth, fences accountGroupRecoveryFe
 	fullFenceAdvances := accountGroupFullFenceAdvances(target, fences)
 	changed := applyAccountGroupAuthRecoveryFences(target, fences, fullFenceAdvances, now)
 	hasAllModelsFence := fences.allModelsResetSeq > 0 || !fences.allModelsResetAt.IsZero()
-	if len(fences.modelResetSeq) == 0 && len(fences.modelResetAt) == 0 && (!hasAllModelsFence || len(target.ModelStates) == 0) {
+	if len(fences.modelNames) == 0 && (!hasAllModelsFence || len(target.ModelStates) == 0) {
 		return changed
 	}
-	capHint := len(fences.modelResetSeq) + len(fences.modelResetAt)
+	capHint := len(fences.modelNames)
 	if hasAllModelsFence {
 		capHint += len(target.ModelStates)
 	}
 	seen := make(map[string]struct{}, capHint)
 	modelKeys := make([]string, 0, capHint)
 	addModelKey := func(modelKey string) {
-		if modelKey == "" {
+		lookupKey := canonicalModelLookupKey(modelKey)
+		if lookupKey == "" {
 			return
 		}
-		if _, ok := seen[modelKey]; !ok {
-			seen[modelKey] = struct{}{}
+		if _, ok := seen[lookupKey]; !ok {
+			seen[lookupKey] = struct{}{}
 			modelKeys = append(modelKeys, modelKey)
 		}
 	}
-	for modelKey := range fences.modelResetSeq {
-		addModelKey(modelKey)
-	}
-	for modelKey := range fences.modelResetAt {
-		addModelKey(modelKey)
-	}
+	// The target's own spelling goes first so a fence reaches its existing state rather than materialising another spelling.
 	if hasAllModelsFence {
+		ownKeys := make([]string, 0, len(target.ModelStates))
 		for modelKey, state := range target.ModelStates {
 			if state != nil {
-				addModelKey(modelKey)
+				ownKeys = append(ownKeys, modelKey)
 			}
 		}
+		sort.Strings(ownKeys)
+		for _, modelKey := range ownKeys {
+			addModelKey(modelKey)
+		}
+	}
+	fenceKeys := make([]string, 0, len(fences.modelNames))
+	for _, modelName := range fences.modelNames {
+		fenceKeys = append(fenceKeys, modelName)
+	}
+	sort.Strings(fenceKeys)
+	for _, modelName := range fenceKeys {
+		addModelKey(modelName)
 	}
 	sort.Strings(modelKeys)
 	for _, modelKey := range modelKeys {
@@ -1041,7 +1066,8 @@ func applyAccountGroupRecoveryFencesForScope(target *Auth, fences accountGroupRe
 	if modelKey != "" {
 		canonKey := canonicalModelKey(modelKey)
 		if canonKey != "" {
-			materialize := fences.modelResetSeq[canonKey] > 0 || !fences.modelResetAt[canonKey].IsZero()
+			mSeq, mAt := fences.model(canonKey)
+			materialize := mSeq > 0 || !mAt.IsZero()
 			if applyAccountGroupModelRecoveryFence(target, canonKey, fences, materialize, fullFenceAdvances, now) {
 				changed = true
 			}
@@ -1095,7 +1121,7 @@ func accountGroupQuotaFencedByRecoveryFences(fences accountGroupRecoveryFences, 
 		}
 	}
 	if modelKey != "" {
-		if accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, fences.modelResetSeq[modelKey], fences.modelResetAt[modelKey]) {
+		if mSeq, mAt := fences.model(modelKey); accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, mSeq, mAt) {
 			return true
 		}
 	}
@@ -1147,8 +1173,7 @@ func peerModelQuotaFencedByGroup(peer *Auth, modelKey string, groupFences accoun
 	if canonKey == "" {
 		return false
 	}
-	mSeq := groupFences.modelResetSeq[canonKey]
-	mAt := groupFences.modelResetAt[canonKey]
+	mSeq, mAt := groupFences.model(canonKey)
 	hasAllModelsFence := groupFences.allModelsResetSeq > 0 || !groupFences.allModelsResetAt.IsZero()
 	if !hasAllModelsFence && mSeq == 0 && mAt.IsZero() {
 		return false
@@ -1307,13 +1332,34 @@ type accountGroupQuotaEntry struct {
 	observedAt    time.Time
 	resetSeq      uint64
 	resetAt       time.Time
+	// model is the spelling a model entry was first recorded under, used when its quota is copied onto a login.
+	model string
 }
 
 type accountGroupQuotaState struct {
 	credential        accountGroupQuotaEntry
 	allModelsResetSeq uint64
 	allModelsResetAt  time.Time
-	models            map[string]*accountGroupQuotaEntry
+	// models is keyed by canonicalModelLookupKey, so an entry matches every case spelling of its model, as existingModelState does.
+	models map[string]*accountGroupQuotaEntry
+}
+
+// modelEntry returns the retained entry for modelKey, matched case-insensitively, or nil.
+func (gs *accountGroupQuotaState) modelEntry(modelKey string) *accountGroupQuotaEntry {
+	if gs == nil {
+		return nil
+	}
+	return gs.models[canonicalModelLookupKey(modelKey)]
+}
+
+// addModelEntry stores entry for modelKey, recording modelKey's canonical spelling on it, and returns it. The caller must have checked that modelEntry(modelKey) is nil.
+func (gs *accountGroupQuotaState) addModelEntry(modelKey string, entry *accountGroupQuotaEntry) *accountGroupQuotaEntry {
+	if gs.models == nil {
+		gs.models = make(map[string]*accountGroupQuotaEntry)
+	}
+	entry.model = canonicalModelKey(modelKey)
+	gs.models[canonicalModelLookupKey(modelKey)] = entry
+	return entry
 }
 
 func (m *Manager) ensureAccountGroupQuotaStateLocked(group string) *accountGroupQuotaState {
@@ -1390,7 +1436,7 @@ func (m *Manager) accountGroupQuotaFencedLocked(group, modelKey string, credenti
 		return true
 	}
 	if modelKey != "" {
-		if entry := gs.models[modelKey]; entry != nil &&
+		if entry := gs.modelEntry(modelKey); entry != nil &&
 			accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, entry.resetSeq, entry.resetAt) {
 			return true
 		}
@@ -1410,7 +1456,7 @@ func (m *Manager) accountGroupQuotaForCopyLocked(group, modelKey string, credent
 	if credentialScope || modelKey == "" {
 		entry = &gs.credential
 	} else {
-		entry = gs.models[modelKey]
+		entry = gs.modelEntry(modelKey)
 	}
 	if entry == nil || !entry.cooldown.Exceeded || !entry.cooldown.NextRecoverAt.After(now) {
 		return QuotaState{}, nil, "", 0, time.Time{}, false
@@ -1534,7 +1580,7 @@ func accountGroupQuotaSupersedesRelease(group string, reporter *Auth, peers []*A
 		if credentialScope {
 			entry = &groupState.credential
 		} else {
-			entry = groupState.models[modelKey]
+			entry = groupState.modelEntry(modelKey)
 		}
 		if entry != nil && entry.cooldown.Exceeded && entry.cooldown.NextRecoverAt.After(now) &&
 			!accountGroupQuotaFencedByRecoveryFences(groupFences, modelKey, credentialScope, entry.recordedSeq, entry.observedAt) &&
@@ -1605,16 +1651,12 @@ func (m *Manager) recordAccountGroupQuotaLocked(group, modelKey string, credenti
 	if credentialScope {
 		entry = &gs.credential
 	} else {
-		if gs.models == nil {
-			gs.models = make(map[string]*accountGroupQuotaEntry)
-		}
-		entry = gs.models[modelKey]
+		entry = gs.modelEntry(modelKey)
 		if entry == nil {
-			entry = &accountGroupQuotaEntry{
+			entry = gs.addModelEntry(modelKey, &accountGroupQuotaEntry{
 				resetSeq: gs.allModelsResetSeq,
 				resetAt:  gs.allModelsResetAt,
-			}
-			gs.models[modelKey] = entry
+			})
 		}
 	}
 	if entry.cooldown.Exceeded && entry.cooldown.NextRecoverAt.After(now) && !cooldown.NextRecoverAt.After(entry.cooldown.NextRecoverAt) {
@@ -1787,16 +1829,12 @@ func (m *Manager) releaseAccountGroupQuotaLocked(group, modelKey string, credent
 	if credentialScope {
 		entry = &gs.credential
 	} else {
-		entry = gs.models[modelKey]
+		entry = gs.modelEntry(modelKey)
 		if entry == nil {
 			if recoverySeq == 0 && resetFence.IsZero() {
 				return
 			}
-			if gs.models == nil {
-				gs.models = make(map[string]*accountGroupQuotaEntry)
-			}
-			entry = &accountGroupQuotaEntry{}
-			gs.models[modelKey] = entry
+			entry = gs.addModelEntry(modelKey, &accountGroupQuotaEntry{})
 		}
 	}
 	if !observedAt.IsZero() && !entry.observedAt.IsZero() && !observedAt.After(entry.observedAt) {
@@ -1944,16 +1982,12 @@ func (m *Manager) foldAuthAccountGroupRecoveryFencesLocked(auth *Auth) {
 		}
 		if resetSeq > 0 || !resetAt.IsZero() {
 			gs := m.ensureAccountGroupQuotaStateLocked(group)
-			if gs.models == nil {
-				gs.models = make(map[string]*accountGroupQuotaEntry)
-			}
-			entry := gs.models[modelKey]
+			entry := gs.modelEntry(modelKey)
 			if entry == nil {
-				entry = &accountGroupQuotaEntry{
+				entry = gs.addModelEntry(modelKey, &accountGroupQuotaEntry{
 					resetSeq: gs.allModelsResetSeq,
 					resetAt:  gs.allModelsResetAt,
-				}
-				gs.models[modelKey] = entry
+				})
 			}
 			foldAccountGroupQuotaFence(entry, resetSeq, resetAt)
 		}
@@ -2068,10 +2102,10 @@ func (m *Manager) applyRetainedAccountGroupQuotasWithConfigLocked(target *Auth, 
 		for _, modelKey := range modelKeys {
 			entry := gs.models[modelKey]
 			if entry == nil || !entry.cooldown.Exceeded || !entry.cooldown.NextRecoverAt.After(now) ||
-				m.accountGroupQuotaFencedLocked(group, modelKey, false, entry.recordedSeq, entry.observedAt) {
+				m.accountGroupQuotaFencedLocked(group, entry.model, false, entry.recordedSeq, entry.observedAt) {
 				continue
 			}
-			changed = applySiblingModelQuota(target, modelKey, entry.cooldown, entry.lastErr, entry.statusMessage, entry.recordedSeq, entry.observedAt, now) || changed
+			changed = applySiblingModelQuota(target, entry.model, entry.cooldown, entry.lastErr, entry.statusMessage, entry.recordedSeq, entry.observedAt, now) || changed
 		}
 	}
 	if changed {
@@ -2482,7 +2516,7 @@ func (m *Manager) hasReleasableAccountGroupPeerModelQuotaLocked(reporter *Auth, 
 			return true
 		}
 	}
-	if gs := m.accountGroupQuotas[group]; gs != nil && accountGroupQuotaEntryReleasableModel(gs.models[modelKey], executionSeq, observedAt, startedAt, now) {
+	if gs := m.accountGroupQuotas[group]; gs != nil && accountGroupQuotaEntryReleasableModel(gs.modelEntry(modelKey), executionSeq, observedAt, startedAt, now) {
 		return true
 	}
 	return false
@@ -2541,8 +2575,7 @@ func accountGroupQuotaResultFencedByRecoveryFences(fences accountGroupRecoveryFe
 		return true
 	}
 	if modelKey != "" {
-		canonKey := canonicalModelKey(modelKey)
-		if accountGroupQuotaResultFencedByValues(result, fences.modelResetSeq[canonKey], fences.modelResetAt[canonKey]) {
+		if mSeq, mAt := fences.model(modelKey); accountGroupQuotaResultFencedByValues(result, mSeq, mAt) {
 			return true
 		}
 	}
@@ -2632,8 +2665,9 @@ func syncAccountGroupQuotasForSuccess(target *Auth, peers []*Auth, groupState *a
 	fences := collectAccountGroupRecoveryFences(target, peers, groupState)
 	credResetSeq := max(max(fences.credResetSeq, fences.allModelsResetSeq), max(target.quotaResetSeq, target.fullQuotaResetSeq))
 	credResetAt := laterTime(laterTime(fences.credResetAt, fences.allModelsResetAt), laterTime(target.QuotaResetAt, target.FullQuotaResetAt))
-	modelCredResetSeq := max(max(fences.modelResetSeq[modelKey], fences.allModelsResetSeq), target.fullQuotaResetSeq)
-	modelCredResetAt := laterTime(laterTime(fences.modelResetAt[modelKey], fences.allModelsResetAt), target.FullQuotaResetAt)
+	modelFenceSeq, modelFenceAt := fences.model(modelKey)
+	modelCredResetSeq := max(max(modelFenceSeq, fences.allModelsResetSeq), target.fullQuotaResetSeq)
+	modelCredResetAt := laterTime(laterTime(modelFenceAt, fences.allModelsResetAt), target.FullQuotaResetAt)
 	applyCredCandidate := func(cooldown QuotaState, lastErr *Error, statusMessage string, recordedSeq uint64, observedAt time.Time) {
 		if !cooldown.Exceeded || !cooldown.NextRecoverAt.After(now) {
 			return
@@ -2676,7 +2710,7 @@ func syncAccountGroupQuotasForSuccess(target *Auth, peers []*Auth, groupState *a
 	if groupState != nil {
 		applyCredCandidate(groupState.credential.cooldown, groupState.credential.lastErr, groupState.credential.statusMessage, groupState.credential.recordedSeq, groupState.credential.observedAt)
 		if modelKey != "" {
-			if entry := groupState.models[modelKey]; entry != nil {
+			if entry := groupState.modelEntry(modelKey); entry != nil {
 				applyModelCandidate(entry.cooldown, entry.lastErr, entry.statusMessage, entry.recordedSeq, entry.observedAt)
 			}
 		}
