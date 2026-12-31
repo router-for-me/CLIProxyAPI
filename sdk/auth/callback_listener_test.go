@@ -1,24 +1,41 @@
 package auth
 
 import (
+	"context"
+	"errors"
 	"net"
-	"net/http"
 	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
-func TestOAuthCallbackServersUseHost(t *testing.T) {
-	// TEST-NET-1 is never assigned locally, so binding fails only if the host is honored.
+func TestLoginBindsCallbackHost(t *testing.T) {
+	// TEST-NET-1 is never assigned locally, so binding fails only if Login forwards the host.
 	const unassignedHost = "192.0.2.1"
-	servers := map[string]func(host string, port int, state string) (*http.Server, int, <-chan callbackResult, error){
-		"antigravity":  startAntigravityCallbackServer,
-		"google-ultra": startGoogleUltraCallbackServer,
-	}
-	for name, start := range servers {
-		t.Run(name, func(t *testing.T) {
-			srv, _, _, errStart := start(unassignedHost, allocateFreeCallbackPort(t), "state")
-			if errStart == nil {
-				_ = srv.Close()
-				t.Fatalf("callback server ignored host %s", unassignedHost)
+
+	cfg := &config.Config{}
+	cfg.GoogleUltra.ClientID = "client-id"
+	cfg.GoogleUltra.ClientSecret = "client-secret"
+	cfg.GoogleUltra.ClientVersion = "1.0.0"
+
+	for _, authenticator := range []Authenticator{AntigravityAuthenticator{}, GoogleUltraAuthenticator{}} {
+		t.Run(authenticator.Provider(), func(t *testing.T) {
+			// A login that ignores the host reaches the callback wait and returns context.Canceled.
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			_, errLogin := authenticator.Login(ctx, cfg, &LoginOptions{
+				NoBrowser:    true,
+				CallbackPort: allocateFreeCallbackPort(t),
+				CallbackHost: unassignedHost,
+			})
+			var opErr *net.OpError
+			if !errors.As(errLogin, &opErr) || opErr.Op != "listen" {
+				t.Fatalf("Login error = %v, want a listen error for %s", errLogin, unassignedHost)
+			}
+			addr, ok := opErr.Addr.(*net.TCPAddr)
+			if !ok || !addr.IP.Equal(net.ParseIP(unassignedHost)) {
+				t.Fatalf("Login tried to listen on %v, want %s", opErr.Addr, unassignedHost)
 			}
 		})
 	}
