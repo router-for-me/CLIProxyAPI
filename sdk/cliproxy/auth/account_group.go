@@ -424,6 +424,7 @@ func finalizeSiblingModelQuotaRelease(sibling *Auth, now time.Time) {
 }
 
 func stripWrappedShadowModelQuota(sibling *Auth, state *ModelState, recoverySeq uint64, releaseFenceAt, now time.Time) {
+	wasDisabled := state.Status == StatusDisabled
 	shadow := state.credentialQuotaShadow
 	if restoreModelNonQuotaAfterQuotaRelease(shadow, now) {
 		if !releaseFenceAt.IsZero() {
@@ -476,9 +477,16 @@ func stripWrappedShadowModelQuota(sibling *Auth, state *ModelState, recoverySeq 
 		state.NextRetryAfter = retryUntil
 		state.Unavailable = true
 		state.Status = StatusError
+		if wasDisabled {
+			state.Status = StatusDisabled
+		}
 		state.AccountEventAt = laterTime(state.AccountEventAt, now)
 	} else {
-		releaseModelWrap(state, now)
+		if wasDisabled {
+			releaseDisabledModelWrap(state, now)
+		} else {
+			releaseModelWrap(state, now)
+		}
 		state.AccountEventAt = laterTime(state.AccountEventAt, now)
 		if recoverySeq > state.quotaResetSeq {
 			state.quotaResetSeq = recoverySeq
@@ -491,7 +499,14 @@ func stripWrappedShadowModelQuota(sibling *Auth, state *ModelState, recoverySeq 
 }
 
 func stripDirectModelQuota(sibling *Auth, state *ModelState, recoverySeq uint64, releaseFenceAt, now time.Time) {
+	wasDisabled := state.Status == StatusDisabled
+	prevLastError := state.LastError
+	prevStatusMessage := state.StatusMessage
+	prevUnavailable := state.Unavailable
 	if restoreModelNonQuotaAfterQuotaRelease(state, now) {
+		if wasDisabled {
+			state.Status = StatusDisabled
+		}
 		if recoverySeq > state.quotaResetSeq {
 			state.quotaResetSeq = recoverySeq
 		}
@@ -502,6 +517,14 @@ func stripDirectModelQuota(sibling *Auth, state *ModelState, recoverySeq uint64,
 		prevAccountEventAt := state.AccountEventAt
 		resetModelState(state, state.UpdatedAt)
 		state.AccountEventAt = laterTime(prevAccountEventAt, now)
+		if wasDisabled {
+			state.Status = StatusDisabled
+			if prevLastError != nil && !isQuotaCooldownResultError(prevLastError) {
+				state.LastError = cloneError(prevLastError)
+				state.StatusMessage = prevStatusMessage
+				state.Unavailable = prevUnavailable
+			}
+		}
 		if recoverySeq > state.quotaResetSeq {
 			state.quotaResetSeq = recoverySeq
 		}
@@ -540,9 +563,6 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 	}
 	releaseFenceAt := verificationResetFenceAt(releaseObservedAt, startedAt)
 	state := existingModelState(sibling, modelKey)
-	if state != nil && state.Status == StatusDisabled {
-		return false
-	}
 	if state == nil {
 		if recoverySeq > 0 || !releaseFenceAt.IsZero() {
 			preserveAuthOnlyRetryBeforeModelState(sibling, now)
@@ -729,9 +749,6 @@ func applyAccountGroupRecoveryFences(target *Auth, credResetSeq uint64, credRese
 			continue
 		}
 		state := existingModelState(target, modelKey)
-		if state != nil && state.Status == StatusDisabled {
-			continue
-		}
 		if state == nil {
 			preserveAuthOnlyRetryBeforeModelState(target, now)
 			promoteLegacyAuthQuotaBeforeModelState(target, now)
@@ -1582,7 +1599,7 @@ func peerHasReleasableModelQuota(peer *Auth, modelKey string, executionSeq uint6
 		return false
 	}
 	state := existingModelState(peer, modelKey)
-	if state == nil || state.Status == StatusDisabled {
+	if state == nil {
 		return false
 	}
 	peerQuotaObserved := modelStateQuotaObservedAt(state, now)

@@ -11553,3 +11553,213 @@ func TestAccountGroupCredentialReleaseUnwrapsDisabledModels(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupModelReleaseClearsDisabledModelQuota(t *testing.T) {
+	base := time.Date(2026, time.January, 29, 12, 0, 0, 0, time.UTC)
+	retry2h := 2 * time.Hour
+	retryHour := time.Hour
+	retry30m := 30 * time.Minute
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	unavailableErr := &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "upstream unavailable"}
+	policy := CredentialResultPolicy{}
+
+	t.Run("unsequenced direct model quota cleared while preserving disabled status", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-disabled-model-rel-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		accountA := uuid.NewString()
+		a := claudeLoginAuth("mod-rel-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("mod-rel-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		// Unsequenced model-scoped 429 cools both A and B.
+		manager.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+
+		disabledB := mustAccountGroupAuth(t, manager, b.ID).Clone()
+		disabledB.ModelStates[modelKey].Status = StatusDisabled
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), disabledB); errUpd != nil {
+			t.Fatalf("Update(disabledB): %v", errUpd)
+		}
+
+		// Unsequenced verification on A clears B's copied model quota while keeping StatusDisabled.
+		manager.MarkResult(ctx, Result{
+			AuthID:            a.ID,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			CompletedResponse: true,
+		})
+
+		stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+		if stB == nil || stB.Status != StatusDisabled || stB.Quota.Exceeded || !stB.NextRetryAfter.IsZero() || stB.Unavailable {
+			t.Fatalf("disabled model kept released direct model quota: %+v", stB)
+		}
+
+		reenabledB := mustAccountGroupAuth(t, manager, b.ID).Clone()
+		reenabledB.ModelStates[modelKey].Status = StatusActive
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), reenabledB); errUpd != nil {
+			t.Fatalf("Update(reenabledB): %v", errUpd)
+		}
+
+		if stA := existingModelState(mustAccountGroupAuth(t, manager, a.ID), modelKey); stA != nil && (stA.Unavailable || stA.Quota.Exceeded) {
+			t.Fatalf("re-enabling disabled model on b re-cooled recovered model on a: %+v", stA)
+		}
+		if stB = existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey); stB == nil || stB.Status != StatusActive || stB.Unavailable || stB.Quota.Exceeded {
+			t.Fatalf("re-enabled model on b remained blocked: %+v", stB)
+		}
+	})
+
+	t.Run("independent non-quota failure preserved under disabled status", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-disabled-model-503-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		accountA := uuid.NewString()
+		a := claudeLoginAuth("mod-rel-503-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("mod-rel-503-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+		manager.MarkResult(ctx, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry30m,
+			Error:           unavailableErr,
+		})
+
+		disabledB := mustAccountGroupAuth(t, manager, b.ID).Clone()
+		disabledB.ModelStates[modelKey].Status = StatusDisabled
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), disabledB); errUpd != nil {
+			t.Fatalf("Update(disabledB): %v", errUpd)
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:            a.ID,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			CompletedResponse: true,
+		})
+
+		stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+		if stB == nil || stB.Status != StatusDisabled || stB.Quota.Exceeded || !stB.Unavailable || !stB.NextRetryAfter.After(time.Now()) {
+			t.Fatalf("disabled model did not preserve independent 503 after quota release: %+v", stB)
+		}
+	})
+
+	t.Run("wrapped shadow model quota cleared on disabled model", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-disabled-model-shadow-" + uuid.NewString()
+		otherModel := "claude-disabled-model-shadow-other-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("mod-rel-sh-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("mod-rel-sh-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		ApplyCredentialResult(a, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    1,
+			ObservedSeq:     1,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			Error:           quotaErr,
+		}, base, policy)
+		ApplyCredentialResult(b, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           otherModel,
+			ExecutionSeq:    2,
+			ObservedSeq:     2,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retry30m,
+			Error:           quotaErr,
+		}, base, policy)
+		if changed := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, false, base, policy); len(changed) != 1 || changed[0] != b {
+			t.Fatalf("ApplyAccountGroupQuotaCooldown = %v, want [b]", changed)
+		}
+		b.ModelStates[modelKey].Status = StatusDisabled
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:            a.ID,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      3,
+			ObservedSeq:       3,
+			Success:           true,
+			CompletedResponse: true,
+		}, base.Add(time.Second), policy)
+
+		stB := existingModelState(b, modelKey)
+		if stB == nil || stB.Status != StatusDisabled || stB.credentialQuotaShadow != nil || !stB.Quota.Exceeded || stB.Quota.Reason != "credential_quota" || !b.Quota.Exceeded || b.Quota.Reason != "credential_quota" {
+			t.Fatalf("disabled wrapped model did not clear shadow while preserving outer credential quota: b=%+v model=%+v", b.Quota, stB)
+		}
+	})
+
+	t.Run("healthy third peer verify clears disabled sibling model quota", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-disabled-model-third-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("mod-rel-3-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("mod-rel-3-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		c := claudeLoginAuth("mod-rel-3-c-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, base, policy)
+		b.ModelStates[modelKey].Status = StatusDisabled
+
+		_, changed := ApplyCredentialResultToAccountGroup(c, []*Auth{b}, Result{
+			AuthID:            c.ID,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			CompletedResponse: true,
+		}, base.Add(time.Second), policy)
+		if len(changed) != 1 || changed[0] != b {
+			t.Fatalf("healthy peer verify changed = %v, want [b]", changed)
+		}
+		stB := existingModelState(b, modelKey)
+		if stB == nil || stB.Status != StatusDisabled || stB.Quota.Exceeded || !stB.NextRetryAfter.IsZero() || stB.Unavailable {
+			t.Fatalf("healthy peer verify did not clear disabled sibling model quota: %+v", stB)
+		}
+	})
+}
