@@ -727,6 +727,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			copyCooldownFields(&auth.Quota, existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.quotaRecordedSeq = existing.quotaRecordedSeq
+			auth.nonQuotaCooldownRecordedSeq = existing.nonQuotaCooldownRecordedSeq
 			auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
@@ -775,6 +776,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 						auth.NextRetryAfter = time.Time{}
 						auth.cooldownRecordedSeq = 0
 						auth.quotaRecordedSeq = 0
+						auth.nonQuotaCooldownRecordedSeq = 0
 						auth.forceCooldownUntil = time.Time{}
 						auth.quotaForceCooldownUntil = time.Time{}
 						auth.credentialRetryAfter = time.Time{}
@@ -885,6 +887,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 				auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
 				auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
 				auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
+				auth.nonQuotaCooldownRecordedSeq = existing.nonQuotaCooldownRecordedSeq
 			}
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
 			if auth.Status == StatusActive {
@@ -895,6 +898,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.NextRetryAfter = existing.NextRetryAfter
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.quotaRecordedSeq = existing.quotaRecordedSeq
+			auth.nonQuotaCooldownRecordedSeq = existing.nonQuotaCooldownRecordedSeq
 			auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil

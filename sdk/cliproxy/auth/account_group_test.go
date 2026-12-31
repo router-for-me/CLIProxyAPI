@@ -8582,3 +8582,145 @@ func TestAccountGroupReporterCloudflareChallengeNotSharedAsQuotaDuration(t *test
 		}
 	})
 }
+
+func TestAccountGroupFileSnapshotPreservesNonQuotaRecordedSeq(t *testing.T) {
+	base := time.Date(2026, time.January, 14, 12, 0, 0, 0, time.UTC)
+	retryShort := 2 * time.Minute
+	retryLong := 30 * time.Minute
+
+	for _, tc := range []struct {
+		name             string
+		expireBeforeDrop bool
+	}{
+		{name: "active 503 survives file snapshot beneath copied credential quota", expireBeforeDrop: false},
+		{name: "503 expiring after file snapshot and before verify promotes cooldownExpiredSeq", expireBeforeDrop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-snapshot-nonquota-seq-" + uuid.NewString()
+			accountID := uuid.NewString()
+			orgID := uuid.NewString()
+			a := claudeLoginAuth("snapshot-a-"+uuid.NewString(), accountID, base)
+			b := claudeLoginAuth("snapshot-b-"+uuid.NewString(), accountID, base.Add(time.Minute))
+			a.Metadata["organization_uuid"] = orgID
+			b.Metadata["organization_uuid"] = orgID
+
+			reloadStore := &antigravityReloadTestStore{items: []*Auth{a.Clone(), b.Clone()}}
+			manager := NewManager(reloadStore, &RoundRobinSelector{}, nil)
+			if errLoad := manager.Load(ctx); errLoad != nil {
+				t.Fatalf("initial Load: %v", errLoad)
+			}
+
+			pre503Seq := manager.NextExecutionSeq()
+			seq503 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:       b.ID,
+				Provider:     "claude",
+				ExecutionSeq: seq503,
+				Success:      false,
+				RetryAfter:   &retryShort,
+				Error:        &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "auth 503"},
+			})
+
+			post503Seq := manager.NextExecutionSeq()
+			seq429 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				CredentialScope: true,
+				ExecutionSeq:    seq429,
+				Success:         false,
+				RetryAfter:      &retryLong,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account quota"},
+			})
+
+			if errReload := manager.Load(ctx); errReload != nil {
+				t.Fatalf("reload Load: %v", errReload)
+			}
+			bReload := mustAccountGroupAuth(t, manager, b.ID)
+			if bReload.nonQuotaCooldownRecordedSeq != seq503 || bReload.quotaRecordedSeq != seq429 {
+				t.Fatalf("file snapshot lost recorded sequences: nonQuotaSeq=%d (want %d) quotaSeq=%d (want %d)",
+					bReload.nonQuotaCooldownRecordedSeq, seq503, bReload.quotaRecordedSeq, seq429)
+			}
+
+			expireB503 := func(clearNextRetry bool) {
+				expired := time.Now().Add(-time.Second)
+				manager.mu.Lock()
+				liveB := manager.auths[b.ID]
+				if liveB != nil {
+					if clearNextRetry {
+						liveB.NextRetryAfter = expired
+					}
+					liveB.nonQuotaCooldownUntil = expired
+					liveB.credentialRetryAfter = expired
+					liveB.nonAuthCredentialRetryAfter = expired
+				}
+				manager.mu.Unlock()
+			}
+
+			if tc.expireBeforeDrop {
+				expireB503(false)
+			}
+
+			verifySeq := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      verifySeq,
+				Success:           true,
+				OperatorVerify:    true,
+				CompletedResponse: true,
+			})
+
+			bAfter := mustAccountGroupAuth(t, manager, b.ID)
+			if tc.expireBeforeDrop {
+				if bAfter.Unavailable || bAfter.Quota.Exceeded || bAfter.cooldownExpiredSeq != seq503 {
+					t.Fatalf("standby after reload+expiry+verify = (unavail=%v quota=%+v expiredSeq=%d), want expiredSeq=%d",
+						bAfter.Unavailable, bAfter.Quota, bAfter.cooldownExpiredSeq, seq503)
+				}
+			} else {
+				if !bAfter.Unavailable || bAfter.Quota.Exceeded ||
+					bAfter.cooldownRecordedSeq != seq503 || bAfter.quotaRecordedSeq != 0 || bAfter.nonQuotaCooldownRecordedSeq != seq503 {
+					t.Fatalf("standby after reload+verify = (unavail=%v quota=%+v cooldownSeq=%d quotaSeq=%d nonQuotaSeq=%d), want seq=%d",
+						bAfter.Unavailable, bAfter.Quota, bAfter.cooldownRecordedSeq, bAfter.quotaRecordedSeq, bAfter.nonQuotaCooldownRecordedSeq, seq503)
+				}
+				expireB503(true)
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:       b.ID,
+				Provider:     "claude",
+				ExecutionSeq: pre503Seq,
+				Success:      false,
+				RetryAfter:   &retryLong,
+				Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "pre-503 forbidden"},
+			})
+			afterStale := mustAccountGroupAuth(t, manager, b.ID)
+			if tc.expireBeforeDrop {
+				if afterStale.Unavailable || afterStale.Quota.Exceeded || afterStale.LastError != nil {
+					t.Fatalf("stale pre-503 auth 403 blocked standby after reload: unavail=%v quota=%+v err=%+v",
+						afterStale.Unavailable, afterStale.Quota, afterStale.LastError)
+				}
+			} else if afterStale.NextRetryAfter.After(time.Now()) || (afterStale.LastError != nil && afterStale.LastError.HTTPStatus == http.StatusForbidden) {
+				t.Fatalf("stale pre-503 auth 403 blocked standby after reload: nextRetry=%v err=%+v",
+					afterStale.NextRetryAfter, afterStale.LastError)
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:       b.ID,
+				Provider:     "claude",
+				ExecutionSeq: post503Seq,
+				Success:      false,
+				RetryAfter:   &retryLong,
+				Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "post-503 forbidden"},
+			})
+			afterFresh := mustAccountGroupAuth(t, manager, b.ID)
+			if !afterFresh.Unavailable || afterFresh.LastError == nil || afterFresh.LastError.HTTPStatus != http.StatusForbidden {
+				t.Fatalf("post-503 auth 403 was dropped after reload: unavail=%v err=%+v",
+					afterFresh.Unavailable, afterFresh.LastError)
+			}
+		})
+	}
+}
