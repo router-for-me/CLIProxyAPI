@@ -16585,10 +16585,10 @@ func TestAccountGroupSDKReleaseRevalidatesAgainstNewerPeerQuota(t *testing.T) {
 			ApplyCredentialResultToAccountGroup(a, []*Auth{b, c}, failInitial, t1, policy)
 			if tc.newerOnReporter {
 				failNewer.AuthID = a.ID
-				applyCredentialResult(context.Background(), a, failNewer, modelKey, newerAt, nil, policy, false, nil)
+				applyCredentialResult(context.Background(), a, failNewer, modelKey, newerAt, nil, policy, false, func() uint64 { return standaloneObservationSeq(failNewer) })
 			} else {
 				failNewer.AuthID = b.ID
-				applyCredentialResult(context.Background(), b, failNewer, modelKey, newerAt, nil, policy, false, nil)
+				applyCredentialResult(context.Background(), b, failNewer, modelKey, newerAt, nil, policy, false, func() uint64 { return standaloneObservationSeq(failNewer) })
 			}
 
 			changed := ApplyAccountGroupQuotaRelease(a, []*Auth{b, c}, model, tc.credentialScope, releaseSeq, releaseObs, releaseStart, t5, policy)
@@ -16685,7 +16685,7 @@ func TestAccountGroupSDKReleaseRevalidatesAgainstNewerPeerQuota(t *testing.T) {
 			ApplyCredentialResultToAccountGroup(a, []*Auth{b, c}, failInitial, t1, policy)
 			ResetAccountGroupCredentialQuota(a, nil, nil, resetSeq, t2)
 			resetSnapA := a.Clone()
-			applyCredentialResult(context.Background(), b, failPostReset, modelKey, t3, nil, policy, false, nil)
+			applyCredentialResult(context.Background(), b, failPostReset, modelKey, t3, nil, policy, false, func() uint64 { return standaloneObservationSeq(failPostReset) })
 
 			_, changedPeers := ResetAccountGroupCredentialQuota(resetSnapA, []*Auth{b, c}, nil, resetSeq, t2)
 			if tc.credentialScope && len(changedPeers) != 0 {
@@ -16756,7 +16756,7 @@ func TestAccountGroupSDKReleaseRevalidatesAgainstNewerPeerQuota(t *testing.T) {
 				CredentialScope: tc.credentialScope,
 				RetryAfter:      &retryLong,
 				Error:           quotaErr,
-			}, modelKey, t3, nil, CredentialResultPolicy{}, false, nil)
+			}, modelKey, t3, nil, CredentialResultPolicy{}, false, func() uint64 { return 3 })
 			delete(mgr.accountGroupQuotas, AccountGroupKey(a))
 			reporterSnap := mgr.auths[a.ID].Clone()
 			mgr.mu.Unlock()
@@ -16967,11 +16967,14 @@ func TestAccountGroupExpiredNonQuotaFailureKeepsQuotaProvenanceUnknown(t *testin
 		name            string
 		credentialScope bool
 		observed        bool
+		unsequenced     bool
 	}{
 		{name: "sequence-only credential quota", credentialScope: true},
 		{name: "sequence-only model quota"},
 		{name: "observed credential quota", credentialScope: true, observed: true},
 		{name: "observed model quota", observed: true},
+		{name: "timestamp-only credential quota", credentialScope: true, observed: true, unsequenced: true},
+		{name: "timestamp-only model quota", observed: true, unsequenced: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			account := uuid.NewString()
@@ -17018,6 +17021,10 @@ func TestAccountGroupExpiredNonQuotaFailureKeepsQuotaProvenanceUnknown(t *testin
 				failure.ObservedAt = failedAt
 				success.StartedAt = base
 				success.ObservedAt = succeededAt
+			}
+			if tc.unsequenced {
+				failure.ExecutionSeq = 0
+				success.ExecutionSeq = 0
 			}
 			ApplyCredentialResultToAccountGroup(b, []*Auth{a}, failure, failedAt, policy)
 			if !quotaActive(b, succeededAt) {
