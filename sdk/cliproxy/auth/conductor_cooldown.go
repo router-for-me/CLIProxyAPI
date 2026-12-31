@@ -5209,11 +5209,16 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 		}
 		auth.Quota.NextRecoverAt = quotaRecover
 		auth.Quota.BackoffLevel = models.Quota.BackoffLevel
-	} else if auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now) {
+	} else if auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now) && !isStaleGroupedModelQuotaAggregate(auth, now) {
 		// Retain active auth-level quota cooldown
 	} else {
 		applyCooldownFields(&auth.Quota, QuotaState{})
 	}
+}
+
+// isStaleGroupedModelQuotaAggregate reports whether a grouped credential holds a "quota" summary that no model state backs any more. Once a credential has model states its "quota" reason is only ever their aggregate, and keeping it would block releases across the account group.
+func isStaleGroupedModelQuotaAggregate(auth *Auth, now time.Time) bool {
+	return AccountGroupKey(auth) != "" && auth.Quota.Reason == "quota" && !auth.quotaForceCooldownUntil.After(now) && !effectiveAuthForceUntil(auth).After(now)
 }
 
 func clearAggregatedAvailability(auth *Auth) {
