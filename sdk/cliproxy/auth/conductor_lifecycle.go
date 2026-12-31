@@ -1105,7 +1105,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		(AccountGroupKey(auth) != AccountGroupKey(existingBeforeSave) ||
 			existingBeforeSave.Disabled ||
 			existingBeforeSave.Status == StatusDisabled ||
-			hasUnauthorizedAuthFailure(existingBeforeSave)) {
+			hasUnauthorizedAuthFailure(existingBeforeSave) ||
+			(m.cooldownDisabledForAuth(existingBeforeSave) && !m.cooldownDisabledForAuth(auth))) {
 		if m.inheritAccountGroupCooldownsLocked(auth, now) {
 			cooldownStateChanged = true
 		}

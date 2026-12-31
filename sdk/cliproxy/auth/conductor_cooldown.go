@@ -534,6 +534,7 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 	}
 	now := time.Now()
 	snapshots := make([]*Auth, 0)
+	snapshotIdx := make(map[string]int)
 	m.mu.Lock()
 	for _, auth := range m.auths {
 		if auth == nil {
@@ -555,7 +556,18 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 			cleared = RescopeDevinCredentialQuotaForModelCooling(auth, now)
 		}
 		if cleared {
+			snapshotIdx[auth.ID] = len(snapshots)
 			snapshots = append(snapshots, auth.Clone())
+		}
+	}
+	for _, reconciled := range m.reconcileAccountGroupCooldownsWithConfigLocked(cfg, now) {
+		reconciled.Generation++
+		reconciled.UpdatedAt = now
+		if idx, ok := snapshotIdx[reconciled.ID]; ok {
+			snapshots[idx] = reconciled.Clone()
+		} else {
+			snapshotIdx[reconciled.ID] = len(snapshots)
+			snapshots = append(snapshots, reconciled.Clone())
 		}
 	}
 	m.mu.Unlock()

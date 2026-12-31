@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -1062,7 +1063,15 @@ func accountGroupQuotaEntryReleasableModel(entry *accountGroupQuotaEntry, execut
 }
 
 func (m *Manager) applyRetainedAccountGroupQuotasLocked(target *Auth, group string, now time.Time) bool {
-	if m == nil || target == nil || group == "" || isAuthDisabled(target) || hasUnauthorizedAuthFailure(target) || m.cooldownDisabledForAuth(target) {
+	if m == nil {
+		return false
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return m.applyRetainedAccountGroupQuotasWithConfigLocked(target, group, cfg, now)
+}
+
+func (m *Manager) applyRetainedAccountGroupQuotasWithConfigLocked(target *Auth, group string, cfg *internalconfig.Config, now time.Time) bool {
+	if m == nil || target == nil || group == "" || isAuthDisabled(target) || hasUnauthorizedAuthFailure(target) || quotaCooldownDisabledForAuthWithConfig(target, cfg) {
 		return false
 	}
 	gs := m.accountGroupQuotas[group]
@@ -1123,12 +1132,20 @@ func (m *Manager) inheritAccountGroupCooldownsLocked(target *Auth, now time.Time
 
 // reconcileAccountGroupCooldownsLocked propagates active credential-wide and model-scoped quota cooldowns across every eligible loaded member of each account group while holding m.mu, returning the auths whose state changed.
 func (m *Manager) reconcileAccountGroupCooldownsLocked(now time.Time) []*Auth {
+	if m == nil {
+		return nil
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return m.reconcileAccountGroupCooldownsWithConfigLocked(cfg, now)
+}
+
+func (m *Manager) reconcileAccountGroupCooldownsWithConfigLocked(cfg *internalconfig.Config, now time.Time) []*Auth {
 	if m == nil || (len(m.auths) < 2 && len(m.accountGroupQuotas) == 0) {
 		return nil
 	}
 	groups := make(map[string][]*Auth)
 	for _, auth := range m.auths {
-		if auth == nil || isAuthDisabled(auth) || m.cooldownDisabledForAuth(auth) {
+		if auth == nil || isAuthDisabled(auth) || quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
 			continue
 		}
 		group := AccountGroupKey(auth)
@@ -1154,7 +1171,7 @@ func (m *Manager) reconcileAccountGroupCooldownsLocked(now time.Time) []*Auth {
 		sort.Slice(members, func(i, j int) bool { return members[i].ID < members[j].ID })
 		for _, target := range members {
 			updated := inheritAccountGroupQuotaCooldowns(target, members, gs, now, CredentialResultPolicy{})
-			if m.applyRetainedAccountGroupQuotasLocked(target, group, now) {
+			if m.applyRetainedAccountGroupQuotasWithConfigLocked(target, group, cfg, now) {
 				updated = true
 			}
 			if updated {

@@ -8808,3 +8808,134 @@ func TestAccountGroupFileSnapshotPreservesNonQuotaRecordedSeq(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountGroupInheritCooldownsWhenCoolingEnabled(t *testing.T) {
+	base := time.Date(2026, time.January, 13, 12, 0, 0, 0, time.UTC)
+	retryAfter := 5 * time.Minute
+
+	newGroup := func(prefix string) func(label string, offset time.Duration, disableCooling *bool) *Auth {
+		accountID := uuid.NewString()
+		orgID := uuid.NewString()
+		return func(label string, offset time.Duration, disableCooling *bool) *Auth {
+			auth := claudeLoginAuth(prefix+"-"+label+"-"+uuid.NewString(), accountID, base.Add(offset))
+			auth.Metadata["organization_uuid"] = orgID
+			if disableCooling != nil {
+				auth.Metadata["disable_cooling"] = *disableCooling
+			}
+			return auth
+		}
+	}
+	boolPtr := func(v bool) *bool { return &v }
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scope", credentialScope: true},
+		{name: "model scope", credentialScope: false},
+	} {
+		t.Run("per-login disable_cooling true to false via Manager.Update/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-inherit-enable-update-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			makeAuth := newGroup("inherit-enable-update")
+			a := makeAuth("a", 0, nil)
+			b := makeAuth("b", time.Minute, boolPtr(true))
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a, b} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			seq1 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			})
+
+			gotBBefore := mustAccountGroupAuth(t, manager, b.ID)
+			if gotBBefore.Unavailable || gotBBefore.Quota.Exceeded {
+				t.Fatalf("cooling-exempt login b unexpectedly inherited quota: unavail=%v quota=%+v", gotBBefore.Unavailable, gotBBefore.Quota)
+			}
+			if stB := existingModelState(gotBBefore, modelKey); stB != nil && stB.Quota.Exceeded {
+				t.Fatalf("cooling-exempt login b unexpectedly inherited model quota: %+v", stB)
+			}
+
+			updatedB := gotBBefore.Clone()
+			updatedB.Metadata["disable_cooling"] = false
+			if _, errUpd := manager.Update(WithSkipPersist(ctx), updatedB); errUpd != nil {
+				t.Fatalf("Update(b): %v", errUpd)
+			}
+
+			gotBAfter := mustAccountGroupAuth(t, manager, b.ID)
+			if tc.credentialScope {
+				if !gotBAfter.Unavailable || !gotBAfter.Quota.Exceeded || gotBAfter.Quota.Reason != "credential_quota" || !gotBAfter.Quota.NextRecoverAt.After(time.Now()) {
+					t.Fatalf("login b did not inherit credential quota after enabling cooling: unavail=%v quota=%+v", gotBAfter.Unavailable, gotBAfter.Quota)
+				}
+			} else if stB := existingModelState(gotBAfter, modelKey); stB == nil || !stB.Unavailable || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" || !stB.Quota.NextRecoverAt.After(time.Now()) {
+				t.Fatalf("login b did not inherit model quota after enabling cooling: %+v", stB)
+			}
+		})
+
+		t.Run("global disable-cooling true to false via SetConfigSnapshot/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-inherit-enable-global-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			makeAuth := newGroup("inherit-enable-global")
+			a := makeAuth("a", 0, boolPtr(false))
+			b := makeAuth("b", time.Minute, nil)
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a, b} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+			_ = manager.SetConfigSnapshot(&internalconfig.Config{DisableCooling: true})
+
+			seq1 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			})
+
+			gotBBefore := mustAccountGroupAuth(t, manager, b.ID)
+			if gotBBefore.Unavailable || gotBBefore.Quota.Exceeded {
+				t.Fatalf("default login b unexpectedly cooled under global disable-cooling: unavail=%v quota=%+v", gotBBefore.Unavailable, gotBBefore.Quota)
+			}
+			if stB := existingModelState(gotBBefore, modelKey); stB != nil && stB.Quota.Exceeded {
+				t.Fatalf("default login b unexpectedly cooled model under global disable-cooling: %+v", stB)
+			}
+
+			if changed := manager.SetConfigSnapshot(&internalconfig.Config{DisableCooling: false}); !changed {
+				t.Fatal("SetConfigSnapshot(DisableCooling: false) reported no cooldown change")
+			}
+
+			gotBAfter := mustAccountGroupAuth(t, manager, b.ID)
+			if gotBAfter.Generation <= gotBBefore.Generation {
+				t.Fatalf("login b generation did not advance: before=%d after=%d", gotBBefore.Generation, gotBAfter.Generation)
+			}
+			if tc.credentialScope {
+				if !gotBAfter.Unavailable || !gotBAfter.Quota.Exceeded || gotBAfter.Quota.Reason != "credential_quota" || !gotBAfter.Quota.NextRecoverAt.After(time.Now()) {
+					t.Fatalf("login b did not inherit credential quota after disabling global disable-cooling: unavail=%v quota=%+v", gotBAfter.Unavailable, gotBAfter.Quota)
+				}
+			} else if stB := existingModelState(gotBAfter, modelKey); stB == nil || !stB.Unavailable || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" || !stB.Quota.NextRecoverAt.After(time.Now()) {
+				t.Fatalf("login b did not inherit model quota after disabling global disable-cooling: %+v", stB)
+			}
+		})
+	}
+}
