@@ -1830,13 +1830,13 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 		}
 	}
 	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, credentialScope, func(sibling *Auth, seq uint64) bool {
-		// Revalidate the live reporter (or retained group quota after removal) under the manager lock so a stale 429 snapshot cannot re-cool siblings after a subsequent verified recovery cleared the quota.
+		// Revalidate the live reporter (or retained group quota after removal or account-group change) under the manager lock so a stale 429 snapshot cannot re-cool siblings after a subsequent verified recovery cleared the quota.
 		group := accountGroupKey(reporter)
 		if m.accountGroupQuotaFencedLocked(group, modelKey, credentialScope, recordedSeq, observedAt) {
 			return false
 		}
 		liveReporter := m.auths[reporter.ID]
-		if liveReporter == nil {
+		if liveReporter == nil || accountGroupKey(liveReporter) != group {
 			if !m.accountGroupQuotaAllowsCopyLocked(group, modelKey, credentialScope, recordedSeq, observedAt, now) {
 				return false
 			}

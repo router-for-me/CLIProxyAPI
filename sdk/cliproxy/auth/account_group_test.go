@@ -10451,3 +10451,154 @@ func TestAccountGroupStandaloneFeedbackPreservesCallerSequenceWatermarks(t *test
 		})
 	}
 }
+
+func TestAccountGroupMovedReporterUsesRetainedQuotaForOldGroup(t *testing.T) {
+	base := time.Date(2026, time.January, 22, 12, 0, 0, 0, time.UTC)
+	newLogin := func(id, accountUUID, orgUUID string, offset time.Duration) *Auth {
+		auth := claudeLoginAuth(id, accountUUID, base.Add(offset))
+		auth.Metadata["organization_uuid"] = orgUUID
+		return auth
+	}
+	retryHour := time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account A quota"}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scope", credentialScope: true},
+		{name: "model scope", credentialScope: false},
+	} {
+		t.Run("retained quota cools old group sibling/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-moved-reporter-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			accountA, orgA := uuid.NewString(), uuid.NewString()
+			accountB, orgB := uuid.NewString(), uuid.NewString()
+			a1 := newLogin("moved-a1-"+uuid.NewString(), accountA, orgA, 0)
+			a2 := newLogin("moved-a2-"+uuid.NewString(), accountA, orgA, time.Minute)
+			b1 := newLogin("moved-b1-"+uuid.NewString(), accountB, orgB, 2*time.Minute)
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a1, a2, b1} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:          a1.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    manager.NextExecutionSeq(),
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+
+			// Capture a1's pre-move snapshot and clear a2 to simulate a delayed sibling propagation sweep.
+			manager.mu.Lock()
+			reporterSnapshot := manager.auths[a1.ID].Clone()
+			standby := manager.auths[a2.ID]
+			standby.Quota = QuotaState{}
+			standby.ModelStates = nil
+			standby.Unavailable = false
+			standby.Status = StatusActive
+			standby.LastError = nil
+			standby.StatusMessage = ""
+			manager.mu.Unlock()
+
+			replacement := newLogin(a1.ID, accountB, orgB, 3*time.Minute)
+			if _, errUpd := manager.Update(WithSkipPersist(ctx), replacement); errUpd != nil {
+				t.Fatalf("Update(replacement): %v", errUpd)
+			}
+
+			manager.coolAccountGroupSiblings(ctx, reporterSnapshot, modelKey, "", tc.credentialScope)
+
+			gotA2 := mustAccountGroupAuth(t, manager, a2.ID)
+			if tc.credentialScope {
+				if !gotA2.Unavailable || !gotA2.Quota.Exceeded || gotA2.Quota.Reason != "credential_quota" {
+					t.Fatalf("old-group sibling a2 did not receive retained credential quota: unavail=%v quota=%+v", gotA2.Unavailable, gotA2.Quota)
+				}
+			} else if stA2 := existingModelState(gotA2, modelKey); stA2 == nil || !stA2.Unavailable || !stA2.Quota.Exceeded || stA2.Quota.Reason != "quota" {
+				t.Fatalf("old-group sibling a2 did not receive retained model quota: %+v", stA2)
+			}
+
+			for label, id := range map[string]string{"a1": a1.ID, "b1": b1.ID} {
+				got := mustAccountGroupAuth(t, manager, id)
+				if got.Unavailable || got.Quota.Exceeded {
+					t.Fatalf("new-group login %s unexpectedly cooled: unavail=%v quota=%+v", label, got.Unavailable, got.Quota)
+				}
+				if st := existingModelState(got, modelKey); st != nil && (st.Unavailable || st.Quota.Exceeded) {
+					t.Fatalf("new-group login %s unexpectedly received model quota: %+v", label, st)
+				}
+			}
+		})
+
+		t.Run("old group verify fences delayed sweep/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-moved-reporter-verify-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			accountA, orgA := uuid.NewString(), uuid.NewString()
+			accountB, orgB := uuid.NewString(), uuid.NewString()
+			a1 := newLogin("moved-ver-a1-"+uuid.NewString(), accountA, orgA, 0)
+			a2 := newLogin("moved-ver-a2-"+uuid.NewString(), accountA, orgA, time.Minute)
+			b1 := newLogin("moved-ver-b1-"+uuid.NewString(), accountB, orgB, 2*time.Minute)
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a1, a2, b1} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:          a1.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    manager.NextExecutionSeq(),
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+
+			manager.mu.Lock()
+			reporterSnapshot := manager.auths[a1.ID].Clone()
+			standby := manager.auths[a2.ID]
+			standby.Quota = QuotaState{}
+			standby.ModelStates = nil
+			standby.Unavailable = false
+			standby.Status = StatusActive
+			standby.LastError = nil
+			standby.StatusMessage = ""
+			manager.mu.Unlock()
+
+			replacement := newLogin(a1.ID, accountB, orgB, 3*time.Minute)
+			if _, errUpd := manager.Update(WithSkipPersist(ctx), replacement); errUpd != nil {
+				t.Fatalf("Update(replacement): %v", errUpd)
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:            a2.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      manager.NextExecutionSeq(),
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: true,
+			})
+
+			manager.coolAccountGroupSiblings(ctx, reporterSnapshot, modelKey, "", tc.credentialScope)
+
+			gotA2 := mustAccountGroupAuth(t, manager, a2.ID)
+			if gotA2.Quota.Exceeded {
+				t.Fatalf("delayed sweep re-cooled verified old-group sibling a2: %+v", gotA2.Quota)
+			}
+			if stA2 := existingModelState(gotA2, modelKey); stA2 != nil && stA2.Quota.Exceeded {
+				t.Fatalf("delayed sweep re-cooled verified old-group model quota on a2: %+v", stA2)
+			}
+		})
+	}
+}

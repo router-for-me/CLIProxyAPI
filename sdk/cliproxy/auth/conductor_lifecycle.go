@@ -1049,10 +1049,13 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if adoptedCooldown {
 		cooldownStateChanged = true
 	}
-	groupChangedAfterSave := AccountGroupKey(existingBeforeSave) != "" && AccountGroupKey(auth) != "" && AccountGroupKey(existingBeforeSave) != AccountGroupKey(auth)
-	if groupChangedAfterSave {
+	oldGroup := AccountGroupKey(existingBeforeSave)
+	newGroup := AccountGroupKey(auth)
+	groupChangedAfterSave := oldGroup != "" && newGroup != "" && oldGroup != newGroup
+	if oldGroup != "" && oldGroup != newGroup {
 		m.retainAuthAccountGroupQuotasLocked(existing, now)
-	} else {
+	}
+	if !groupChangedAfterSave {
 		mergeAuthSaveDelta(auth, existingBeforeSave, existing, false)
 	}
 	if adopted {
