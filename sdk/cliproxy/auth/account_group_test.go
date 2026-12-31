@@ -16103,3 +16103,236 @@ func TestAccountGroupApplyResetFencesBeforeReducingFreshReporterQuota(t *testing
 		})
 	}
 }
+
+func TestAccountGroupReconcileAppliesFencesBeforeInheritingQuotas(t *testing.T) {
+	base := time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC)
+	t1 := base.Add(time.Second)
+	t2 := base.Add(2 * time.Second)
+	t3 := base.Add(3 * time.Second)
+	retryHour := time.Hour
+	retryTenMin := 10 * time.Minute
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	policy := CredentialResultPolicy{}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+		fullReset       bool
+		reverseOrder    bool
+	}{
+		{name: "standalone full reset model a then b", credentialScope: false, fullReset: true, reverseOrder: false},
+		{name: "standalone full reset model b then a", credentialScope: false, fullReset: true, reverseOrder: true},
+		{name: "standalone full reset credential a then b", credentialScope: true, fullReset: true, reverseOrder: false},
+		{name: "standalone full reset credential b then a", credentialScope: true, fullReset: true, reverseOrder: true},
+		{name: "standalone verify model a then b", credentialScope: false, fullReset: false, reverseOrder: false},
+		{name: "standalone verify model b then a", credentialScope: false, fullReset: false, reverseOrder: true},
+		{name: "standalone verify credential a then b", credentialScope: true, fullReset: false, reverseOrder: false},
+		{name: "standalone verify credential b then a", credentialScope: true, fullReset: false, reverseOrder: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accountA := uuid.NewString()
+			model := "claude-reconcile-fences-first-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+
+			a := claudeLoginAuth("rff-a-"+uuid.NewString(), accountA, base)
+			b := claudeLoginAuth("rff-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+			// Legacy untracked quota on b carries zero execution sequence and zero observed timestamp.
+			ApplyCredentialResult(b, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, t1, policy)
+
+			if tc.fullReset {
+				ResetAccountGroupCredentialQuota(a, nil, nil, 0, t2)
+			} else if tc.credentialScope {
+				a.QuotaResetAt = t2
+			} else {
+				a.ModelStates = map[string]*ModelState{
+					modelKey: {
+						Status:            StatusActive,
+						QuotaResetFenceAt: t2,
+					},
+				}
+			}
+
+			var memberChanged bool
+			var changedPeers []*Auth
+			if tc.reverseOrder {
+				memberChanged, changedPeers = ReconcileAccountGroupQuotaCooldowns(b, []*Auth{a}, t3, policy)
+				if !memberChanged || len(changedPeers) != 0 {
+					t.Fatalf("ReconcileAccountGroupQuotaCooldowns(b, [a]) = (%v, %v), want (true, [])", memberChanged, changedPeers)
+				}
+			} else {
+				memberChanged, changedPeers = ReconcileAccountGroupQuotaCooldowns(a, []*Auth{b}, t3, policy)
+				if memberChanged || len(changedPeers) != 1 || changedPeers[0] != b {
+					t.Fatalf("ReconcileAccountGroupQuotaCooldowns(a, [b]) = (%v, %v), want (false, [b])", memberChanged, changedPeers)
+				}
+			}
+
+			for label, got := range map[string]*Auth{"a": a, "b": b} {
+				if tc.credentialScope {
+					if got.Quota.Exceeded || got.Unavailable {
+						t.Fatalf("%s stayed cooled after reconcile: unavail=%v quota=%+v", label, got.Unavailable, got.Quota)
+					}
+					if tc.fullReset && !got.FullQuotaResetAt.Equal(t2) {
+						t.Fatalf("%s FullQuotaResetAt = %v, want %v", label, got.FullQuotaResetAt, t2)
+					}
+					if !got.QuotaResetAt.Equal(t2) {
+						t.Fatalf("%s QuotaResetAt = %v, want %v", label, got.QuotaResetAt, t2)
+					}
+					continue
+				}
+				if got.Quota.Exceeded || got.Unavailable {
+					t.Fatalf("%s remained unavailable after model fence reconcile: unavail=%v quota=%+v", label, got.Unavailable, got.Quota)
+				}
+				if st := existingModelState(got, modelKey); st != nil && (st.Quota.Exceeded || st.Unavailable) {
+					t.Fatalf("%s model stayed cooled after reconcile: %+v", label, st)
+				}
+				if tc.fullReset {
+					if !got.FullQuotaResetAt.Equal(t2) {
+						t.Fatalf("%s FullQuotaResetAt = %v, want %v", label, got.FullQuotaResetAt, t2)
+					}
+				} else if st := existingModelState(got, modelKey); st == nil || !st.QuotaResetFenceAt.Equal(t2) {
+					t.Fatalf("%s model QuotaResetFenceAt = %+v, want %v", label, st, t2)
+				}
+			}
+
+			if memberChanged2, changedPeers2 := ReconcileAccountGroupQuotaCooldowns(a, []*Auth{b}, t3, policy); memberChanged2 || len(changedPeers2) != 0 {
+				t.Fatalf("idempotent reconcile = (%v, %v), want (false, [])", memberChanged2, changedPeers2)
+			}
+		})
+	}
+
+	t.Run("standalone three-member reconcile clears stale quota and propagates post-reset quota", func(t *testing.T) {
+		accountA := uuid.NewString()
+		staleModel := "claude-rff-stale-" + uuid.NewString()
+		freshModel := "claude-rff-fresh-" + uuid.NewString()
+		staleKey := canonicalModelKey(staleModel)
+		freshKey := canonicalModelKey(freshModel)
+
+		a := claudeLoginAuth("rff3-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("rff3-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		c := claudeLoginAuth("rff3-c-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+
+		ResetAccountGroupCredentialQuota(a, nil, nil, 0, t2)
+		ApplyCredentialResult(b, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           staleModel,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t1, policy)
+		ApplyCredentialResult(c, Result{
+			AuthID:          c.ID,
+			Provider:        "claude",
+			Model:           freshModel,
+			Success:         false,
+			CredentialScope: false,
+			StartedAt:       t3,
+			ObservedAt:      t3,
+			RetryAfter:      &retryTenMin,
+			Error:           quotaErr,
+		}, t3, policy)
+
+		memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(a, []*Auth{b, c}, t3, policy)
+		if !memberChanged || len(changedPeers) != 2 || changedPeers[0] != b || changedPeers[1] != c {
+			t.Fatalf("ReconcileAccountGroupQuotaCooldowns = (%v, %v), want (true, [b c])", memberChanged, changedPeers)
+		}
+		for label, got := range map[string]*Auth{"a": a, "b": b, "c": c} {
+			if stStale := existingModelState(got, staleKey); stStale != nil && (stStale.Quota.Exceeded || stStale.Unavailable) {
+				t.Fatalf("%s retained stale pre-reset model quota: %+v", label, stStale)
+			}
+			if stFresh := existingModelState(got, freshKey); stFresh == nil || !stFresh.Quota.Exceeded || !stFresh.Quota.NextRecoverAt.Equal(t3.Add(retryTenMin)) {
+				t.Fatalf("%s missing post-reset fresh model quota: %+v", label, stFresh)
+			}
+		}
+	})
+
+	t.Run("standalone InheritAccountGroupQuotaCooldowns skips peer untracked quota fenced by target", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-rff-inherit-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+
+		a := claudeLoginAuth("rffi-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("rffi-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		ResetAccountGroupCredentialQuota(a, nil, nil, 0, t2)
+		ApplyCredentialResult(b, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, t1, policy)
+
+		if changed := InheritAccountGroupQuotaCooldowns(a, []*Auth{b}, t3, policy); changed {
+			t.Fatalf("InheritAccountGroupQuotaCooldowns(a, [b]) = true, want false")
+		}
+		if stA := existingModelState(a, modelKey); stA != nil && (stA.Quota.Exceeded || stA.Unavailable) {
+			t.Fatalf("a inherited peer untracked pre-reset quota despite full reset fence: %+v", stA)
+		}
+	})
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+		aIDFirst        bool
+	}{
+		{name: "manager reconcile model a.ID < b.ID", credentialScope: false, aIDFirst: true},
+		{name: "manager reconcile model b.ID < a.ID", credentialScope: false, aIDFirst: false},
+		{name: "manager reconcile credential a.ID < b.ID", credentialScope: true, aIDFirst: true},
+		{name: "manager reconcile credential b.ID < a.ID", credentialScope: true, aIDFirst: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accountA := uuid.NewString()
+			model := "claude-rff-mgr-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			aID := "rffm-1-a-" + uuid.NewString()
+			bID := "rffm-2-b-" + uuid.NewString()
+			if !tc.aIDFirst {
+				aID = "rffm-2-a-" + uuid.NewString()
+				bID = "rffm-1-b-" + uuid.NewString()
+			}
+			a := claudeLoginAuth(aID, accountA, base)
+			b := claudeLoginAuth(bID, accountA, base.Add(time.Minute))
+
+			ResetAccountGroupCredentialQuota(a, nil, nil, 0, t2)
+			ApplyCredentialResult(b, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, t1, policy)
+
+			mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+			mgr.mu.Lock()
+			mgr.auths[a.ID] = a
+			mgr.auths[b.ID] = b
+			mgr.reconcileAccountGroupCooldownsLocked(t3)
+			mgr.mu.Unlock()
+
+			for label, id := range map[string]string{"a": a.ID, "b": b.ID} {
+				got := mustAccountGroupAuth(t, mgr, id)
+				if got.Quota.Exceeded || got.Unavailable {
+					t.Fatalf("%s stayed cooled after manager reconcile: unavail=%v quota=%+v", label, got.Unavailable, got.Quota)
+				}
+				if st := existingModelState(got, modelKey); st != nil && (st.Quota.Exceeded || st.Unavailable) {
+					t.Fatalf("%s model stayed cooled after manager reconcile: %+v", label, st)
+				}
+			}
+		})
+	}
+}
