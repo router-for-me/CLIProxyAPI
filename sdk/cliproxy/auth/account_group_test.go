@@ -16336,3 +16336,144 @@ func TestAccountGroupReconcileAppliesFencesBeforeInheritingQuotas(t *testing.T) 
 		})
 	}
 }
+
+func TestAccountGroupIdentityChangeClearsDisabledModelUnavailability(t *testing.T) {
+	base := time.Date(2026, time.January, 31, 1, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "old account quota"}
+
+	newLogin := func(id, accountUUID, orgUUID string, offset time.Duration) *Auth {
+		auth := claudeLoginAuth(id, accountUUID, base.Add(offset))
+		auth.Metadata["organization_uuid"] = orgUUID
+		return auth
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+		switchOrgOnly   bool
+	}{
+		{name: "account switch/model scope", credentialScope: false, switchOrgOnly: false},
+		{name: "account switch/credential scope", credentialScope: true, switchOrgOnly: false},
+		{name: "org switch/model scope", credentialScope: false, switchOrgOnly: true},
+		{name: "org switch/credential scope", credentialScope: true, switchOrgOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-id-dis-model-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			accountA, orgA := uuid.NewString(), uuid.NewString()
+			accountB, orgB := uuid.NewString(), uuid.NewString()
+			if tc.switchOrgOnly {
+				accountB = accountA
+			}
+			a1 := newLogin("id-dis-m-"+uuid.NewString(), accountA, orgA, 0)
+			mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), a1); errReg != nil {
+				t.Fatalf("Register(a1): %v", errReg)
+			}
+
+			mgr.MarkResult(ctx, Result{
+				AuthID:          a1.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    mgr.NextExecutionSeq(),
+				ObservedAt:      base.Add(time.Second),
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+
+			disabledModel := mustAccountGroupAuth(t, mgr, a1.ID)
+			stBefore := existingModelState(disabledModel, modelKey)
+			if stBefore == nil || !stBefore.Unavailable || !stBefore.Quota.Exceeded {
+				t.Fatalf("expected active quota before disabling model, got %+v", stBefore)
+			}
+			stBefore.Status = StatusDisabled
+			if _, errUpd := mgr.Update(WithSkipPersist(ctx), disabledModel); errUpd != nil {
+				t.Fatalf("Update(disabled model): %v", errUpd)
+			}
+
+			moved := mustAccountGroupAuth(t, mgr, a1.ID)
+			moved.Metadata["account_uuid"] = accountB
+			moved.Metadata["organization_uuid"] = orgB
+			if _, errUpd := mgr.Update(WithSkipPersist(ctx), moved); errUpd != nil {
+				t.Fatalf("Update(moved identity): %v", errUpd)
+			}
+
+			gotMoved := mustAccountGroupAuth(t, mgr, a1.ID)
+			stMoved := existingModelState(gotMoved, modelKey)
+			if stMoved == nil {
+				t.Fatalf("expected disabled model state to be retained after identity change")
+			}
+			if stMoved.Status != StatusDisabled || stMoved.Unavailable || stMoved.Quota.Exceeded ||
+				!stMoved.NextRetryAfter.IsZero() || stMoved.LastError != nil || stMoved.StatusMessage != "" ||
+				!stMoved.LastObservedAt.IsZero() || stMoved.credentialQuotaPropagated || stMoved.credentialQuotaShadow != nil {
+				t.Fatalf("disabled model retained stale old-account state after identity change: %+v", stMoved)
+			}
+
+			// Re-enable the retained model state by changing only Status back to StatusActive.
+			reenabled := gotMoved.Clone()
+			existingModelState(reenabled, modelKey).Status = StatusActive
+			if _, errUpd := mgr.Update(WithSkipPersist(ctx), reenabled); errUpd != nil {
+				t.Fatalf("Update(reenabled model): %v", errUpd)
+			}
+
+			gotReenabled := mustAccountGroupAuth(t, mgr, a1.ID)
+			stReenabled := existingModelState(gotReenabled, modelKey)
+			if stReenabled == nil || stReenabled.Status != StatusActive || stReenabled.Unavailable {
+				t.Fatalf("re-enabled model became indefinitely blocked after identity change: %+v", stReenabled)
+			}
+			assertAccountGroupBlocked(t, mgr, a1.ID, model, false)
+		})
+	}
+
+	t.Run("disabled auth holding active quota clears unavailability on account switch", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-id-dis-auth-" + uuid.NewString()
+		accountA, orgA := uuid.NewString(), uuid.NewString()
+		accountB, orgB := uuid.NewString(), uuid.NewString()
+		a1 := newLogin("id-dis-a-"+uuid.NewString(), accountA, orgA, 0)
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+		if _, errReg := mgr.Register(WithSkipPersist(ctx), a1); errReg != nil {
+			t.Fatalf("Register(a1): %v", errReg)
+		}
+
+		mgr.MarkResult(ctx, Result{
+			AuthID:          a1.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    mgr.NextExecutionSeq(),
+			ObservedAt:      base.Add(time.Second),
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+
+		moved := mustAccountGroupAuth(t, mgr, a1.ID)
+		moved.Disabled = true
+		moved.Status = StatusDisabled
+		moved.Metadata["account_uuid"] = accountB
+		moved.Metadata["organization_uuid"] = orgB
+		if _, errUpd := mgr.Update(WithSkipPersist(ctx), moved); errUpd != nil {
+			t.Fatalf("Update(disabled moved auth): %v", errUpd)
+		}
+
+		gotMoved := mustAccountGroupAuth(t, mgr, a1.ID)
+		if !gotMoved.Disabled || gotMoved.Status != StatusDisabled || gotMoved.Unavailable ||
+			gotMoved.LastError != nil || gotMoved.Quota.Exceeded || gotMoved.StatusMessage != "" {
+			t.Fatalf("disabled auth retained old-account unavailability after identity change: disabled=%v status=%s unavail=%v err=%+v quota=%+v msg=%q",
+				gotMoved.Disabled, gotMoved.Status, gotMoved.Unavailable, gotMoved.LastError, gotMoved.Quota, gotMoved.StatusMessage)
+		}
+
+		reenabled := gotMoved.Clone()
+		reenabled.Disabled = false
+		reenabled.Status = StatusActive
+		if _, errUpd := mgr.Update(WithSkipPersist(ctx), reenabled); errUpd != nil {
+			t.Fatalf("Update(reenabled auth): %v", errUpd)
+		}
+		assertAccountGroupBlocked(t, mgr, a1.ID, model, false)
+	})
+}

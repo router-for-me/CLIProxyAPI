@@ -1594,7 +1594,12 @@ func discardAccountGroupQuotaStateForIdentityChange(auth *Auth, now time.Time) b
 		auth.StatusMessage = ""
 		auth.Status = StatusActive
 	} else {
+		auth.Unavailable = false
 		auth.NextRetryAfter = time.Time{}
+		auth.LastError = nil
+		if auth.StatusMessage != "" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(auth.StatusMessage)), "disabled") {
+			auth.StatusMessage = ""
+		}
 	}
 	for modelKey, state := range auth.ModelStates {
 		if state == nil || state.Status != StatusDisabled {
@@ -1603,6 +1608,12 @@ func discardAccountGroupQuotaStateForIdentityChange(auth *Auth, now time.Time) b
 			continue
 		}
 		resetModelStateExecutionSeqWatermarks(state)
+		state.Unavailable = false
+		state.Status = StatusDisabled
+		state.StatusMessage = ""
+		state.LastObservedAt = time.Time{}
+		state.AccountEventAt = time.Time{}
+		state.forceCooldownSeeded = false
 		state.Quota = QuotaState{}
 		state.NextRetryAfter = time.Time{}
 		state.LastError = nil
