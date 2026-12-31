@@ -1914,14 +1914,21 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 
 	ResetCredentialQuota(auth, nil, now)
 	resetSeq := m.currentExecutionSeq()
-	if resetSeq > 0 {
-		if resetSeq > auth.quotaResetSeq {
-			auth.quotaResetSeq = resetSeq
+	if now.After(auth.QuotaResetAt) {
+		auth.QuotaResetAt = now
+	}
+	if resetSeq > 0 && resetSeq > auth.quotaResetSeq {
+		auth.quotaResetSeq = resetSeq
+	}
+	for _, state := range auth.ModelStates {
+		if state == nil {
+			continue
 		}
-		for _, state := range auth.ModelStates {
-			if state != nil && resetSeq > state.quotaResetSeq {
-				state.quotaResetSeq = resetSeq
-			}
+		if resetSeq > 0 && resetSeq > state.quotaResetSeq {
+			state.quotaResetSeq = resetSeq
+		}
+		if now.After(state.QuotaResetFenceAt) {
+			state.QuotaResetFenceAt = now
 		}
 	}
 	if group := accountGroupKey(auth); group != "" {
@@ -1974,6 +1981,9 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 	if m.scheduler != nil && snapshot != nil {
 		m.scheduler.upsertAuth(snapshot)
+	}
+	if snapshot != nil && accountGroupKey(snapshot) != "" {
+		m.resetAccountGroupSiblingQuotas(ctx, snapshot, resetSeq, now)
 	}
 	if errPersist != nil {
 		return nil, nil, errPersist

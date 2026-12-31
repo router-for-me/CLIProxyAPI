@@ -123,13 +123,20 @@ func stripModelQuota(s *ModelState, now time.Time) bool {
 	if f := s.NonQuota; f != nil && f.Challenge.NextRecoverAt.After(now) {
 		applyCooldownFields(&s.Quota, f.Challenge)
 	}
-	if s.Status == StatusDisabled {
-		return true
-	}
 	if isQuotaCooldownResultError(s.LastError) {
 		s.LastError, s.StatusMessage = nil, ""
 	}
 	s.NextRetryAfter = laterTime(nonQuota, force)
+	if s.Status == StatusDisabled {
+		if !s.NextRetryAfter.After(now) {
+			s.NextRetryAfter = time.Time{}
+			if s.LastError == nil {
+				s.StatusMessage = ""
+				s.Unavailable = false
+			}
+		}
+		return true
+	}
 	if s.NextRetryAfter.After(now) {
 		s.Status, s.Unavailable = StatusError, true
 	} else if s.LastError == nil || !s.Unavailable || !s.NextRetryAfter.IsZero() {

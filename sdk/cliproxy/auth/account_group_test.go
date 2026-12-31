@@ -12632,3 +12632,330 @@ func TestAccountGroupInheritRecoveryFencesFromDisabledModelsAndPeers(t *testing.
 		})
 	}
 }
+
+func TestAccountGroupResetQuotaReleasesSiblingCopies(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 12, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	retry30m := 30 * time.Minute
+	retry2h := 2 * time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	local403 := &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden on login b"}
+	cfChallenge := &Error{HTTPStatus: http.StatusForbidden, Message: "cf-mitigated: challenge"}
+	policy := CredentialResultPolicy{}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential", credentialScope: true},
+		{name: "model", credentialScope: false},
+	} {
+		t.Run("unsequenced MarkResult ResetQuota clears sibling and survives metadata update/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			accountA := uuid.NewString()
+			model := "claude-reset-unseq-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			a := claudeLoginAuth("reset-unseq-a-"+uuid.NewString(), accountA, base)
+			b := claudeLoginAuth("reset-unseq-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+			c := claudeLoginAuth("reset-unseq-c-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+
+			mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a, b} {
+				if _, errReg := mgr.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			// Legacy unsequenced feedback carries zero ExecutionSeq, StartedAt, and ObservedAt.
+			mgr.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+			if _, _, errReset := mgr.ResetQuota(ctx, a.ID); errReset != nil {
+				t.Fatalf("ResetQuota(a): %v", errReset)
+			}
+
+			gotB := mustAccountGroupAuth(t, mgr, b.ID)
+			if gotB.Quota.Exceeded || gotB.Unavailable {
+				t.Fatalf("sibling b stayed cooled after ResetQuota(a): unavail=%v quota=%+v", gotB.Unavailable, gotB.Quota)
+			}
+			if stB := existingModelState(gotB, modelKey); stB != nil && (stB.Quota.Exceeded || stB.Unavailable) {
+				t.Fatalf("sibling b model stayed cooled after ResetQuota(a): %+v", stB)
+			}
+
+			// An unrelated metadata edit on b must not re-cool a via propagateAccountGroupActiveQuotas.
+			editedB := gotB.Clone()
+			editedB.Attributes = map[string]string{"note": "metadata edit"}
+			if _, errUpd := mgr.Update(WithSkipPersist(ctx), editedB); errUpd != nil {
+				t.Fatalf("Update(b): %v", errUpd)
+			}
+			gotA := mustAccountGroupAuth(t, mgr, a.ID)
+			if gotA.Quota.Exceeded || gotA.Unavailable {
+				t.Fatalf("metadata edit on b resurrected pre-reset quota on a: unavail=%v quota=%+v", gotA.Unavailable, gotA.Quota)
+			}
+			if stA := existingModelState(gotA, modelKey); stA != nil && (stA.Quota.Exceeded || stA.Unavailable) {
+				t.Fatalf("metadata edit on b resurrected pre-reset model quota on a: %+v", stA)
+			}
+
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), c); errReg != nil {
+				t.Fatalf("Register(c): %v", errReg)
+			}
+			gotC := mustAccountGroupAuth(t, mgr, c.ID)
+			if gotC.Quota.Exceeded || gotC.Unavailable {
+				t.Fatalf("newly registered c inherited reset quota: unavail=%v quota=%+v", gotC.Unavailable, gotC.Quota)
+			}
+
+			// A subsequent post-reset unsequenced 429 must still cool both a and b.
+			mgr.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+			for _, id := range []string{a.ID, b.ID} {
+				after := mustAccountGroupAuth(t, mgr, id)
+				if tc.credentialScope {
+					if !after.Quota.Exceeded || after.Quota.Reason != "credential_quota" {
+						t.Fatalf("post-reset unsequenced credential 429 did not cool %s: %+v", id, after.Quota)
+					}
+				} else if st := existingModelState(after, modelKey); st == nil || !st.Quota.Exceeded || st.Quota.Reason != "quota" {
+					t.Fatalf("post-reset unsequenced model 429 did not cool %s: %+v", id, st)
+				}
+			}
+		})
+	}
+
+	t.Run("ResetQuota preserves independent sibling failures and clears disabled model quota", func(t *testing.T) {
+		ctx := context.Background()
+		accountA := uuid.NewString()
+		modelQuota := "claude-reset-indep-quota-" + uuid.NewString()
+		model403 := "claude-reset-indep-403-" + uuid.NewString()
+		modelCF := "claude-reset-indep-cf-" + uuid.NewString()
+		modelDisabled := "claude-reset-indep-disabled-" + uuid.NewString()
+		keyDisabled := canonicalModelKey(modelDisabled)
+		key403 := canonicalModelKey(model403)
+		keyCF := canonicalModelKey(modelCF)
+
+		a := claudeLoginAuth("reset-indep-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("reset-indep-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		// Record independent model 403, Cloudflare challenge, and auth-level 403 on b.
+		mgr.MarkResult(ctx, Result{AuthID: b.ID, Provider: "claude", Model: model403, Success: false, Error: local403})
+		mgr.MarkResult(ctx, Result{AuthID: b.ID, Provider: "claude", Model: modelCF, Success: false, Error: cfChallenge})
+		mgr.MarkResult(ctx, Result{AuthID: b.ID, Provider: "claude", Model: "", Success: false, Error: local403})
+
+		// Record a model quota on a (copied to b) and a credential quota on a (wrapping b), then disable modelDisabled on b.
+		mgr.MarkResult(ctx, Result{AuthID: a.ID, Provider: "claude", Model: modelDisabled, Success: false, CredentialScope: false, RetryAfter: &retryHour, Error: quotaErr})
+		mgr.MarkResult(ctx, Result{AuthID: a.ID, Provider: "claude", Model: modelQuota, Success: false, CredentialScope: true, RetryAfter: &retryHour, Error: quotaErr})
+		mgr.mu.Lock()
+		if stDis := existingModelState(mgr.auths[b.ID], keyDisabled); stDis != nil {
+			stDis.Status = StatusDisabled
+		}
+		mgr.mu.Unlock()
+
+		if _, _, errReset := mgr.ResetQuota(ctx, a.ID); errReset != nil {
+			t.Fatalf("ResetQuota(a): %v", errReset)
+		}
+
+		gotB := mustAccountGroupAuth(t, mgr, b.ID)
+		if gotB.Quota.Exceeded && gotB.Quota.Reason == "credential_quota" {
+			t.Fatalf("sibling b kept credential_quota after ResetQuota(a): %+v", gotB.Quota)
+		}
+		if !gotB.Unavailable || !gotB.credentialRetryAfter.After(time.Now()) {
+			t.Fatalf("sibling b lost independent auth 403 retry after ResetQuota(a): unavail=%v credRetry=%v", gotB.Unavailable, gotB.credentialRetryAfter)
+		}
+		if st403 := existingModelState(gotB, key403); st403 == nil || !st403.Unavailable || st403.LastError == nil || st403.LastError.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("sibling b lost independent model 403 after ResetQuota(a): %+v", st403)
+		}
+		if stCF := existingModelState(gotB, keyCF); stCF == nil || !stCF.Unavailable || stCF.Quota.Reason != "cloudflare challenge" {
+			t.Fatalf("sibling b lost independent Cloudflare challenge after ResetQuota(a): %+v", stCF)
+		}
+		if stDis := existingModelState(gotB, keyDisabled); stDis == nil || stDis.Status != StatusDisabled || stDis.Quota.Exceeded || !stDis.NextRetryAfter.IsZero() || stDis.Unavailable {
+			t.Fatalf("disabled model on b did not clear copied quota and retry deadline while preserving StatusDisabled: %+v", stDis)
+		}
+	})
+
+	t.Run("resetSiblingQuota preserves newer post-reset sequenced and timestamped quotas", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-reset-newer-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+
+		// Sequenced: pre-reset credential quota (seq 2) + post-reset shadowed model quota (seq 5), reset at seq 3.
+		seqB := claudeLoginAuth("reset-seq-b-"+uuid.NewString(), accountA, base)
+		ApplyCredentialResult(seqB, Result{
+			AuthID:          seqB.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    2,
+			ObservedSeq:     2,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retry30m,
+			Error:           quotaErr,
+		}, base, policy)
+		ApplyCredentialResult(seqB, Result{
+			AuthID:          seqB.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    5,
+			ObservedSeq:     5,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			Error:           quotaErr,
+		}, base.Add(time.Second), policy)
+		if !resetSiblingQuota(seqB, nil, 3, base.Add(2*time.Second)) {
+			t.Fatal("resetSiblingQuota did not release pre-reset credential quota")
+		}
+		if seqB.Quota.Reason == "credential_quota" {
+			t.Fatalf("pre-reset credential quota survived resetSiblingQuota: %+v", seqB.Quota)
+		}
+		if stSeq := existingModelState(seqB, modelKey); stSeq == nil || !stSeq.Quota.Exceeded || stSeq.Quota.Reason != "quota" || stSeq.quotaRecordedSeq != 5 {
+			t.Fatalf("post-reset seq-5 model quota was cleared by seq-3 reset: %+v", stSeq)
+		}
+
+		// Timestamped: pre-reset credential quota (t0) + post-reset shadowed model quota (t2), reset at t1.
+		tsB := claudeLoginAuth("reset-ts-b-"+uuid.NewString(), accountA, base)
+		t0 := base
+		t1 := base.Add(time.Minute)
+		t2 := base.Add(2 * time.Minute)
+		ApplyCredentialResult(tsB, Result{
+			AuthID:          tsB.ID,
+			Provider:        "claude",
+			Model:           model,
+			StartedAt:       t0,
+			ObservedAt:      t0,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retry30m,
+			Error:           quotaErr,
+		}, t0, policy)
+		ApplyCredentialResult(tsB, Result{
+			AuthID:          tsB.ID,
+			Provider:        "claude",
+			Model:           model,
+			StartedAt:       t2,
+			ObservedAt:      t2,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			Error:           quotaErr,
+		}, t2, policy)
+		if !resetSiblingQuota(tsB, nil, 0, t1) {
+			t.Fatal("resetSiblingQuota did not release pre-reset timestamped credential quota")
+		}
+		if tsB.Quota.Reason == "credential_quota" {
+			t.Fatalf("pre-reset timestamped credential quota survived resetSiblingQuota: %+v", tsB.Quota)
+		}
+		if stTS := existingModelState(tsB, modelKey); stTS == nil || !stTS.Quota.Exceeded || stTS.Quota.Reason != "quota" || !stTS.QuotaObservedAt.Equal(t2) {
+			t.Fatalf("post-reset t2 model quota was cleared by t1 reset: %+v", stTS)
+		}
+	})
+
+	t.Run("unauthorized peer stale unsequenced quota is not inherited", func(t *testing.T) {
+		accountA := uuid.NewString()
+		model := "claude-unauth-stale-" + uuid.NewString()
+		b := claudeLoginAuth("unauth-stale-b-"+uuid.NewString(), accountA, base)
+		c := claudeLoginAuth("unauth-stale-c-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		ApplyCredentialResult(b, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		}, base, policy)
+		b.LastError = &Error{HTTPStatus: http.StatusUnauthorized, Code: "unauthorized"}
+		b.Status = StatusError
+		b.Unavailable = true
+		b.NextRefreshAfter = time.Time{}
+		b.NextRetryAfter = time.Time{}
+
+		if InheritAccountGroupQuotaCooldowns(c, []*Auth{b}, base.Add(time.Second), policy) {
+			t.Fatal("InheritAccountGroupQuotaCooldowns copied stale quota from terminally unauthorized peer")
+		}
+		if c.Quota.Exceeded || c.Unavailable {
+			t.Fatalf("c inherited stale quota from unauthorized peer: unavail=%v quota=%+v", c.Unavailable, c.Quota)
+		}
+	})
+
+	t.Run("standalone ResetAccountGroupCredentialQuota full and named model reset", func(t *testing.T) {
+		accountA := uuid.NewString()
+		otherAccount := uuid.NewString()
+		model1 := "claude-sa-reset-m1-" + uuid.NewString()
+		model2 := "claude-sa-reset-m2-" + uuid.NewString()
+		key1 := canonicalModelKey(model1)
+		key2 := canonicalModelKey(model2)
+
+		a := claudeLoginAuth("sa-reset-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("sa-reset-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		disabled := claudeLoginAuth("sa-reset-dis-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+		disabled.Disabled = true
+		disabled.Status = StatusDisabled
+		unauth := claudeLoginAuth("sa-reset-unauth-"+uuid.NewString(), accountA, base.Add(3*time.Minute))
+		unauth.LastError = &Error{HTTPStatus: http.StatusUnauthorized, Code: "unauthorized"}
+		unauth.Status = StatusError
+		unauth.Unavailable = true
+		other := claudeLoginAuth("sa-reset-other-"+uuid.NewString(), otherAccount, base)
+
+		for _, m := range []string{model1, model2} {
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b, other}, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           m,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, base, policy)
+		}
+		ApplyCredentialResult(b, Result{AuthID: b.ID, Provider: "claude", Model: model1, Success: false, Error: local403}, base, policy)
+		ApplyCredentialResult(other, Result{AuthID: other.ID, Provider: "claude", Model: model1, Success: false, RetryAfter: &retryHour, Error: quotaErr}, base, policy)
+		disabled.Quota = QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: base.Add(retryHour)}
+		unauth.Quota = QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: base.Add(retryHour)}
+
+		peers := []*Auth{b, disabled, unauth, other}
+		reset1, changed1 := ResetAccountGroupCredentialQuota(a, peers, []string{model1}, base.Add(time.Second))
+		if len(reset1.Models) != 1 || len(changed1) != 1 || changed1[0] != b {
+			t.Fatalf("named ResetAccountGroupCredentialQuota = (%+v, %v), want model1 and [b]", reset1, changed1)
+		}
+		if stB1 := existingModelState(b, key1); stB1 == nil || stB1.Quota.Exceeded || !stB1.Unavailable || stB1.LastError == nil || stB1.LastError.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("named reset did not preserve independent 403 on b.model1: %+v", stB1)
+		}
+		if stB2 := existingModelState(b, key2); stB2 == nil || !stB2.Quota.Exceeded {
+			t.Fatalf("named reset cleared unrelated b.model2: %+v", stB2)
+		}
+		if stOther := existingModelState(other, key1); stOther == nil || !stOther.Quota.Exceeded {
+			t.Fatalf("named reset touched other-group peer: %+v", stOther)
+		}
+		if !disabled.Quota.Exceeded || !unauth.Quota.Exceeded {
+			t.Fatalf("named reset touched disabled or unauthorized peer: dis=%+v unauth=%+v", disabled.Quota, unauth.Quota)
+		}
+
+		resetAll, changedAll := ResetAccountGroupCredentialQuota(a, peers, nil, base.Add(2*time.Second))
+		if len(resetAll.Models) == 0 || len(changedAll) != 1 || changedAll[0] != b {
+			t.Fatalf("full ResetAccountGroupCredentialQuota = (%+v, %v), want model2 cleared and [b]", resetAll, changedAll)
+		}
+		if stB2 := existingModelState(b, key2); stB2 != nil && (stB2.Quota.Exceeded || stB2.Unavailable) {
+			t.Fatalf("full reset did not clear b.model2: %+v", stB2)
+		}
+		if !disabled.Quota.Exceeded || !unauth.Quota.Exceeded {
+			t.Fatalf("full reset touched disabled or unauthorized peer: dis=%+v unauth=%+v", disabled.Quota, unauth.Quota)
+		}
+	})
+}

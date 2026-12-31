@@ -828,7 +828,7 @@ func inheritAccountGroupQuotaCooldowns(target *Auth, peers []*Auth, groupState *
 	credResetSeq, credResetAt, modelResetSeq, modelResetAt := collectAccountGroupRecoveryFences(target, peers, groupState)
 	changed := applyAccountGroupRecoveryFences(target, credResetSeq, credResetAt, modelResetSeq, modelResetAt, now)
 	for _, peer := range peers {
-		if peer == nil || peer == target || peer.ID == target.ID || AccountGroupKey(peer) != group || isAuthDisabled(peer) {
+		if peer == nil || peer == target || peer.ID == target.ID || AccountGroupKey(peer) != group || isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
 			continue
 		}
 		if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(peer, "", true, now); ok {
@@ -2177,6 +2177,201 @@ func (m *Manager) releaseAccountGroupSiblingModelQuota(ctx context.Context, repo
 	}
 	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, false, func(sibling *Auth, seq uint64) bool {
 		return releaseSiblingModelQuota(sibling, reporter, modelKey, executionSeq, seq, observedAt, startedAt, now)
+	})
+}
+
+func resetSiblingQuota(sibling *Auth, models []string, resetSeq uint64, now time.Time) bool {
+	if sibling == nil || now.IsZero() {
+		return false
+	}
+	isNewerThanReset := func(recordedSeq uint64, observedAt time.Time) bool {
+		return (resetSeq > 0 && recordedSeq > resetSeq) || (!observedAt.IsZero() && observedAt.After(now))
+	}
+	stampModelFence := func(state *ModelState) {
+		if state == nil {
+			return
+		}
+		if resetSeq > state.quotaResetSeq {
+			state.quotaResetSeq = resetSeq
+		}
+		if now.After(state.QuotaResetFenceAt) {
+			state.QuotaResetFenceAt = now
+		}
+	}
+	stampAuthFence := func() {
+		if resetSeq > sibling.quotaResetSeq {
+			sibling.quotaResetSeq = resetSeq
+		}
+		if now.After(sibling.QuotaResetAt) {
+			sibling.QuotaResetAt = now
+		}
+	}
+	if len(models) == 0 {
+		credNewer := isNewerThanReset(authQuotaRecordedSeq(sibling, now), authQuotaObservedAt(sibling, now))
+		hasNewerModel := false
+		for _, state := range sibling.ModelStates {
+			if state == nil {
+				continue
+			}
+			if state.credentialQuotaShadow != nil &&
+				isNewerThanReset(modelStateQuotaRecordedSeq(state.credentialQuotaShadow, now), modelStateQuotaObservedAt(state.credentialQuotaShadow, now)) {
+				hasNewerModel = true
+				break
+			}
+			if isNewerThanReset(modelStateQuotaRecordedSeq(state, now), modelStateQuotaObservedAt(state, now)) {
+				hasNewerModel = true
+				break
+			}
+		}
+		if !credNewer && !hasNewerModel {
+			preserveAuthOnlyRetryBeforeModelState(sibling, now)
+			reset := ResetCredentialQuota(sibling, nil, now)
+			changed := reset.Account || len(reset.Models) > 0
+			stampAuthFence()
+			for _, state := range sibling.ModelStates {
+				stampModelFence(state)
+			}
+			return changed
+		}
+		changed := false
+		if !credNewer {
+			if sibling.Quota.Reason == "credential_quota" {
+				preserveAuthOnlyRetryBeforeModelState(sibling, now)
+				if ReleaseCredentialQuota(sibling, now) {
+					changed = true
+				}
+			} else if len(sibling.ModelStates) == 0 && sibling.Quota.Reason != "cloudflare challenge" && (sibling.Quota.Exceeded || !sibling.Quota.NextRecoverAt.IsZero()) {
+				preserveAuthOnlyRetryBeforeModelState(sibling, now)
+				if sibling.forceCooldownUntil.Equal(sibling.quotaForceCooldownUntil) {
+					sibling.forceCooldownUntil = time.Time{}
+				}
+				sibling.quotaForceCooldownUntil = time.Time{}
+				applyCooldownFields(&sibling.Quota, QuotaState{})
+				updateAggregatedAvailability(sibling, now)
+				changed = true
+			}
+			stampAuthFence()
+		}
+		wrappedCred := sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
+		var targetModels []string
+		for key, state := range sibling.ModelStates {
+			if key == "" || state == nil {
+				continue
+			}
+			s := state
+			if wrappedCred && (state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota") {
+				s = state.credentialQuotaShadow
+			}
+			if s == nil {
+				continue
+			}
+			if isNewerThanReset(modelStateQuotaRecordedSeq(s, now), modelStateQuotaObservedAt(s, now)) {
+				continue
+			}
+			targetModels = append(targetModels, key)
+		}
+		sort.Strings(targetModels)
+		if len(targetModels) > 0 {
+			reset := ResetCredentialQuota(sibling, targetModels, now)
+			if reset.Account || len(reset.Models) > 0 {
+				changed = true
+			}
+			for _, key := range targetModels {
+				stampModelFence(sibling.ModelStates[key])
+			}
+		}
+		return changed
+	}
+	var resolved []string
+	for _, model := range models {
+		keys := resolveAuthModelKeys(sibling, model, sibling.ModelStates, identityModelState)
+		resolved = append(resolved, keys.ResetKeys()...)
+	}
+	resolved = dedupeStrings(resolved)
+	wrappedCred := sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
+	var eligible []string
+	for _, key := range resolved {
+		if key == "" {
+			continue
+		}
+		state := sibling.ModelStates[key]
+		if state == nil {
+			continue
+		}
+		s := state
+		if wrappedCred && (state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota") {
+			s = state.credentialQuotaShadow
+		}
+		if s == nil {
+			continue
+		}
+		if isNewerThanReset(modelStateQuotaRecordedSeq(s, now), modelStateQuotaObservedAt(s, now)) {
+			continue
+		}
+		eligible = append(eligible, key)
+	}
+	if len(eligible) == 0 {
+		return false
+	}
+	reset := ResetCredentialQuota(sibling, eligible, now)
+	for _, key := range eligible {
+		stampModelFence(sibling.ModelStates[key])
+	}
+	return reset.Account || len(reset.Models) > 0
+}
+
+// ResetAccountGroupCredentialQuota clears quota on target and every eligible same-group peer without requiring a Manager. Independent per-login failures are preserved, and disabled or terminally unauthorized peers are untouched.
+func ResetAccountGroupCredentialQuota(target *Auth, peers []*Auth, models []string, now time.Time) (CredentialQuotaReset, []*Auth) {
+	reset := ResetCredentialQuota(target, models, now)
+	if target == nil || now.IsZero() {
+		return reset, nil
+	}
+	if len(models) == 0 {
+		if now.After(target.QuotaResetAt) {
+			target.QuotaResetAt = now
+		}
+		for _, state := range target.ModelStates {
+			if state != nil && now.After(state.QuotaResetFenceAt) {
+				state.QuotaResetFenceAt = now
+			}
+		}
+	} else {
+		for _, model := range models {
+			keys := resolveAuthModelKeys(target, model, target.ModelStates, identityModelState)
+			for _, key := range keys.ResetKeys() {
+				if state := target.ModelStates[key]; state != nil && now.After(state.QuotaResetFenceAt) {
+					state.QuotaResetFenceAt = now
+				}
+			}
+		}
+	}
+	group := AccountGroupKey(target)
+	if group == "" {
+		return reset, nil
+	}
+	var changedPeers []*Auth
+	for _, peer := range peers {
+		if peer == nil || peer == target || peer.ID == target.ID || AccountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+			continue
+		}
+		if resetSiblingQuota(peer, models, 0, now) {
+			peer.UpdatedAt = now
+			changedPeers = append(changedPeers, peer)
+		}
+	}
+	return reset, changedPeers
+}
+
+// resetAccountGroupSiblingQuotas clears pre-reset quota layers from every eligible same-group sibling while preserving independent per-login failures and any post-reset quota recorded after resetSeq or now.
+//
+// It must be called without the manager or any auth mutation lock held.
+func (m *Manager) resetAccountGroupSiblingQuotas(ctx context.Context, reporter *Auth, resetSeq uint64, now time.Time) {
+	if m == nil || accountGroupKey(reporter) == "" {
+		return
+	}
+	m.updateAccountGroupSiblings(ctx, reporter, now, nil, true, func(sibling *Auth, _ uint64) bool {
+		return resetSiblingQuota(sibling, nil, resetSeq, now)
 	})
 }
 
