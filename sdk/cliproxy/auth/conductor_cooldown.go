@@ -3738,6 +3738,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				prevModelRetryAfter := state.NextRetryAfter
 				prevModelForceUntil := state.forceCooldownUntil
 				prevModelQuota := cooldownFieldsOf(state.Quota)
+				hadCredQuotaWindow := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
 				prevModelQuotaSignals := maps.Clone(state.Quota.cooldownSignals)
 				prevModelLastErr := cloneError(state.LastError)
 				prevModelStatusMsg := state.StatusMessage
@@ -4179,6 +4180,10 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					if cooldownSeq > state.quotaRecordedSeq {
 						state.quotaRecordedSeq = cooldownSeq
 					}
+					// A new quota window keeps only its own observation time, even an unknown one.
+					if !prevModelQuota.Exceeded || !prevModelQuota.NextRecoverAt.After(now) {
+						state.QuotaObservedAt = time.Time{}
+					}
 					if !result.ObservedAt.IsZero() {
 						state.QuotaObservedAt = laterTime(state.QuotaObservedAt, result.ObservedAt)
 					}
@@ -4238,6 +4243,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					if isQuota {
 						if cooldownSeq > auth.quotaRecordedSeq {
 							auth.quotaRecordedSeq = cooldownSeq
+						}
+						if !hadCredQuotaWindow {
+							auth.QuotaObservedAt = time.Time{}
 						}
 						if !result.ObservedAt.IsZero() {
 							auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, result.ObservedAt)
@@ -4372,6 +4380,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					}
 					if cooldownSeq > auth.quotaRecordedSeq {
 						auth.quotaRecordedSeq = cooldownSeq
+					}
+					if !prevAuthQuotaActive {
+						auth.QuotaObservedAt = time.Time{}
 					}
 					if !result.ObservedAt.IsZero() {
 						auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, result.ObservedAt)
