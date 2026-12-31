@@ -526,8 +526,136 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 	return true
 }
 
-// InheritAccountGroupQuotaCooldowns copies any active credential-scoped or model-scoped quota cooldowns held by same-group peers onto target when a login is admitted. Disabled and terminally unauthorized targets are untouched, and policy.DisableCooling suppresses inheritance.
-func InheritAccountGroupQuotaCooldowns(target *Auth, peers []*Auth, now time.Time, policy CredentialResultPolicy) bool {
+func collectAccountGroupRecoveryFences(target *Auth, peers []*Auth, groupState *accountGroupQuotaState) (credResetSeq uint64, credResetAt time.Time, modelResetSeq map[string]uint64, modelResetAt map[string]time.Time) {
+	if target == nil {
+		return 0, time.Time{}, nil, nil
+	}
+	group := AccountGroupKey(target)
+	if group == "" {
+		return 0, time.Time{}, nil, nil
+	}
+	foldModel := func(modelKey string, rSeq uint64, rAt time.Time) {
+		if modelKey == "" || (rSeq == 0 && rAt.IsZero()) {
+			return
+		}
+		if rSeq > 0 {
+			if modelResetSeq == nil {
+				modelResetSeq = make(map[string]uint64)
+			}
+			if rSeq > modelResetSeq[modelKey] {
+				modelResetSeq[modelKey] = rSeq
+			}
+		}
+		if !rAt.IsZero() {
+			if modelResetAt == nil {
+				modelResetAt = make(map[string]time.Time)
+			}
+			modelResetAt[modelKey] = laterTime(modelResetAt[modelKey], rAt)
+		}
+	}
+	if groupState != nil {
+		if groupState.credential.resetSeq > credResetSeq {
+			credResetSeq = groupState.credential.resetSeq
+		}
+		credResetAt = laterTime(credResetAt, groupState.credential.resetAt)
+		for modelKey, entry := range groupState.models {
+			if entry == nil {
+				continue
+			}
+			foldModel(modelKey, entry.resetSeq, entry.resetAt)
+		}
+	}
+	for _, peer := range peers {
+		if peer == nil || peer == target || peer.ID == target.ID || AccountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+			continue
+		}
+		if peer.quotaResetSeq > credResetSeq {
+			credResetSeq = peer.quotaResetSeq
+		}
+		credResetAt = laterTime(credResetAt, peer.QuotaResetAt)
+		for modelKey, state := range peer.ModelStates {
+			if modelKey == "" || state == nil || state.Status == StatusDisabled {
+				continue
+			}
+			rSeq := state.quotaResetSeq
+			rAt := laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)
+			if shadow := state.credentialQuotaShadow; shadow != nil {
+				if shadow.quotaResetSeq > rSeq {
+					rSeq = shadow.quotaResetSeq
+				}
+				rAt = laterTime(rAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
+			}
+			foldModel(modelKey, rSeq, rAt)
+		}
+	}
+	return credResetSeq, credResetAt, modelResetSeq, modelResetAt
+}
+
+func applyAccountGroupRecoveryFences(target *Auth, credResetSeq uint64, credResetAt time.Time, modelResetSeq map[string]uint64, modelResetAt map[string]time.Time, now time.Time) bool {
+	if target == nil {
+		return false
+	}
+	changed := false
+	if credResetSeq > target.quotaResetSeq {
+		target.quotaResetSeq = credResetSeq
+	}
+	if !credResetAt.IsZero() && credResetAt.After(target.QuotaResetAt) {
+		target.QuotaResetAt = credResetAt
+		changed = true
+	}
+	if len(modelResetSeq) == 0 && len(modelResetAt) == 0 {
+		return changed
+	}
+	seen := make(map[string]struct{}, len(modelResetSeq)+len(modelResetAt))
+	modelKeys := make([]string, 0, len(modelResetSeq)+len(modelResetAt))
+	for modelKey := range modelResetSeq {
+		if modelKey == "" {
+			continue
+		}
+		if _, ok := seen[modelKey]; !ok {
+			seen[modelKey] = struct{}{}
+			modelKeys = append(modelKeys, modelKey)
+		}
+	}
+	for modelKey := range modelResetAt {
+		if modelKey == "" {
+			continue
+		}
+		if _, ok := seen[modelKey]; !ok {
+			seen[modelKey] = struct{}{}
+			modelKeys = append(modelKeys, modelKey)
+		}
+	}
+	sort.Strings(modelKeys)
+	for _, modelKey := range modelKeys {
+		rSeq := modelResetSeq[modelKey]
+		rAt := modelResetAt[modelKey]
+		if rSeq == 0 && rAt.IsZero() {
+			continue
+		}
+		state := existingModelState(target, modelKey)
+		if state != nil && state.Status == StatusDisabled {
+			continue
+		}
+		if state == nil {
+			preserveAuthOnlyRetryBeforeModelState(target, now)
+			promoteLegacyAuthQuotaBeforeModelState(target, now)
+			state = ensureModelState(target, modelKey)
+			state.Status = StatusActive
+		}
+		if rSeq > state.quotaResetSeq {
+			state.quotaResetSeq = rSeq
+		}
+		if !rAt.IsZero() && rAt.After(state.QuotaResetFenceAt) {
+			state.QuotaResetFenceAt = rAt
+			changed = true
+		}
+	}
+	return changed
+}
+
+func inheritAccountGroupQuotaCooldowns(target *Auth, peers []*Auth, groupState *accountGroupQuotaState, now time.Time, policy CredentialResultPolicy) bool {
 	if target == nil || now.IsZero() || policy.DisableCooling || isAuthDisabled(target) || hasUnauthorizedAuthFailure(target) {
 		return false
 	}
@@ -535,7 +663,8 @@ func InheritAccountGroupQuotaCooldowns(target *Auth, peers []*Auth, now time.Tim
 	if group == "" {
 		return false
 	}
-	changed := false
+	credResetSeq, credResetAt, modelResetSeq, modelResetAt := collectAccountGroupRecoveryFences(target, peers, groupState)
+	changed := applyAccountGroupRecoveryFences(target, credResetSeq, credResetAt, modelResetSeq, modelResetAt, now)
 	for _, peer := range peers {
 		if peer == nil || peer == target || peer.ID == target.ID || AccountGroupKey(peer) != group || isAuthDisabled(peer) {
 			continue
@@ -563,6 +692,11 @@ func InheritAccountGroupQuotaCooldowns(target *Auth, peers []*Auth, now time.Tim
 		target.UpdatedAt = now
 	}
 	return changed
+}
+
+// InheritAccountGroupQuotaCooldowns applies same-group peer recovery fences first so stale quota copies are not inherited, then copies any active credential-scoped or model-scoped quota cooldowns held by same-group peers onto target when a login is admitted. Disabled and terminally unauthorized targets are untouched, and policy.DisableCooling suppresses inheritance.
+func InheritAccountGroupQuotaCooldowns(target *Auth, peers []*Auth, now time.Time, policy CredentialResultPolicy) bool {
+	return inheritAccountGroupQuotaCooldowns(target, peers, nil, now, policy)
 }
 
 type accountGroupQuotaEntry struct {
@@ -941,10 +1075,7 @@ func (m *Manager) inheritAccountGroupCooldownsLocked(target *Auth, now time.Time
 	if len(peers) == 0 && m.accountGroupQuotas[group] == nil {
 		return false
 	}
-	changed := false
-	if len(peers) > 0 {
-		changed = InheritAccountGroupQuotaCooldowns(target, peers, now, CredentialResultPolicy{})
-	}
+	changed := inheritAccountGroupQuotaCooldowns(target, peers, m.accountGroupQuotas[group], now, CredentialResultPolicy{})
 	if m.applyRetainedAccountGroupQuotasLocked(target, group, now) {
 		changed = true
 	}
@@ -980,12 +1111,10 @@ func (m *Manager) reconcileAccountGroupCooldownsLocked(now time.Time) []*Auth {
 	var changed []*Auth
 	for _, group := range groupKeys {
 		members := groups[group]
+		gs := m.accountGroupQuotas[group]
 		sort.Slice(members, func(i, j int) bool { return members[i].ID < members[j].ID })
 		for _, target := range members {
-			updated := false
-			if len(members) >= 2 {
-				updated = InheritAccountGroupQuotaCooldowns(target, members, now, CredentialResultPolicy{})
-			}
+			updated := inheritAccountGroupQuotaCooldowns(target, members, gs, now, CredentialResultPolicy{})
 			if m.applyRetainedAccountGroupQuotasLocked(target, group, now) {
 				updated = true
 			}

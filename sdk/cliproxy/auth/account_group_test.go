@@ -7096,3 +7096,305 @@ func TestAccountGroupQuotaFeedbackChecksGroupRecoveryFenceBeforeReducing(t *test
 		})
 	}
 }
+
+func TestAccountGroupInheritanceAppliesGroupRecoveryFencesBeforePeerQuotas(t *testing.T) {
+	base := time.Date(2026, time.January, 9, 12, 0, 0, 0, time.UTC)
+	retryAfter := 5 * time.Minute
+
+	newGroup := func(prefix string) (accountID, orgID string, makeAuth func(label string, offset time.Duration) *Auth) {
+		accountID = uuid.NewString()
+		orgID = uuid.NewString()
+		makeAuth = func(label string, offset time.Duration) *Auth {
+			auth := claudeLoginAuth(prefix+"-"+label+"-"+uuid.NewString(), accountID, base.Add(offset))
+			auth.Metadata["organization_uuid"] = orgID
+			return auth
+		}
+		return accountID, orgID, makeAuth
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "manager delayed sweep credential", credentialScope: true},
+		{name: "manager delayed sweep model", credentialScope: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-inherit-fence-sweep-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			_, _, makeAuth := newGroup("inherit-fence-sweep")
+			a := makeAuth("a", 0)
+			b := makeAuth("b", time.Minute)
+			c := makeAuth("c", 2*time.Minute)
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			if _, errReg := manager.Register(WithSkipPersist(ctx), a); errReg != nil {
+				t.Fatalf("Register(a): %v", errReg)
+			}
+			if _, errReg := manager.Register(WithSkipPersist(ctx), b); errReg != nil {
+				t.Fatalf("Register(b): %v", errReg)
+			}
+
+			seq1 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			})
+			staleASnap := mustAccountGroupAuth(t, manager, a.ID)
+
+			seq2 := manager.NextExecutionSeq()
+			seq3 := manager.NextExecutionSeq()
+			manager.mu.Lock()
+			liveA := manager.auths[a.ID]
+			eff := applyCredentialResult(ctx, liveA, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      seq3,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+			}, modelKey, time.Now(), nil, CredentialResultPolicy{}, false, manager.currentExecutionSeq)
+			if tc.credentialScope {
+				manager.releaseAccountGroupQuotaLocked(accountGroupKey(liveA), "", true, seq3, seq3, time.Time{}, time.Time{}, time.Now())
+			} else {
+				manager.releaseAccountGroupQuotaLocked(accountGroupKey(liveA), modelKey, false, seq3, seq3, time.Time{}, time.Time{}, time.Now())
+			}
+			manager.mu.Unlock()
+			if tc.credentialScope && !eff.releasedCredentialQuota {
+				t.Fatalf("verify did not release credential quota on a")
+			}
+			if !tc.credentialScope && !eff.releasedModelQuota {
+				t.Fatalf("verify did not release model quota on a")
+			}
+
+			if _, errReg := manager.Register(WithSkipPersist(ctx), c); errReg != nil {
+				t.Fatalf("Register(c): %v", errReg)
+			}
+			gotC := mustAccountGroupAuth(t, manager, c.ID)
+			if tc.credentialScope {
+				if gotC.Quota.Exceeded || gotC.quotaResetSeq != seq3 {
+					t.Fatalf("joining login c inherited stale credential quota or missed fence: quota=%+v resetSeq=%d want=%d", gotC.Quota, gotC.quotaResetSeq, seq3)
+				}
+			} else {
+				stC := existingModelState(gotC, modelKey)
+				if stC == nil || stC.Quota.Exceeded || stC.quotaResetSeq != seq3 {
+					t.Fatalf("joining login c inherited stale model quota or missed fence: state=%+v wantSeq=%d", stC, seq3)
+				}
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:          c.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq2,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "late pre-verify 429"},
+			})
+			manager.coolAccountGroupSiblings(ctx, staleASnap, modelKey, model, tc.credentialScope)
+			gotC = mustAccountGroupAuth(t, manager, c.ID)
+			if tc.credentialScope {
+				if gotC.Quota.Exceeded {
+					t.Fatalf("stale pre-verify 429 or snapshot cooled c: %+v", gotC.Quota)
+				}
+			} else {
+				if stC := existingModelState(gotC, modelKey); stC != nil && stC.Quota.Exceeded {
+					t.Fatalf("stale pre-verify model 429 or snapshot cooled c: %+v", stC)
+				}
+			}
+
+			seq4 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          c.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq4,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "post-verify 429"},
+			})
+			gotC = mustAccountGroupAuth(t, manager, c.ID)
+			gotA := mustAccountGroupAuth(t, manager, a.ID)
+			if tc.credentialScope {
+				if !gotC.Quota.Exceeded || !gotA.Quota.Exceeded {
+					t.Fatalf("post-verify credential 429 did not cool c and a: c=%+v a=%+v", gotC.Quota, gotA.Quota)
+				}
+			} else {
+				stC := existingModelState(gotC, modelKey)
+				stA := existingModelState(gotA, modelKey)
+				if stC == nil || !stC.Quota.Exceeded || stA == nil || !stA.Quota.Exceeded {
+					t.Fatalf("post-verify model 429 did not cool c and a: c=%+v a=%+v", stC, stA)
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "manager retained-only fence on join credential", credentialScope: true},
+		{name: "manager retained-only fence on join model", credentialScope: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-inherit-fence-retained-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			_, _, makeAuth := newGroup("inherit-fence-retained")
+			a := makeAuth("a", 0)
+			b := makeAuth("b", time.Minute)
+			c := makeAuth("c", 2*time.Minute)
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			if _, errReg := manager.Register(WithSkipPersist(ctx), a); errReg != nil {
+				t.Fatalf("Register(a): %v", errReg)
+			}
+			if _, errReg := manager.Register(WithSkipPersist(ctx), b); errReg != nil {
+				t.Fatalf("Register(b): %v", errReg)
+			}
+
+			seq1 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			})
+
+			seq3 := manager.NextExecutionSeq()
+			manager.mu.Lock()
+			if tc.credentialScope {
+				manager.releaseAccountGroupQuotaLocked(accountGroupKey(a), "", true, seq3, seq3, time.Time{}, time.Time{}, time.Now())
+			} else {
+				manager.releaseAccountGroupQuotaLocked(accountGroupKey(a), modelKey, false, seq3, seq3, time.Time{}, time.Time{}, time.Now())
+			}
+			manager.mu.Unlock()
+
+			if _, errReg := manager.Register(WithSkipPersist(ctx), c); errReg != nil {
+				t.Fatalf("Register(c): %v", errReg)
+			}
+			gotC := mustAccountGroupAuth(t, manager, c.ID)
+			if tc.credentialScope {
+				if gotC.Quota.Exceeded || gotC.quotaResetSeq != seq3 {
+					t.Fatalf("retained group fence did not block stale credential inheritance: quota=%+v resetSeq=%d want=%d", gotC.Quota, gotC.quotaResetSeq, seq3)
+				}
+			} else {
+				stC := existingModelState(gotC, modelKey)
+				if stC == nil || stC.Quota.Exceeded || stC.quotaResetSeq != seq3 {
+					t.Fatalf("retained group fence did not block stale model inheritance: state=%+v wantSeq=%d", stC, seq3)
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "standalone InheritAccountGroupQuotaCooldowns and ReconcileAccountGroupQuotaCooldowns credential", credentialScope: true},
+		{name: "standalone InheritAccountGroupQuotaCooldowns and ReconcileAccountGroupQuotaCooldowns model", credentialScope: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := "claude-inherit-fence-standalone-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			t0 := base.Add(-10 * time.Second)
+			t1 := base
+			t2 := base.Add(10 * time.Second)
+			t3 := base.Add(20 * time.Second)
+			t4 := base.Add(30 * time.Second)
+			_, _, makeAuth := newGroup("inherit-fence-standalone")
+			a := makeAuth("a", 0)
+			b := makeAuth("b", time.Minute)
+			c := makeAuth("c", 2*time.Minute)
+			c2 := makeAuth("c2", 3*time.Minute)
+
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t0,
+				ObservedAt:      t0,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "initial 429"},
+			}, t0, CredentialResultPolicy{})
+			ApplyCredentialResultToAccountGroup(a, nil, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+				StartedAt:         t2,
+				ObservedAt:        t3,
+			}, t3, CredentialResultPolicy{})
+
+			// List stale peer b before recovered peer a to ensure recovery fences are folded before copying quotas.
+			_ = InheritAccountGroupQuotaCooldowns(c, []*Auth{b, a}, t3, CredentialResultPolicy{})
+			if tc.credentialScope {
+				if c.Quota.Exceeded || !c.QuotaResetAt.Equal(t2) {
+					t.Fatalf("InheritAccountGroupQuotaCooldowns copied stale credential quota or missed fence: quota=%+v resetAt=%v want=%v", c.Quota, c.QuotaResetAt, t2)
+				}
+			} else {
+				stC := existingModelState(c, modelKey)
+				if stC == nil || stC.Quota.Exceeded || !stC.QuotaResetFenceAt.Equal(t2) {
+					t.Fatalf("InheritAccountGroupQuotaCooldowns copied stale model quota or missed fence: state=%+v wantFence=%v", stC, t2)
+				}
+			}
+
+			_, staleChanged := ApplyCredentialResultToAccountGroup(c, []*Auth{a, b}, Result{
+				AuthID:          c.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t1,
+				ObservedAt:      t1,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "stale pre-verify 429"},
+			}, t4, CredentialResultPolicy{})
+			if len(staleChanged) != 0 {
+				t.Fatalf("stale pre-verify 429 after inheritance changed peers: %v", staleChanged)
+			}
+			if tc.credentialScope {
+				if c.Quota.Exceeded {
+					t.Fatalf("stale pre-verify credential 429 cooled c: %+v", c.Quota)
+				}
+			} else {
+				if stC := existingModelState(c, modelKey); stC != nil && stC.Quota.Exceeded {
+					t.Fatalf("stale pre-verify model 429 cooled c: %+v", stC)
+				}
+			}
+
+			memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(c2, []*Auth{b, a}, t3, CredentialResultPolicy{})
+			if !memberChanged || len(changedPeers) != 0 {
+				t.Fatalf("ReconcileAccountGroupQuotaCooldowns = (memberChanged=%v changedPeers=%v), want (true, [])", memberChanged, changedPeers)
+			}
+			if tc.credentialScope {
+				if c2.Quota.Exceeded || !c2.QuotaResetAt.Equal(t2) {
+					t.Fatalf("ReconcileAccountGroupQuotaCooldowns copied stale credential quota or missed fence: quota=%+v resetAt=%v want=%v", c2.Quota, c2.QuotaResetAt, t2)
+				}
+			} else {
+				stC2 := existingModelState(c2, modelKey)
+				if stC2 == nil || stC2.Quota.Exceeded || !stC2.QuotaResetFenceAt.Equal(t2) {
+					t.Fatalf("ReconcileAccountGroupQuotaCooldowns copied stale model quota or missed fence: state=%+v wantFence=%v", stC2, t2)
+				}
+			}
+		})
+	}
+}
