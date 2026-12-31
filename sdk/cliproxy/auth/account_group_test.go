@@ -8404,6 +8404,12 @@ func TestAccountGroupIndependentModelExpiryDoesNotAdvanceQuotaFence(t *testing.T
 				st.NextRetryAfter = expiredQuota
 			}
 		}
+		// The group's retained copy of the quota expires at the same moment as the per-login copies.
+		for _, gs := range manager.accountGroupQuotas {
+			if entry := gs.models[modelKey]; entry != nil {
+				entry.cooldown.NextRecoverAt = expiredQuota
+			}
+		}
 		manager.mu.Unlock()
 
 		seq2 := manager.NextExecutionSeq()
