@@ -318,8 +318,12 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 					preserveModelNonQuotaBeforeQuotaOverlay(own, now)
 					own.Quota = prior.Quota.Clone()
 					own.QuotaObservedAt = laterTime(own.QuotaObservedAt, prior.QuotaObservedAt)
-					if prior.quotaRecordedSeq > own.quotaRecordedSeq {
-						own.quotaRecordedSeq = prior.quotaRecordedSeq
+					quotaSeq := modelStateQuotaRecordedSeq(prior, now)
+					if quotaSeq > own.quotaRecordedSeq {
+						own.quotaRecordedSeq = quotaSeq
+					}
+					if quotaSeq > own.cooldownRecordedSeq {
+						own.cooldownRecordedSeq = quotaSeq
 					}
 					own.quotaForceCooldownUntil = prior.quotaForceCooldownUntil
 					own.forceCooldownUntil = laterTime(own.forceCooldownUntil, prior.quotaForceCooldownUntil)
@@ -334,6 +338,12 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 			dst.Status, dst.Unavailable = StatusError, true
 			dst.NextRetryAfter = laterTime(shared.Quota.NextRecoverAt, own.NextRetryAfter)
 			applyCooldownFields(&dst.Quota, shared.Quota)
+			if wrapSeq := authQuotaWatermarkSeq(shared); wrapSeq > dst.credentialQuotaWrapSeq {
+				dst.credentialQuotaWrapSeq = wrapSeq
+			}
+			if outerSeq := max(authQuotaWatermarkSeq(shared), own.cooldownRecordedSeq); outerSeq > dst.cooldownRecordedSeq {
+				dst.cooldownRecordedSeq = outerSeq
+			}
 			dst.LastError, dst.StatusMessage = cloneError(own.LastError), own.StatusMessage
 			dst.UpdatedAt, dst.LastObservedAt = own.UpdatedAt, laterTime(own.LastObservedAt, outer.LastObservedAt)
 		} else {
@@ -342,8 +352,12 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 				preserveModelNonQuotaBeforeQuotaOverlay(own, now)
 				own.Quota = dst.Quota.Clone()
 				own.QuotaObservedAt = laterTime(own.QuotaObservedAt, dst.QuotaObservedAt)
-				if dst.quotaRecordedSeq > own.quotaRecordedSeq {
-					own.quotaRecordedSeq = dst.quotaRecordedSeq
+				quotaSeq := modelStateQuotaRecordedSeq(dst, now)
+				if quotaSeq > own.quotaRecordedSeq {
+					own.quotaRecordedSeq = quotaSeq
+				}
+				if quotaSeq > own.cooldownRecordedSeq {
+					own.cooldownRecordedSeq = quotaSeq
 				}
 				own.quotaForceCooldownUntil = dst.quotaForceCooldownUntil
 				own.forceCooldownUntil = laterTime(own.forceCooldownUntil, dst.quotaForceCooldownUntil)

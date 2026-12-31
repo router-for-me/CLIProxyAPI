@@ -11228,3 +11228,151 @@ func TestApplyCredentialFeedbackSurfacesSequenceWatermarkAdvances(t *testing.T) 
 		}
 	}
 }
+
+func TestMergeCredentialModelFeedbackPreservesCopiedQuotaCooldownSeq(t *testing.T) {
+	now := time.Date(2026, time.January, 27, 12, 0, 0, 0, time.UTC)
+	retry2h := 2 * time.Hour
+	retry30m := 30 * time.Minute
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	policy := CredentialResultPolicy{}
+
+	t.Run("unwrapped copied model quota", func(t *testing.T) {
+		accountUUID := uuid.NewString()
+		model := "claude-merge-copied-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("merge-copied-a-"+uuid.NewString(), accountUUID, now)
+		b := claudeLoginAuth("merge-copied-b-"+uuid.NewString(), accountUUID, now.Add(time.Minute))
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    3,
+			ObservedSeq:     3,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			Error:           quotaErr,
+		}, now, policy)
+
+		t1 := now.Add(time.Second)
+		local := b.Clone()
+		local.ModelStates[modelKey] = &ModelState{Status: StatusActive, UpdatedAt: t1}
+
+		if changed := MergeCredentialModelFeedback(b, local, now.Add(2*time.Second), false, false); !changed {
+			t.Fatalf("MergeCredentialModelFeedback returned false")
+		}
+		dst := existingModelState(b, modelKey)
+		if dst == nil || !dst.Quota.Exceeded || dst.quotaRecordedSeq != 3 || dst.cooldownRecordedSeq != 3 {
+			t.Fatalf("merged copied model quota lost cooldown fence: %+v", dst)
+		}
+
+		ApplyCredentialResult(b, Result{
+			AuthID:            b.ID,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      2,
+			ObservedSeq:       3,
+			Success:           true,
+			CompletedResponse: true,
+		}, now.Add(3*time.Second), policy)
+		if dst = existingModelState(b, modelKey); dst == nil || !dst.Quota.Exceeded {
+			t.Fatalf("in-flight seq2 success cleared copied seq3 model quota: %+v", dst)
+		}
+
+		ApplyCredentialResult(b, Result{
+			AuthID:            b.ID,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      4,
+			ObservedSeq:       4,
+			Success:           true,
+			CompletedResponse: true,
+		}, now.Add(4*time.Second), policy)
+		if dst = existingModelState(b, modelKey); dst == nil || dst.Quota.Exceeded {
+			t.Fatalf("seq4 success did not clear copied seq3 model quota: %+v", dst)
+		}
+	})
+
+	t.Run("wrapped copied model quota shadow", func(t *testing.T) {
+		accountUUID := uuid.NewString()
+		model := "claude-merge-shadow-" + uuid.NewString()
+		otherModel := "claude-merge-shadow-other-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a := claudeLoginAuth("merge-shadow-a-"+uuid.NewString(), accountUUID, now)
+		b := claudeLoginAuth("merge-shadow-b-"+uuid.NewString(), accountUUID, now.Add(time.Minute))
+
+		ApplyCredentialResult(a, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    3,
+			ObservedSeq:     3,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			Error:           quotaErr,
+		}, now, policy)
+		ApplyCredentialResult(b, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           otherModel,
+			ExecutionSeq:    2,
+			ObservedSeq:     2,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retry30m,
+			Error:           quotaErr,
+		}, now, policy)
+		if changed := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, false, now, policy); len(changed) != 1 || changed[0] != b {
+			t.Fatalf("ApplyAccountGroupQuotaCooldown = %v, want [b]", changed)
+		}
+
+		t1 := now.Add(time.Second)
+		local := b.Clone()
+		local.ModelStates[modelKey] = &ModelState{
+			Status:                    StatusError,
+			Unavailable:               true,
+			credentialQuotaPropagated: true,
+			Quota:                     b.Quota.Clone(),
+			credentialQuotaShadow:     &ModelState{Status: StatusActive, UpdatedAt: t1},
+		}
+
+		if changed := MergeCredentialModelFeedback(b, local, now.Add(2*time.Second), false, false); !changed {
+			t.Fatalf("MergeCredentialModelFeedback returned false")
+		}
+		dst := existingModelState(b, modelKey)
+		if dst == nil || dst.credentialQuotaShadow == nil || !dst.credentialQuotaShadow.Quota.Exceeded ||
+			dst.credentialQuotaShadow.quotaRecordedSeq != 3 || dst.credentialQuotaShadow.cooldownRecordedSeq != 3 ||
+			dst.cooldownRecordedSeq < 3 || dst.credentialQuotaWrapSeq < 2 {
+			t.Fatalf("merged wrapped shadow lost cooldown fence: %+v", dst)
+		}
+
+		afterCred := now.Add(45 * time.Minute)
+		ApplyCredentialResult(b, Result{
+			AuthID:            b.ID,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      2,
+			ObservedSeq:       3,
+			Success:           true,
+			CompletedResponse: true,
+		}, afterCred, policy)
+		if !hasActiveModelCooldown(b, existingModelState(b, modelKey), afterCred) {
+			t.Fatalf("in-flight seq2 success cleared wrapped seq3 shadow quota: %+v", existingModelState(b, modelKey))
+		}
+
+		ApplyCredentialResult(b, Result{
+			AuthID:            b.ID,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      4,
+			ObservedSeq:       4,
+			Success:           true,
+			CompletedResponse: true,
+		}, afterCred.Add(time.Second), policy)
+		if hasActiveModelCooldown(b, existingModelState(b, modelKey), afterCred.Add(time.Second)) {
+			t.Fatalf("seq4 success did not clear wrapped seq3 shadow quota: %+v", existingModelState(b, modelKey))
+		}
+	})
+}
