@@ -2873,13 +2873,7 @@ func isQuotaOrRateLimitFailure(result Result, policy CredentialResultPolicy) boo
 	if result.Success || result.Error == nil {
 		return false
 	}
-	if policy.QuotaFailure(result) {
-		return true
-	}
-	return statusCodeFromResult(result.Error) == http.StatusTooManyRequests &&
-		!isCloudflareChallengeResultError(result.Error) &&
-		!isInvalidGrantResultError(result.Error) &&
-		!isCreditBalanceTooLowResultError(result.Error)
+	return policy.QuotaFailure(result)
 }
 
 func hasActiveModelCooldown(auth *Auth, state *ModelState, now time.Time) bool {

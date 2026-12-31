@@ -8269,6 +8269,90 @@ func TestAccountGroupRecoveryFencePreservesTransientRateLimit(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("manager MarkResult/propagated verify/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Now()
+			model := "claude-transient-fence-prop-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			makeAuth := newGroup("transient-fence-prop", now.Add(-time.Hour))
+			a := makeAuth("a", 0)
+			b := makeAuth("b", time.Minute)
+			c := makeAuth("c", 2*time.Minute)
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a, b, c} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			seq1 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			})
+
+			seq2 := manager.NextExecutionSeq()
+			seq3 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      seq3,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+			})
+
+			gotB := mustAccountGroupAuth(t, manager, b.ID)
+			if tc.credentialScope {
+				if gotB.quotaResetSeq != seq3 {
+					t.Fatalf("sibling b did not receive propagated credential quotaResetSeq=%d: got %d", seq3, gotB.quotaResetSeq)
+				}
+			} else if stB := existingModelState(gotB, modelKey); stB == nil || stB.quotaResetSeq != seq3 {
+				t.Fatalf("sibling b did not receive propagated model quotaResetSeq=%d: got %+v", seq3, stB)
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq2,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Code: ErrorCodeTransientRateLimit, Message: "transient capacity"},
+			})
+			stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+			if stB == nil || !stB.Unavailable || !stB.NextRetryAfter.After(now) {
+				t.Fatalf("transient 429 was suppressed by propagated verify fence: %+v", stB)
+			}
+			if gotA := mustAccountGroupAuth(t, manager, a.ID); gotA.Unavailable {
+				t.Fatalf("transient 429 affected verified peer a: unavail=%v", gotA.Unavailable)
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:          c.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq2,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			})
+			gotC := mustAccountGroupAuth(t, manager, c.ID)
+			if stC := existingModelState(gotC, modelKey); gotC.Unavailable || (stC != nil && stC.Unavailable) {
+				t.Fatalf("stale quota 429 was not fenced by propagated verify: unavail=%v model=%+v", gotC.Unavailable, stC)
+			}
+		})
 	}
 }
 
