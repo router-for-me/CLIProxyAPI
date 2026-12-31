@@ -2002,14 +2002,14 @@ func TestClaudeAccountGroupingManualInvalidateUnboundSessionClearsFailedOwner(t 
 	affinity.InvalidateAuth(pool.aPrimary)
 	refreshAccountGroupScheduler(manager, pool)
 
-	if owner := affinity.cache.failedSessionOwner([]string{"claude"}, []string{"manual-unbound-session"}, nil); owner != pool.aPrimary {
+	if owner := affinity.cache.failedSessionOwner([]string{"claude"}, []string{"derived:manual-unbound-session"}, nil); owner != pool.aPrimary {
 		t.Fatalf("failedSessionOwner before manual invalidate = %q, want %q", owner, pool.aPrimary)
 	}
 	res := affinity.InvalidateSession("manual-unbound-session")
 	if res.CacheRemoved != 0 {
 		t.Fatalf("CacheRemoved = %d, want 0 for already-unbound session", res.CacheRemoved)
 	}
-	if owner := affinity.cache.failedSessionOwner([]string{"claude"}, []string{"manual-unbound-session"}, nil); owner != "" {
+	if owner := affinity.cache.failedSessionOwner([]string{"claude"}, []string{"derived:manual-unbound-session"}, nil); owner != "" {
 		t.Fatalf("failedSessionOwner after manual invalidate = %q, want empty", owner)
 	}
 	next, _, errNext := manager.pickNext(context.Background(), "claude", accountGroupTestModel, newOpts(), nil)
@@ -2582,6 +2582,7 @@ func TestClaudeAccountGroupingLoadAndRestoreReconcilesOfflineAddedSibling(t *tes
 			}
 			reloadStore := &antigravityReloadTestStore{items: []*Auth{loginA.Clone(), loginB.Clone(), loginC.Clone()}}
 			restarted := NewManager(reloadStore, &RoundRobinSelector{}, nil)
+			restarted.RegisterExecutor(schedulerTestExecutor{provider: "claude"})
 			restarted.SetCooldownStateStore(cooldownStore)
 			if errLoadAuths := restarted.Load(ctx); errLoadAuths != nil {
 				t.Fatalf("restarted.Load: %v", errLoadAuths)
