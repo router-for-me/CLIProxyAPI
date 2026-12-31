@@ -1443,7 +1443,8 @@ func quotaStrictlyOlderThanRelease(quotaSeq uint64, quotaObs time.Time, releaseS
 	if !startedAt.IsZero() && !startedAt.After(quotaObs) {
 		return false
 	}
-	return !observedAt.IsZero() || !startedAt.IsZero()
+	// A quota known only by its observation time cannot be ordered against a release known only by its sequence, so it is no evidence of an observation after the release and the release wins.
+	return !observedAt.IsZero() || !startedAt.IsZero() || releaseSeq > 0
 }
 
 func peerQuotaProvesNewerThanRelease(quotaSeq uint64, quotaObs time.Time, releaseSeq uint64, observedAt, startedAt time.Time, strictAfter bool) bool {

@@ -151,3 +151,52 @@ func TestAccountGroupSupersededFullResetStillFencesPeers(t *testing.T) {
 		t.Fatalf("reconcile restored a pre-reset quota: %+v", existingModelState(b, unseenModel))
 	}
 }
+
+func TestAccountGroupSequenceOnlyVerificationReleasesRestoredQuota(t *testing.T) {
+	const model = "claude-review-restored"
+	for name, credentialScope := range map[string]bool{"credential": true, "model": false} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			a, b := reviewQuotaPair(now.Add(-time.Hour))
+			for _, login := range []*Auth{a, b} {
+				failure := reviewQuotaFailure(login.ID, model, credentialScope)
+				failure.ObservedAt = now
+				ApplyCredentialResult(login, failure, now, CredentialResultPolicy{})
+				if authQuotaRecordedSeqForScope(login, model, credentialScope, now) != 0 || !reviewQuotaExceeded(login, model, credentialScope) {
+					t.Fatalf("setup: want an unsequenced restored quota on %s", login.ID)
+				}
+			}
+			verify := func(seq uint64) Result {
+				return Result{AuthID: a.ID, Provider: "claude", Model: model, ExecutionSeq: seq, Success: true, OperatorVerify: true, CompletedResponse: true}
+			}
+
+			sdkA, sdkB := a.Clone(), b.Clone()
+			ApplyCredentialResultToAccountGroup(sdkA, []*Auth{sdkB}, verify(5), now.Add(time.Second), CredentialResultPolicy{})
+			if reviewQuotaExceeded(sdkA, model, credentialScope) || reviewQuotaExceeded(sdkB, model, credentialScope) {
+				t.Fatalf("SDK verification left a restored quota copy: a=%v b=%v", reviewQuotaExceeded(sdkA, model, credentialScope), reviewQuotaExceeded(sdkB, model, credentialScope))
+			}
+
+			ctx := context.Background()
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, login := range []*Auth{a, b} {
+				if _, err := manager.Register(WithSkipPersist(ctx), login.Clone()); err != nil {
+					t.Fatalf("Register: %v", err)
+				}
+			}
+			manager.MarkResult(ctx, verify(manager.NextExecutionSeq()))
+			if got := mustAccountGroupAuth(t, manager, a.ID); reviewQuotaExceeded(got, model, credentialScope) {
+				t.Fatalf("manager verification did not clear the reporter")
+			}
+			if got := mustAccountGroupAuth(t, manager, b.ID); reviewQuotaExceeded(got, model, credentialScope) {
+				t.Fatalf("manager release sweep left a restored quota copy: %+v %+v", got.Quota, existingModelState(got, model))
+			}
+		})
+	}
+}
+
+func authQuotaRecordedSeqForScope(auth *Auth, model string, credentialScope bool, now time.Time) uint64 {
+	if credentialScope {
+		return authQuotaRecordedSeq(auth, now)
+	}
+	return modelStateQuotaRecordedSeq(existingModelState(auth, model), now)
+}
