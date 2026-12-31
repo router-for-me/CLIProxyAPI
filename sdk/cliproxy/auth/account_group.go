@@ -1757,7 +1757,7 @@ func ApplyCredentialResultToAccountGroup(reporter *Auth, peers []*Auth, result R
 		hasAccountGroupPeerQuotaResetFence(reporter, peers, scopedResult, modelKey) {
 		return scopedResult.CredentialScope, nil
 	}
-	effect := applyCredentialResult(context.Background(), reporter, result, modelKey, now, nil, policy, rejectsAccessToken(result), func() uint64 { return 0 })
+	effect := applyCredentialResult(context.Background(), reporter, result, modelKey, now, nil, policy, rejectsAccessToken(result), func() uint64 { return result.ExecutionSeq })
 	if effect.stale {
 		return effect.credentialScope, nil
 	}

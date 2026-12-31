@@ -99,7 +99,7 @@ func ApplyCredentialResult(auth *Auth, result Result, now time.Time, policy Cred
 	if auth == nil || now.IsZero() {
 		return false
 	}
-	effect := applyCredentialResult(context.Background(), auth, result, result.Model, now, nil, policy, rejectsAccessToken(result), func() uint64 { return 0 })
+	effect := applyCredentialResult(context.Background(), auth, result, result.Model, now, nil, policy, rejectsAccessToken(result), func() uint64 { return result.ExecutionSeq })
 	return effect.credentialScope
 }
 

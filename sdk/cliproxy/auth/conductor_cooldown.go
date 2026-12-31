@@ -3739,18 +3739,23 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				// independent shadow carries this failure's stale-success
 				// protection (issue #6690).
 				cooldownSeq := currentSeq()
-				state.cooldownRecordedSeq = cooldownSeq
+				if cooldownSeq > state.cooldownRecordedSeq {
+					state.cooldownRecordedSeq = cooldownSeq
+				}
 				if !result.CredentialScope && !disableCooling && isQuotaCooldownResultError(result.Error) {
-					state.quotaRecordedSeq = cooldownSeq
+					if cooldownSeq > state.quotaRecordedSeq {
+						state.quotaRecordedSeq = cooldownSeq
+					}
 					if !result.ObservedAt.IsZero() {
 						state.QuotaObservedAt = laterTime(state.QuotaObservedAt, result.ObservedAt)
 					}
 				} else if ownModelNonQuotaDeadline.After(now) {
-					state.nonQuotaCooldownRecordedSeq = cooldownSeq
+					if cooldownSeq > state.nonQuotaCooldownRecordedSeq {
+						state.nonQuotaCooldownRecordedSeq = cooldownSeq
+					}
 				}
 				if ownLayerPending {
-					// Compose the outer presentation from the saved propagated
-					// layer and the independent layer just updated in place.
+					// Compose the outer presentation from the saved propagated layer and the independent layer just updated in place.
 					independent := state.cloneShallow()
 					outer := savedOuterState.cloneShallow()
 					if isModelStateActiveCooldown(independent, now) {
@@ -3758,7 +3763,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					} else {
 						outer.credentialQuotaShadow = nil
 					}
-					outer.cooldownRecordedSeq = cooldownSeq
+					if cooldownSeq > outer.cooldownRecordedSeq {
+						outer.cooldownRecordedSeq = cooldownSeq
+					}
 					if wrapSeq := authQuotaWatermarkSeq(auth); wrapSeq > outer.credentialQuotaWrapSeq {
 						outer.credentialQuotaWrapSeq = wrapSeq
 					}
@@ -3791,10 +3798,14 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					modelState = state
 				}
 				if result.CredentialScope && !disableCooling && statusCodeFromResult(result.Error) == 429 {
-					auth.cooldownRecordedSeq = cooldownSeq
+					if cooldownSeq > auth.cooldownRecordedSeq {
+						auth.cooldownRecordedSeq = cooldownSeq
+					}
 					isQuota := isQuotaCooldownResultError(result.Error)
 					if isQuota {
-						auth.quotaRecordedSeq = cooldownSeq
+						if cooldownSeq > auth.quotaRecordedSeq {
+							auth.quotaRecordedSeq = cooldownSeq
+						}
 						if !result.ObservedAt.IsZero() {
 							auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, result.ObservedAt)
 						}
@@ -3805,7 +3816,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					}
 					for _, otherState := range auth.ModelStates {
 						if otherState != nil && otherState != state {
-							otherState.cooldownRecordedSeq = cooldownSeq
+							if cooldownSeq > otherState.cooldownRecordedSeq {
+								otherState.cooldownRecordedSeq = cooldownSeq
+							}
 							if isQuota && cooldownSeq > otherState.credentialQuotaWrapSeq {
 								otherState.credentialQuotaWrapSeq = cooldownSeq
 							}
@@ -3840,8 +3853,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						}
 						auth.forceCooldownSeeded = true
 					}
-					auth.cooldownRecordedSeq = cooldownSeq
-					auth.nonQuotaCooldownRecordedSeq = cooldownSeq
+					if cooldownSeq > auth.cooldownRecordedSeq {
+						auth.cooldownRecordedSeq = cooldownSeq
+					}
+					if cooldownSeq > auth.nonQuotaCooldownRecordedSeq {
+						auth.nonQuotaCooldownRecordedSeq = cooldownSeq
+					}
 				}
 				if isTOSViolationResultError(result.Error) {
 					auth.StatusMessage = "tos_violation"
@@ -3922,7 +3939,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					}
 					if result.CredentialScope && !shouldSkipCredentialCooldown(result.Error) {
 						auth.Quota.Reason = "credential_quota"
-						auth.quotaRecordedSeq = cooldownSeq
+						if cooldownSeq > auth.quotaRecordedSeq {
+							auth.quotaRecordedSeq = cooldownSeq
+						}
 						if !result.ObservedAt.IsZero() {
 							auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, result.ObservedAt)
 						}
@@ -3937,7 +3956,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						propagateCredentialQuotaToModelStatesLocked(auth, nil, auth.Quota.NextRecoverAt, auth.Quota.BackoffLevel, credSignals, prevAuthCredActive, prevAuthCredRecoverAt, now)
 						for _, otherState := range auth.ModelStates {
 							if otherState != nil && otherState.Status != StatusDisabled {
-								otherState.cooldownRecordedSeq = cooldownSeq
+								if cooldownSeq > otherState.cooldownRecordedSeq {
+									otherState.cooldownRecordedSeq = cooldownSeq
+								}
 								if cooldownSeq > otherState.credentialQuotaWrapSeq {
 									otherState.credentialQuotaWrapSeq = cooldownSeq
 								}
@@ -3971,10 +3992,14 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						updateAggregatedAvailability(auth, now)
 					}
 					if ownAuthRetryDeadline.After(now) || ownAuthForceDeadline.After(now) {
-						auth.nonQuotaCooldownRecordedSeq = cooldownSeq
+						if cooldownSeq > auth.nonQuotaCooldownRecordedSeq {
+							auth.nonQuotaCooldownRecordedSeq = cooldownSeq
+						}
 					}
 				}
-				auth.cooldownRecordedSeq = cooldownSeq
+				if cooldownSeq > auth.cooldownRecordedSeq {
+					auth.cooldownRecordedSeq = cooldownSeq
+				}
 			}
 		}
 	}
