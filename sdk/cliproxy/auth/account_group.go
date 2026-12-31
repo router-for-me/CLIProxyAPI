@@ -650,6 +650,9 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 		}
 		return false
 	}
+	if isModelQuotaOwnedByCredential(sibling, state, now) {
+		return false
+	}
 	siblingQuotaObserved := modelStateQuotaObservedAt(state, now)
 	siblingResetAt := laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)
 	if state.credentialQuotaShadow != nil {
@@ -2347,12 +2350,18 @@ func peerHasReleasableCredentialQuota(peer *Auth, result Result, modelKey string
 	return true
 }
 
+// isModelQuotaOwnedByCredential reports whether the model quota on auth only mirrors its live credential_quota, which nothing short of releasing the credential quota may clear.
+func isModelQuotaOwnedByCredential(auth *Auth, state *ModelState, now time.Time) bool {
+	return state.credentialQuotaPropagated && state.credentialQuotaShadow == nil &&
+		auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
+}
+
 func peerHasReleasableModelQuota(peer *Auth, modelKey string, executionSeq uint64, observedAt, startedAt, now time.Time) bool {
 	if peer == nil || modelKey == "" {
 		return false
 	}
 	state := existingModelState(peer, modelKey)
-	if state == nil {
+	if state == nil || isModelQuotaOwnedByCredential(peer, state, now) {
 		return false
 	}
 	peerQuotaObserved := modelStateQuotaObservedAt(state, now)
