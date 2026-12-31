@@ -9055,3 +9055,255 @@ func TestAccountGroupExpiredModelWrapPreservesQuotaOnlyWatermark(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountGroupRecoveryFenceImportClearsSupersededQuotas(t *testing.T) {
+	base := time.Date(2026, time.January, 14, 12, 0, 0, 0, time.UTC)
+	t0 := base
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	t4 := base.Add(40 * time.Second)
+	t5 := base.Add(50 * time.Second)
+	retryLong := 2 * time.Hour
+	retryShort := 30 * time.Minute
+	policy := CredentialResultPolicy{}
+
+	newPair := func(prefix string) (accountUUID, orgUUID string, a, b *Auth) {
+		accountUUID = uuid.NewString()
+		orgUUID = uuid.NewString()
+		a = claudeLoginAuth(prefix+"-a-"+uuid.NewString(), accountUUID, base)
+		b = claudeLoginAuth(prefix+"-b-"+uuid.NewString(), accountUUID, base.Add(time.Minute))
+		a.Metadata["organization_uuid"] = orgUUID
+		b.Metadata["organization_uuid"] = orgUUID
+		return accountUUID, orgUUID, a, b
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scope", credentialScope: true},
+		{name: "model scope", credentialScope: false},
+	} {
+		for _, withIndependent := range []bool{false, true} {
+			suffix := "plain quota"
+			if withIndependent {
+				suffix = "with independent non-quota"
+			}
+			t.Run("restored pre-verification quota/"+tc.name+"/"+suffix, func(t *testing.T) {
+				accountUUID, orgUUID, a, b := newPair("fence-import")
+				model := "claude-fence-import-" + uuid.NewString()
+				modelKey := canonicalModelKey(model)
+
+				if withIndependent {
+					indepErr := &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "model unavailable"}
+					if tc.credentialScope {
+						indepErr = &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"}
+					}
+					ApplyCredentialFeedback(b, Result{
+						AuthID:          b.ID,
+						Provider:        "claude",
+						Model:           model,
+						Success:         false,
+						CredentialScope: tc.credentialScope,
+						RetryAfter:      &retryShort,
+						StartedAt:       t0,
+						ObservedAt:      t0,
+						Error:           indepErr,
+					}, t0, policy)
+				}
+				ApplyCredentialFeedback(b, Result{
+					AuthID:          b.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryLong,
+					StartedAt:       t0,
+					ObservedAt:      t1,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "pre-verify quota"},
+				}, t1, policy)
+
+				records := CredentialCooldowns(b, t1, false)
+				encoded, errMarshal := json.Marshal(records)
+				if errMarshal != nil {
+					t.Fatalf("json.Marshal(records): %v", errMarshal)
+				}
+				var decoded []CooldownStateRecord
+				if errUnmarshal := json.Unmarshal(encoded, &decoded); errUnmarshal != nil {
+					t.Fatalf("json.Unmarshal(records): %v", errUnmarshal)
+				}
+				restoredB := claudeLoginAuth(b.ID, accountUUID, base.Add(time.Minute))
+				restoredB.Metadata["organization_uuid"] = orgUUID
+				RestoreCredentialCooldowns(restoredB, decoded, t1, false)
+
+				ApplyCredentialFeedback(a, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryLong,
+					StartedAt:       t0,
+					ObservedAt:      t1,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "pre-verify quota"},
+				}, t1, policy)
+				ApplyCredentialFeedback(a, Result{
+					AuthID:            a.ID,
+					Provider:          "claude",
+					Model:             model,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: tc.credentialScope,
+					StartedAt:         t2,
+					ObservedAt:        t3,
+				}, t3, policy)
+
+				memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(restoredB, []*Auth{a}, t4, policy)
+				if !memberChanged || len(changedPeers) != 0 {
+					t.Fatalf("reconcile = (memberChanged=%v, changedPeers=%d), want (true, 0)", memberChanged, len(changedPeers))
+				}
+				if tc.credentialScope {
+					if restoredB.Quota.Exceeded || !restoredB.QuotaResetAt.Equal(t2) {
+						t.Fatalf("restoredB credential quota not cleared with fence %v: quota=%+v resetAt=%v", t2, restoredB.Quota, restoredB.QuotaResetAt)
+					}
+					if withIndependent {
+						if !restoredB.Unavailable || !restoredB.nonQuotaCooldownUntil.After(t4) {
+							t.Fatalf("restoredB lost independent credential failure: unavail=%v nonQuotaUntil=%v", restoredB.Unavailable, restoredB.nonQuotaCooldownUntil)
+						}
+					} else if restoredB.Unavailable {
+						t.Fatalf("restoredB stayed unavailable after plain quota strip: %+v", restoredB.LastError)
+					}
+				} else {
+					stB := existingModelState(restoredB, modelKey)
+					if stB == nil || stB.Quota.Exceeded || !stB.QuotaResetFenceAt.Equal(t2) {
+						t.Fatalf("restoredB model quota not cleared with fence %v: %+v", t2, stB)
+					}
+					if withIndependent {
+						if !stB.Unavailable || !stB.nonQuotaCooldownUntil.After(t4) || stB.NonQuota == nil || stB.NonQuota.Error == nil || stB.NonQuota.Error.StatusCode() != http.StatusServiceUnavailable {
+							t.Fatalf("restoredB lost independent model 503: %+v", stB)
+						}
+					} else if stB.Unavailable {
+						t.Fatalf("restoredB model stayed unavailable after plain quota strip: %+v", stB)
+					}
+				}
+			})
+		}
+
+		t.Run("newer quota preserved and propagated/"+tc.name, func(t *testing.T) {
+			_, _, a, b := newPair("fence-import-newer")
+			model := "claude-fence-import-newer-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+
+			ApplyCredentialFeedback(a, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryLong,
+				StartedAt:       t0,
+				ObservedAt:      t1,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "older quota"},
+			}, t1, policy)
+			ApplyCredentialFeedback(a, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+				StartedAt:         t2,
+				ObservedAt:        t3,
+			}, t3, policy)
+			ApplyCredentialFeedback(b, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryLong,
+				StartedAt:       t3.Add(time.Second),
+				ObservedAt:      t4,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "newer quota"},
+			}, t4, policy)
+
+			memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(b, []*Auth{a}, t5, policy)
+			if !memberChanged || len(changedPeers) != 1 || changedPeers[0] != a {
+				t.Fatalf("reconcile = (memberChanged=%v, changedPeers=%v), want (true, [a])", memberChanged, changedPeers)
+			}
+			if tc.credentialScope {
+				if !b.Quota.Exceeded || !a.Quota.Exceeded || !b.QuotaResetAt.Equal(t2) {
+					t.Fatalf("newer credential quota not preserved/propagated: b=%+v bReset=%v a=%+v", b.Quota, b.QuotaResetAt, a.Quota)
+				}
+			} else {
+				stB := existingModelState(b, modelKey)
+				stA := existingModelState(a, modelKey)
+				if stB == nil || !stB.Quota.Exceeded || !stB.QuotaResetFenceAt.Equal(t2) || stA == nil || !stA.Quota.Exceeded {
+					t.Fatalf("newer model quota not preserved/propagated: b=%+v a=%+v", stB, stA)
+				}
+			}
+		})
+	}
+
+	t.Run("wrapped model shadow stripped while newer credential quota propagates", func(t *testing.T) {
+		_, _, a, b := newPair("fence-import-shadow")
+		model := "claude-fence-import-shadow-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+
+		ApplyCredentialFeedback(a, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryShort,
+			StartedAt:       t0,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "older model quota"},
+		}, t1, policy)
+		ApplyCredentialFeedback(a, Result{
+			AuthID:     a.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    true,
+			StartedAt:  t2,
+			ObservedAt: t3,
+		}, t3, policy)
+
+		ApplyCredentialFeedback(b, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryShort,
+			StartedAt:       t0,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "older model quota"},
+		}, t1, policy)
+		ApplyCredentialFeedback(b, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryLong,
+			StartedAt:       t3.Add(time.Second),
+			ObservedAt:      t4,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "newer credential quota"},
+		}, t4, policy)
+
+		memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(b, []*Auth{a}, t5, policy)
+		if !memberChanged || len(changedPeers) != 1 || changedPeers[0] != a {
+			t.Fatalf("reconcile = (memberChanged=%v, changedPeers=%v), want (true, [a])", memberChanged, changedPeers)
+		}
+		stB := existingModelState(b, modelKey)
+		if stB == nil || stB.credentialQuotaShadow != nil || !stB.QuotaResetFenceAt.Equal(t2) {
+			t.Fatalf("superseded model shadow not stripped with fence %v: %+v", t2, stB)
+		}
+		if !b.Quota.Exceeded || b.Quota.Reason != "credential_quota" || !a.Quota.Exceeded || a.Quota.Reason != "credential_quota" {
+			t.Fatalf("newer credential quota lost or not propagated: b=%+v a=%+v", b.Quota, a.Quota)
+		}
+	})
+}
