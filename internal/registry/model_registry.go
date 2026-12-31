@@ -2405,6 +2405,9 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 		if len(model.SupportedParameters) > 0 {
 			result["supported_parameters"] = append([]string(nil), model.SupportedParameters...)
 		}
+		if model.Thinking != nil && len(model.Thinking.Levels) > 0 {
+			result["thinking_levels"] = append([]string(nil), model.Thinking.Levels...)
+		}
 		return result
 
 	case "claude":
