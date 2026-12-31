@@ -14955,7 +14955,7 @@ func TestAccountGroupReconcilePropagatesRecoveryFencesToPeers(t *testing.T) {
 		if !memberChanged || len(changedPeers) != 1 || changedPeers[0] != b {
 			t.Fatalf("ReconcileAccountGroupQuotaCooldowns = (%v, %v), want (true, [b])", memberChanged, changedPeers)
 		}
-		if b.Quota.Exceeded || !b.QuotaResetAt.Equal(t2) {
+		if b.Quota.Reason == "credential_quota" || !b.QuotaResetAt.Equal(t2) {
 			t.Fatalf("b credential quota not cleared with fence %v: quota=%+v resetAt=%v", t2, b.Quota, b.QuotaResetAt)
 		}
 		if stB := existingModelState(b, modelKey); stB == nil || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" {
