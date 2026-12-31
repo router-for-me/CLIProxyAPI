@@ -20,10 +20,14 @@ import (
 
 func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	summaryState := claudeCompactionSummaryStateFromContext(ctx)
+	if summaryState != nil {
+		ctx = withoutClaudeCompactionSummary(ctx)
+	}
 	if errExpand := expandClaudeResponsesCompaction(ctx, &req, &opts); errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
-	if claudeResponsesCompactionRequested(req, opts) {
+	if summaryState == nil && claudeResponsesCompactionRequested(req, opts) {
 		return e.executeClaudeCompaction(ctx, auth, req, opts)
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
@@ -292,7 +296,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		}
 	}
 	stripDefaultKimiClaudeCodeAttributionDoc(auth, url, fp.ProfileClaudeCodeCLI, doc)
-	if claudeCompactionSummaryFromContext(ctx) {
+	if summaryState != nil {
 		finalizeClaudeCompactionSummaryBodyDoc(doc)
 	}
 	applyClaudePreservedThinkingBindingDoc(doc)
@@ -485,22 +489,16 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			helps.RecordAPIResponseError(ctx, e.cfg, errRestore)
 			return resp, wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, errRestore)
 		}
-		if refusalMsg, blocked := clienterror.ClaudePolicyRefusalMessage(data); blocked {
-			errRefusal := wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, statusErr{code: http.StatusBadRequest, msg: refusalMsg})
-			helps.RecordAPIResponseError(ctx, e.cfg, errRefusal)
-			reporter.PublishFailureWithDetail(ctx, helps.ParseClaudeUsage(data), errRefusal)
-			return resp, errRefusal
+		if summaryState == nil {
+			if refusalMsg, blocked := clienterror.ClaudePolicyRefusalMessage(data); blocked {
+				errRefusal := wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, statusErr{code: http.StatusBadRequest, msg: refusalMsg})
+				helps.RecordAPIResponseError(ctx, e.cfg, errRefusal)
+				reporter.PublishFailureWithDetail(ctx, helps.ParseClaudeUsage(data), errRefusal)
+				return resp, errRefusal
+			}
 		}
 	}
-	advisorState.RecordAccepted()
-	if upstreamStream {
-		advisorState.RecordResponseSSE(data)
-	} else {
-		advisorState.RecordResponseJSON(data)
-	}
 	data = e.restoreResponseModel(data, req.Model)
-	helps.RecordClaudeWebSearchResultsContext(ctx, webSearchSessionKey, data, webSearchTTL, webSearchLimit)
-	cacheClaudeThinkingReplayResponse(ctx, replayScope, data)
 	var param any
 	out := sdktranslator.TranslateNonStream(
 		ctx,
@@ -512,9 +510,45 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		data,
 		&param,
 	)
+	if summaryState != nil {
+		var compactedResp cliproxyexecutor.Response
+		var errBuild error
+		if helps.ApplyPatchTranslationError(param) != nil {
+			errBuild = statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage, requestScoped: true, requestStop: true}
+		} else {
+			compactedResp, errBuild = buildClaudeCompactionResponse(ctx, req.Model, summaryState, out, httpResp.Header.Clone())
+		}
+		if errBuild != nil {
+			err = errBuild
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			if upstreamStream {
+				if !streamUsage.PublishFailure(ctx, reporter, err) {
+					reporter.PublishFailure(ctx, err)
+				}
+			} else {
+				reporter.PublishFailureWithDetail(ctx, helps.ParseClaudeUsage(data), err)
+			}
+			return cliproxyexecutor.Response{}, err
+		}
+		if upstreamStream {
+			streamUsage.Publish(ctx, reporter)
+		} else {
+			reporter.Publish(ctx, helps.ParseClaudeUsage(data))
+		}
+		resp = compactedResp
+		return resp, nil
+	}
 	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
 		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	}
+	advisorState.RecordAccepted()
+	if upstreamStream {
+		advisorState.RecordResponseSSE(data)
+	} else {
+		advisorState.RecordResponseJSON(data)
+	}
+	helps.RecordClaudeWebSearchResultsContext(ctx, webSearchSessionKey, data, webSearchTTL, webSearchLimit)
+	cacheClaudeThinkingReplayResponse(ctx, replayScope, data)
 	if upstreamStream {
 		streamUsage.Publish(ctx, reporter)
 	} else {
