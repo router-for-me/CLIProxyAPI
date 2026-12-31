@@ -790,6 +790,13 @@ func accountGroupQuotaValuesFencedByPeer(peer *Auth, modelKey string, recordedSe
 	return accountGroupQuotaValuesFencedByPeerModel(peer, modelKey, recordedSeq, observedAt)
 }
 
+func accountGroupQuotaValuesFencedByPeerForScope(peer *Auth, modelKey string, credentialScope bool, recordedSeq uint64, observedAt time.Time) bool {
+	if credentialScope || modelKey == "" {
+		return accountGroupQuotaValuesFencedByPeer(peer, modelKey, recordedSeq, observedAt)
+	}
+	return accountGroupQuotaValuesFencedByPeerModel(peer, modelKey, recordedSeq, observedAt)
+}
+
 func (m *Manager) accountGroupQuotaFencedLocked(group, modelKey string, credentialScope bool, recordedSeq uint64, observedAt time.Time) bool {
 	if m == nil || group == "" {
 		return false
@@ -798,7 +805,8 @@ func (m *Manager) accountGroupQuotaFencedLocked(group, modelKey string, credenti
 	if gs == nil {
 		return false
 	}
-	if accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, gs.credential.resetSeq, gs.credential.resetAt) {
+	if (credentialScope || modelKey == "") &&
+		accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, gs.credential.resetSeq, gs.credential.resetAt) {
 		return true
 	}
 	if modelKey != "" {
@@ -1398,7 +1406,7 @@ func ApplyAccountGroupQuotaCooldown(reporter *Auth, peers []*Auth, model string,
 	if !ok {
 		return nil
 	}
-	if accountGroupQuotaValuesFencedByPeer(reporter, modelKey, recordedSeq, observedAt) {
+	if accountGroupQuotaValuesFencedByPeerForScope(reporter, modelKey, credentialScope, recordedSeq, observedAt) {
 		return nil
 	}
 	for _, peer := range peers {
@@ -1406,7 +1414,7 @@ func ApplyAccountGroupQuotaCooldown(reporter *Auth, peers []*Auth, model string,
 			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
 			continue
 		}
-		if accountGroupQuotaValuesFencedByPeer(peer, modelKey, recordedSeq, observedAt) {
+		if accountGroupQuotaValuesFencedByPeerForScope(peer, modelKey, credentialScope, recordedSeq, observedAt) {
 			return nil
 		}
 	}
@@ -1843,23 +1851,8 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 			if _, _, _, _, _, okLive := extractReporterQuotaCooldown(liveReporter, modelKey, false, now); !okLive {
 				return false
 			}
-			liveState := existingModelState(liveReporter, modelKey)
-			if recordedSeq > 0 && ((liveReporter.quotaResetSeq > 0 && recordedSeq <= liveReporter.quotaResetSeq) ||
-				(liveState.quotaResetSeq > 0 && recordedSeq <= liveState.quotaResetSeq) ||
-				(liveState.credentialQuotaShadow != nil && liveState.credentialQuotaShadow.quotaResetSeq > 0 && recordedSeq <= liveState.credentialQuotaShadow.quotaResetSeq)) {
+			if accountGroupQuotaValuesFencedByPeerModel(liveReporter, modelKey, recordedSeq, observedAt) {
 				return false
-			}
-			if !observedAt.IsZero() {
-				if !liveReporter.QuotaResetAt.IsZero() && !observedAt.After(liveReporter.QuotaResetAt) {
-					return false
-				}
-				liveModelResetAt := laterTime(liveState.QuotaResetAt, liveState.QuotaResetFenceAt)
-				if shadow := liveState.credentialQuotaShadow; shadow != nil {
-					liveModelResetAt = laterTime(liveModelResetAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
-				}
-				if !liveModelResetAt.IsZero() && !observedAt.After(liveModelResetAt) {
-					return false
-				}
 			}
 		}
 		effectiveSeq := recordedSeq
@@ -2190,27 +2183,19 @@ func promoteLegacyAuthQuotaBeforeModelState(sibling *Auth, now time.Time) bool {
 
 // applySiblingModelQuota cools modelKey on sibling until cooldown.NextRecoverAt and reports whether anything changed. The caller holds the manager lock.
 func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState, lastErr *Error, statusMessage string, seq uint64, observedAt, now time.Time) bool {
-	if seq > 0 && sibling.quotaResetSeq > 0 && seq <= sibling.quotaResetSeq {
-		return false
-	}
 	existing := existingModelState(sibling, modelKey)
 	if existing != nil && seq > 0 &&
 		((existing.quotaResetSeq > 0 && seq <= existing.quotaResetSeq) ||
 			(existing.credentialQuotaShadow != nil && existing.credentialQuotaShadow.quotaResetSeq > 0 && seq <= existing.credentialQuotaShadow.quotaResetSeq)) {
 		return false
 	}
-	if !observedAt.IsZero() {
-		if !sibling.QuotaResetAt.IsZero() && !observedAt.After(sibling.QuotaResetAt) {
-			return false
+	if !observedAt.IsZero() && existing != nil {
+		modelResetAt := laterTime(existing.QuotaResetAt, existing.QuotaResetFenceAt)
+		if shadow := existing.credentialQuotaShadow; shadow != nil {
+			modelResetAt = laterTime(modelResetAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
 		}
-		if existing != nil {
-			modelResetAt := laterTime(existing.QuotaResetAt, existing.QuotaResetFenceAt)
-			if shadow := existing.credentialQuotaShadow; shadow != nil {
-				modelResetAt = laterTime(modelResetAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
-			}
-			if !modelResetAt.IsZero() && !observedAt.After(modelResetAt) {
-				return false
-			}
+		if !modelResetAt.IsZero() && !observedAt.After(modelResetAt) {
+			return false
 		}
 	}
 	preserveAuthOnlyRetryBeforeModelState(sibling, now)
