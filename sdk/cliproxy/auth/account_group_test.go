@@ -5739,7 +5739,7 @@ func TestWeightedRoundRobinReserveCandidatesGroupsAccountLogins(t *testing.T) {
 		for range 6 {
 			id, finish := selector.ReserveCandidates("claude:test-model", candidates, "")
 			if id == "" || finish == nil {
-				t.Fatalf("ReserveCandidates returned empty (%q, %v)", id, finish)
+				t.Fatalf("ReserveCandidates returned empty (%q, finish set %t)", id, finish != nil)
 			}
 			finish(true)
 			counts[id]++
@@ -5756,13 +5756,13 @@ func TestWeightedRoundRobinReserveCandidatesGroupsAccountLogins(t *testing.T) {
 
 		id, finish := selector.ReserveCandidates("claude:test-model", candidates, aStandby.ID)
 		if id != aStandby.ID || finish == nil {
-			t.Fatalf("bound ReserveCandidates = (%q, %v), want (%q, non-nil)", id, finish, aStandby.ID)
+			t.Fatalf("bound ReserveCandidates = (%q, finish set %t), want (%q, finish set true)", id, finish != nil, aStandby.ID)
 		}
 		finish(true)
 
 		nextID, nextFinish := selector.ReserveCandidates("claude:test-model", candidates, "")
 		if nextID != b1.ID || nextFinish == nil {
-			t.Fatalf("next unbound ReserveCandidates = (%q, %v), want (%q, non-nil)", nextID, nextFinish, b1.ID)
+			t.Fatalf("next unbound ReserveCandidates = (%q, finish set %t), want (%q, finish set true)", nextID, nextFinish != nil, b1.ID)
 		}
 		nextFinish(true)
 	})
@@ -5774,14 +5774,14 @@ func TestWeightedRoundRobinReserveCandidatesGroupsAccountLogins(t *testing.T) {
 		selector := &WeightedRoundRobinSelector{}
 
 		if id, finish := selector.ReserveCandidates("claude:test-model", candidates, aPrimary.ID); id != "" || finish != nil {
-			t.Fatalf("zero-weight bound ReserveCandidates = (%q, %v), want (\"\", nil)", id, finish)
+			t.Fatalf("zero-weight bound ReserveCandidates = (%q, finish set %t), want (\"\", finish set false)", id, finish != nil)
 		}
 
 		counts := make(map[string]int)
 		for range 4 {
 			id, finish := selector.ReserveCandidates("claude:test-model", candidates, "")
 			if id == "" || finish == nil {
-				t.Fatalf("ReserveCandidates returned empty (%q, %v)", id, finish)
+				t.Fatalf("ReserveCandidates returned empty (%q, finish set %t)", id, finish != nil)
 			}
 			finish(true)
 			counts[id]++
@@ -6185,7 +6185,7 @@ func TestSchedulingMetadataPreservesClaudeAccountGroupFields(t *testing.T) {
 	for range 4 {
 		id, finish := wrr.ReserveCandidates("claude:test-model", candidates, "")
 		if id == "" || finish == nil {
-			t.Fatalf("ReserveCandidates returned empty (%q, %v)", id, finish)
+			t.Fatalf("ReserveCandidates returned empty (%q, finish set %t)", id, finish != nil)
 		}
 		finish(true)
 		wrrCounts[id]++
