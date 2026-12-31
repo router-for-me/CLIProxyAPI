@@ -135,6 +135,8 @@ type Host struct {
 	staticAppendProviderModels         map[string][]*registryModelInfo
 	executorStaticModels               map[string]map[string][]*registryModelInfo
 	executorProviders                  map[string]struct{}
+	executorIdentifiers                map[string]string
+	executorOAuthProviders             map[string][]string
 	accessProviderKeys                 map[string]struct{}
 	commandLineFlags                   map[string]commandLineFlagRecord
 	commandLineHits                    map[string]struct{}
@@ -198,6 +200,8 @@ func New() *Host {
 		staticAppendProviderModels:         make(map[string][]*registryModelInfo),
 		executorStaticModels:               make(map[string]map[string][]*registryModelInfo),
 		executorProviders:                  make(map[string]struct{}),
+		executorIdentifiers:                make(map[string]string),
+		executorOAuthProviders:             make(map[string][]string),
 		accessProviderKeys:                 make(map[string]struct{}),
 		commandLineFlags:                   make(map[string]commandLineFlagRecord),
 		commandLineHits:                    make(map[string]struct{}),
@@ -1036,6 +1040,8 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	h.staticAppendProviderModels = make(map[string][]*registryModelInfo)
 	h.executorStaticModels = make(map[string]map[string][]*registryModelInfo)
 	h.executorProviders = make(map[string]struct{})
+	h.executorIdentifiers = make(map[string]string)
+	h.executorOAuthProviders = make(map[string][]string)
 	h.commandLineFlags = make(map[string]commandLineFlagRecord)
 	h.commandLineHits = make(map[string]struct{})
 	h.managementRebuildSeq++
@@ -1246,6 +1252,8 @@ func (h *Host) removePluginRuntimeStateLocked(id string) {
 	delete(h.modelRegistrations, id)
 	delete(h.pluginModelRegistrations, id)
 	delete(h.executorStaticModels, id)
+	delete(h.executorIdentifiers, id)
+	delete(h.executorOAuthProviders, id)
 	for provider := range affectedProviders {
 		delete(h.providerModels, provider)
 		delete(h.staticAppendProviderModels, provider)

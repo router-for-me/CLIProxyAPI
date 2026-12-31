@@ -227,16 +227,17 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 
 	registrationCtx := coreauth.WithSkipPersist(ctx)
 	reg := registry.GetGlobalRegistry()
+	withExecutorLock := func(fn func()) {
+		s.executorRegistrationMu.Lock()
+		defer s.executorRegistrationMu.Unlock()
+		fn()
+	}
 	staticRes, errStatic := s.pluginHost.RefreshPluginStaticModels(
 		registrationCtx,
 		pluginID,
 		s.coreManager,
 		reg,
-		func(fn func()) {
-			s.executorRegistrationMu.Lock()
-			defer s.executorRegistrationMu.Unlock()
-			fn()
-		},
+		withExecutorLock,
 	)
 	if errStatic != nil {
 		return PluginModelRefreshResult{}, errStatic
@@ -245,9 +246,10 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 	// Persist pending provider sets before any subsequent cancellation check so a
 	// canceled or partially failed refresh retries credential reconciliation on the
 	// next refresh even after old static metadata has already been deleted.
-	pendingStaticProviders, pendingAuthCleanupProviders := s.mergePendingPluginModelCleanup(
+	pendingStaticProviders, pendingPeerStaticProviders, pendingAuthCleanupProviders := s.mergePendingPluginModelCleanup(
 		pluginID,
 		staticRes.StaticAppendProviders,
+		staticRes.PeerStaticAppendProviders,
 		staticRes.PreviousAuthModelProviders,
 	)
 
@@ -281,6 +283,22 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 		}
 		effectiveStaticAppendProviders[provider] = struct{}{}
 	}
+	effectivePeerStaticAppendProviders := make(map[string]struct{}, len(pendingPeerStaticProviders))
+	for provider := range pendingPeerStaticProviders {
+		if _, ownStatic := effectiveStaticAppendProviders[provider]; ownStatic {
+			continue
+		}
+		if _, ownAuth := ownedAuthProviders[provider]; ownAuth {
+			continue
+		}
+		if _, ownCleanup := cleanupAuthProviders[provider]; ownCleanup {
+			continue
+		}
+		if s.pluginHost.AuthModelProviderOwner(provider) != "" {
+			continue
+		}
+		effectivePeerStaticAppendProviders[provider] = struct{}{}
+	}
 
 	ownerCache := make(map[string]string)
 	providerOwner := func(providerKey string) string {
@@ -295,9 +313,9 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 		return owner
 	}
 
-	matchesPluginAuth := func(a *coreauth.Auth) (isAuthModel bool, isCleanup bool, isStaticAppend bool) {
+	matchesPluginAuth := func(a *coreauth.Auth) (isAuthModel bool, isCleanup bool, isStaticAppend bool, isPeerStaticAppend bool) {
 		if a == nil || a.ID == "" {
-			return false, false, false
+			return false, false, false, false
 		}
 		authModelKey := resolvedAuthModelProviderKey(a)
 		staticAppendKey := resolvedStaticAppendProviderKey(a)
@@ -315,9 +333,15 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 				if owner := providerOwner(authModelKey); owner == "" || owner == pluginID {
 					isStaticAppend = true
 				}
+			} else if !isCleanup {
+				if _, okPeer := effectivePeerStaticAppendProviders[staticAppendKey]; okPeer {
+					if providerOwner(authModelKey) == "" {
+						isPeerStaticAppend = true
+					}
+				}
 			}
 		}
-		return isAuthModel, isCleanup, isStaticAppend
+		return isAuthModel, isCleanup, isStaticAppend, isPeerStaticAppend
 	}
 
 	registrationOptsFor := func(isAuthModel bool) authModelRegistrationOptions {
@@ -338,8 +362,8 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 		tasks               = make([]modelRegistrationTask, 0)
 	)
 	for _, item := range auths {
-		isAuthModel, isCleanup, isStaticAppend := matchesPluginAuth(item)
-		if !isAuthModel && !isCleanup && !isStaticAppend {
+		isAuthModel, isCleanup, isStaticAppend, isPeerStaticAppend := matchesPluginAuth(item)
+		if !isAuthModel && !isCleanup && !isStaticAppend && !isPeerStaticAppend {
 			continue
 		}
 		authForRegistration := item.Clone()
@@ -354,6 +378,9 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 					refreshedMu.Lock()
 					authErrByID[authForRegistration.ID] = fmt.Errorf("auth %s: %w", authForRegistration.ID, errReg)
 					refreshedMu.Unlock()
+					return
+				}
+				if isPeerStaticAppend {
 					return
 				}
 				latest, okLatest := s.coreManager.GetByID(authForRegistration.ID)
@@ -377,8 +404,8 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 
 	compatCache := s.newOpenAICompatibilityRegistrationCache()
 	for _, latest := range s.coreManager.List() {
-		isAuthModel, isCleanup, isStaticAppend := matchesPluginAuth(latest)
-		if !isAuthModel && !isCleanup && !isStaticAppend {
+		isAuthModel, isCleanup, isStaticAppend, isPeerStaticAppend := matchesPluginAuth(latest)
+		if !isAuthModel && !isCleanup && !isStaticAppend && !isPeerStaticAppend {
 			continue
 		}
 		lastGenVal, loaded := registeredGen.Load(latest.ID)
@@ -394,6 +421,9 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 				continue
 			}
 			delete(authErrByID, latest.ID)
+			if isPeerStaticAppend {
+				continue
+			}
 			if current, okCurrent := s.coreManager.GetByID(latest.ID); okCurrent && current != nil && !current.Disabled && current.Status != coreauth.StatusDisabled {
 				refreshedAuthIDs[current.ID] = struct{}{}
 				if isAuthModel {
@@ -410,6 +440,167 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 	}
 	if s.pluginHost.IsPluginFused(pluginID) {
 		return PluginModelRefreshResult{}, ErrPluginFused
+	}
+
+	// When this refresh updated credentials on a native-executor provider,
+	// re-arbitrate cross-plugin static executors now that the registry reflects
+	// the post-refresh native credential models (so removing or adding a shared
+	// model on a native provider immediately promotes or revokes competing static
+	// plugin executors).
+	touchedNativeProvider := false
+	checkNativeProvider := func(provider string) {
+		if !touchedNativeProvider && provider != "" && s.pluginHost.ProviderHasNativeExecutor(s.coreManager, provider) {
+			touchedNativeProvider = true
+		}
+	}
+	for provider := range ownedAuthProviders {
+		checkNativeProvider(provider)
+	}
+	for provider := range cleanupAuthProviders {
+		checkNativeProvider(provider)
+	}
+	for provider := range effectiveStaticAppendProviders {
+		checkNativeProvider(provider)
+	}
+	if !touchedNativeProvider {
+		for _, item := range s.coreManager.List() {
+			if item == nil {
+				continue
+			}
+			if _, touched := refreshedAuthIDs[item.ID]; !touched {
+				continue
+			}
+			checkNativeProvider(resolvedAuthModelProviderKey(item))
+			checkNativeProvider(resolvedStaticAppendProviderKey(item))
+		}
+	}
+	if touchedNativeProvider {
+		postReArb, errReArb := s.pluginHost.ReArbitrateStaticExecutors(
+			registrationCtx,
+			pluginID,
+			s.coreManager,
+			reg,
+			withExecutorLock,
+		)
+		if errReArb != nil {
+			return PluginModelRefreshResult{}, errReArb
+		}
+		staticRes.StaticClientIDs = postReArb.StaticClientIDs
+		staticRes.StaticAppendModelIDs = postReArb.StaticAppendModelIDs
+		postOwnStaticProviders := make(map[string]struct{})
+		postPeerProviders := make(map[string]struct{})
+		for provider := range postReArb.ChangedStaticAppendProviders {
+			if _, ownAuth := ownedAuthProviders[provider]; ownAuth {
+				continue
+			}
+			if _, ownCleanup := cleanupAuthProviders[provider]; ownCleanup {
+				continue
+			}
+			owner := providerOwner(provider)
+			if _, isOwnStatic := postReArb.StaticAppendProviders[provider]; isOwnStatic {
+				if owner != "" && owner != pluginID {
+					continue
+				}
+				postOwnStaticProviders[provider] = struct{}{}
+				continue
+			}
+			if owner != "" {
+				continue
+			}
+			postPeerProviders[provider] = struct{}{}
+		}
+		if len(postOwnStaticProviders) > 0 || len(postPeerProviders) > 0 {
+			mergedPostOwn, mergedPostPeer, _ := s.mergePendingPluginModelCleanup(pluginID, postOwnStaticProviders, postPeerProviders, nil)
+			for provider := range mergedPostOwn {
+				pendingStaticProviders[provider] = struct{}{}
+			}
+			for provider := range mergedPostPeer {
+				pendingPeerStaticProviders[provider] = struct{}{}
+			}
+			postTasks := make([]modelRegistrationTask, 0)
+			var postRegisteredGen sync.Map
+			matchesPostReArb := func(a *coreauth.Auth) (isOwn bool, isPeer bool) {
+				if a == nil || a.ID == "" {
+					return false, false
+				}
+				staticKey := resolvedStaticAppendProviderKey(a)
+				authOwner := providerOwner(resolvedAuthModelProviderKey(a))
+				if _, okOwn := postOwnStaticProviders[staticKey]; okOwn {
+					if authOwner == "" || authOwner == pluginID {
+						return true, false
+					}
+				}
+				if _, okPeer := postPeerProviders[staticKey]; okPeer && authOwner == "" {
+					return false, true
+				}
+				return false, false
+			}
+			for _, item := range s.coreManager.List() {
+				isOwn, isPeer := matchesPostReArb(item)
+				if !isOwn && !isPeer {
+					continue
+				}
+				authForRegistration := item.Clone()
+				postTasks = append(postTasks, modelRegistrationTask{
+					phase:    modelRegistrationPhase(authForRegistration),
+					category: modelRegistrationCategory(authForRegistration),
+					run: func(compatCache *openAICompatibilityRegistrationCache) {
+						gen, errReg := s.completeModelRegistrationForAuthWithCacheOutcome(registrationCtx, authForRegistration, compatCache, authModelRegistrationOptions{forbidPluginModels: true})
+						postRegisteredGen.Store(authForRegistration.ID, gen)
+						if errReg != nil {
+							refreshedMu.Lock()
+							authErrByID[authForRegistration.ID] = fmt.Errorf("auth %s: %w", authForRegistration.ID, errReg)
+							refreshedMu.Unlock()
+							return
+						}
+						if !isOwn {
+							return
+						}
+						latest, okLatest := s.coreManager.GetByID(authForRegistration.ID)
+						if okLatest && latest != nil && !latest.Disabled && latest.Status != coreauth.StatusDisabled {
+							refreshedMu.Lock()
+							refreshedAuthIDs[latest.ID] = struct{}{}
+							staticAppendClients[latest.ID] = latest.Clone()
+							refreshedMu.Unlock()
+						}
+					},
+				})
+			}
+			s.runModelRegistrationTasks(registrationCtx, postTasks)
+			if errCtx := registrationCtx.Err(); errCtx != nil {
+				return PluginModelRefreshResult{}, errCtx
+			}
+			postCompatCache := s.newOpenAICompatibilityRegistrationCache()
+			for _, latest := range s.coreManager.List() {
+				isOwn, isPeer := matchesPostReArb(latest)
+				if !isOwn && !isPeer {
+					continue
+				}
+				lastGenVal, loaded := postRegisteredGen.Load(latest.ID)
+				lastGen, _ := lastGenVal.(uint64)
+				if !loaded || latest.Generation != lastGen {
+					s.ensureExecutorsForAuthWithContext(registrationCtx, latest, false)
+					if _, errReconcile := s.completeModelRegistrationForAuthWithCacheOutcome(registrationCtx, latest, postCompatCache, authModelRegistrationOptions{forbidPluginModels: true}); errReconcile != nil {
+						authErrByID[latest.ID] = fmt.Errorf("auth %s: %w", latest.ID, errReconcile)
+						if isOwn {
+							delete(refreshedAuthIDs, latest.ID)
+							delete(staticAppendClients, latest.ID)
+						}
+						continue
+					}
+					delete(authErrByID, latest.ID)
+					if isOwn {
+						if current, okCurrent := s.coreManager.GetByID(latest.ID); okCurrent && current != nil && !current.Disabled && current.Status != coreauth.StatusDisabled {
+							refreshedAuthIDs[current.ID] = struct{}{}
+							staticAppendClients[current.ID] = current.Clone()
+						}
+					}
+				}
+			}
+			if errCtx := registrationCtx.Err(); errCtx != nil {
+				return PluginModelRefreshResult{}, errCtx
+			}
+		}
 	}
 
 	s.coreManager.RefreshSchedulerAll()
@@ -475,11 +666,11 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 		}
 		return res, errors.Join(errs...)
 	}
-	s.clearPendingPluginModelCleanup(pluginID, pendingStaticProviders, pendingAuthCleanupProviders)
+	s.clearPendingPluginModelCleanup(pluginID, pendingStaticProviders, pendingPeerStaticProviders, pendingAuthCleanupProviders)
 	return res, nil
 }
 
-func (s *Service) mergePendingPluginModelCleanup(pluginID string, staticProviders, authCleanupProviders map[string]struct{}) (map[string]struct{}, map[string]struct{}) {
+func (s *Service) mergePendingPluginModelCleanup(pluginID string, staticProviders, peerStaticProviders, authCleanupProviders map[string]struct{}) (map[string]struct{}, map[string]struct{}, map[string]struct{}) {
 	s.pluginModelRefreshMu.Lock()
 	defer s.pluginModelRefreshMu.Unlock()
 
@@ -493,6 +684,19 @@ func (s *Service) mergePendingPluginModelCleanup(pluginID string, staticProvider
 		for provider := range staticProviders {
 			if provider != "" {
 				s.pluginPendingStaticSync[pluginID][provider] = struct{}{}
+			}
+		}
+	}
+	if len(peerStaticProviders) > 0 {
+		if s.pluginPendingPeerStaticSync == nil {
+			s.pluginPendingPeerStaticSync = make(map[string]map[string]struct{})
+		}
+		if s.pluginPendingPeerStaticSync[pluginID] == nil {
+			s.pluginPendingPeerStaticSync[pluginID] = make(map[string]struct{}, len(peerStaticProviders))
+		}
+		for provider := range peerStaticProviders {
+			if provider != "" {
+				s.pluginPendingPeerStaticSync[pluginID][provider] = struct{}{}
 			}
 		}
 	}
@@ -514,14 +718,18 @@ func (s *Service) mergePendingPluginModelCleanup(pluginID string, staticProvider
 	for provider := range s.pluginPendingStaticSync[pluginID] {
 		staticCopy[provider] = struct{}{}
 	}
+	peerStaticCopy := make(map[string]struct{}, len(s.pluginPendingPeerStaticSync[pluginID]))
+	for provider := range s.pluginPendingPeerStaticSync[pluginID] {
+		peerStaticCopy[provider] = struct{}{}
+	}
 	authCleanupCopy := make(map[string]struct{}, len(s.pluginPendingAuthCleanup[pluginID]))
 	for provider := range s.pluginPendingAuthCleanup[pluginID] {
 		authCleanupCopy[provider] = struct{}{}
 	}
-	return staticCopy, authCleanupCopy
+	return staticCopy, peerStaticCopy, authCleanupCopy
 }
 
-func (s *Service) clearPendingPluginModelCleanup(pluginID string, staticProviders, authCleanupProviders map[string]struct{}) {
+func (s *Service) clearPendingPluginModelCleanup(pluginID string, staticProviders, peerStaticProviders, authCleanupProviders map[string]struct{}) {
 	s.pluginModelRefreshMu.Lock()
 	defer s.pluginModelRefreshMu.Unlock()
 
@@ -531,6 +739,14 @@ func (s *Service) clearPendingPluginModelCleanup(pluginID string, staticProvider
 		}
 		if len(pending) == 0 {
 			delete(s.pluginPendingStaticSync, pluginID)
+		}
+	}
+	if pending := s.pluginPendingPeerStaticSync[pluginID]; len(pending) > 0 {
+		for provider := range peerStaticProviders {
+			delete(pending, provider)
+		}
+		if len(pending) == 0 {
+			delete(s.pluginPendingPeerStaticSync, pluginID)
 		}
 	}
 	if pending := s.pluginPendingAuthCleanup[pluginID]; len(pending) > 0 {
@@ -546,6 +762,7 @@ func (s *Service) clearPendingPluginModelCleanup(pluginID string, staticProvider
 func (s *Service) clearAllPendingPluginModelCleanup() {
 	s.pluginModelRefreshMu.Lock()
 	s.pluginPendingStaticSync = nil
+	s.pluginPendingPeerStaticSync = nil
 	s.pluginPendingAuthCleanup = nil
 	s.pluginModelRefreshMu.Unlock()
 }
