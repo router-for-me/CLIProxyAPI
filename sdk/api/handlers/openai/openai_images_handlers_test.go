@@ -818,6 +818,90 @@ func TestXAIImagesGenerationsMaps1080pSize(t *testing.T) {
 	}
 }
 
+func TestXAIImagesGenerationsMapsPixelSizeToClosestAspectRatio(t *testing.T) {
+	handler, executor := newXAIImagesRoutingTestHandler(t, false, "xai-pixel-size-image-auth", "", []string{xaiImages20Model})
+
+	for _, tc := range []struct {
+		fields string
+		aspect string
+	}{
+		{`"size":"1280x720"`, "16:9"},
+		{`"size":"720x1280"`, "9:16"},
+		{`"size":"2048x1152"`, "16:9"},
+		{`"size":"1024x768"`, "4:3"},
+		{`"size":"768x1024"`, "3:4"},
+		{`"size":"1200x800"`, "3:2"},
+		{`"size":"2400x1080"`, "20:9"},
+		{`"size":"512x512"`, "1:1"},
+		{`"size":"4:3"`, "4:3"},
+		{`"size":"1280x720","aspect_ratio":"4:3"`, "4:3"},
+		{`"size":"auto"`, "1:1"},
+		{`"size":"0x720"`, "1:1"},
+	} {
+		t.Run(tc.fields, func(t *testing.T) {
+			before := len(executor.Calls())
+			body := strings.NewReader(`{"model":"grok-imagine-image-2.0","prompt":"an image",` + tc.fields + `}`)
+			resp := performImagesEndpointRequest(t, imagesGenerationsPath, "application/json", body, handler.ImagesGenerations)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d: %s", resp.Code, http.StatusOK, resp.Body.String())
+			}
+			calls := executor.Calls()
+			if len(calls) != before+1 {
+				t.Fatalf("executor calls = %d, want %d", len(calls), before+1)
+			}
+			if got := calls[before].aspectRatio; got != tc.aspect {
+				t.Fatalf("upstream aspect_ratio = %q, want %q", got, tc.aspect)
+			}
+		})
+	}
+}
+
+func TestXAIImagesEditsMapsPixelSizeToClosestAspectRatio(t *testing.T) {
+	handler, executor := newXAIImagesRoutingTestHandler(t, false, "xai-pixel-size-edit-auth", "", []string{xaiImages20Model})
+
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	for name, value := range map[string]string{"model": xaiImages20Model, "prompt": "an edit", "size": "1280x720"} {
+		if errWrite := writer.WriteField(name, value); errWrite != nil {
+			t.Fatalf("write field %s: %v", name, errWrite)
+		}
+	}
+	part, errPart := writer.CreateFormFile("image", "image.png")
+	if errPart != nil {
+		t.Fatalf("create form file: %v", errPart)
+	}
+	if _, errWrite := part.Write([]byte("png-data")); errWrite != nil {
+		t.Fatalf("write form file: %v", errWrite)
+	}
+	if errClose := writer.Close(); errClose != nil {
+		t.Fatalf("close multipart writer: %v", errClose)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        io.Reader
+	}{
+		{"json", "application/json", strings.NewReader(`{"model":"grok-imagine-image-2.0","prompt":"an edit","size":"1280x720","image":{"image_url":"data:image/png;base64,aW1hZ2U="}}`)},
+		{"multipart", writer.FormDataContentType(), &form},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(executor.Calls())
+			resp := performImagesEndpointRequest(t, imagesEditsPath, tc.contentType, tc.body, handler.ImagesEdits)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d: %s", resp.Code, http.StatusOK, resp.Body.String())
+			}
+			calls := executor.Calls()
+			if len(calls) != before+1 {
+				t.Fatalf("executor calls = %d, want %d", len(calls), before+1)
+			}
+			if got := calls[before].aspectRatio; got != "16:9" {
+				t.Fatalf("upstream aspect_ratio = %q, want 16:9", got)
+			}
+		})
+	}
+}
+
 func TestXAIImagesRoutesWithPrefixedModelWhenForceModelPrefixEnabled(t *testing.T) {
 	handler, executor := newXAIImagesRoutingTestHandler(t, true, "xai-prefixed-auth", "xai", []string{
 		"xai/" + defaultXAIImagesModel,
