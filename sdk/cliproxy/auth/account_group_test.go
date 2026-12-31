@@ -8271,3 +8271,168 @@ func TestAccountGroupRecoveryFencePreservesTransientRateLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountGroupIndependentModelExpiryDoesNotAdvanceQuotaFence(t *testing.T) {
+	retryShort := 2 * time.Minute
+	retryLong := 5 * time.Minute
+
+	t.Run("model-level 503 expiry after expired copied quota does not fence peer 429", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-indep-expiry-model-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		seq1 := manager.NextExecutionSeq()
+		manager.MarkResult(ctx, Result{
+			AuthID:          pool.aPrimary,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq1,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryLong,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model quota"},
+		})
+
+		expiredQuota := time.Now().Add(-2 * time.Second)
+		manager.mu.Lock()
+		for _, id := range []string{pool.aPrimary, pool.aStandby} {
+			if st := existingModelState(manager.auths[id], modelKey); st != nil {
+				st.Quota.NextRecoverAt = expiredQuota
+				st.NextRetryAfter = expiredQuota
+			}
+		}
+		manager.mu.Unlock()
+
+		seq2 := manager.NextExecutionSeq()
+		seq3 := manager.NextExecutionSeq()
+		manager.MarkResult(ctx, Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: seq3,
+			Success:      false,
+			RetryAfter:   &retryShort,
+			Error:        &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "model 503"},
+		})
+
+		expired503 := time.Now().Add(-time.Second)
+		manager.mu.Lock()
+		if stB := existingModelState(manager.auths[pool.aStandby], modelKey); stB != nil {
+			stB.NextRetryAfter = expired503
+			stB.nonQuotaCooldownUntil = expired503
+			stB.nonCapacityCooldownUntil = expired503
+			stB.nonAuthNonQuotaCooldownUntil = expired503
+			stB.nonAuthNonCapacityCooldownUntil = expired503
+		}
+		manager.mu.Unlock()
+
+		seq4 := manager.NextExecutionSeq()
+		manager.MarkResult(ctx, Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: seq4,
+			Success:      true,
+		})
+
+		stB := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
+		if stB == nil || stB.quotaResetSeq != seq1 || stB.cooldownExpiredSeq != seq3 {
+			t.Fatalf("standby model watermarks after 503 expiry = %+v, want quotaResetSeq=%d cooldownExpiredSeq=%d", stB, seq1, seq3)
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          pool.aPrimary,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq2,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryLong,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "peer model quota after seq1"},
+		})
+		stA := existingModelState(mustAccountGroupAuth(t, manager, pool.aPrimary), modelKey)
+		stB = existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), modelKey)
+		if stA == nil || !stA.Quota.Exceeded || stB == nil || !stB.Quota.Exceeded {
+			t.Fatalf("genuine peer model 429 (seq2=%d) was fenced by sibling 503 expiry (seq3=%d): a=%+v b=%+v", seq2, seq3, stA, stB)
+		}
+	})
+
+	t.Run("auth-level 503 expiry after expired copied credential quota does not fence peer 429", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-indep-expiry-cred-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		seq1 := manager.NextExecutionSeq()
+		manager.MarkResult(ctx, Result{
+			AuthID:          pool.aPrimary,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq1,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryLong,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account quota"},
+		})
+
+		expiredQuota := time.Now().Add(-2 * time.Second)
+		manager.mu.Lock()
+		for _, id := range []string{pool.aPrimary, pool.aStandby} {
+			if a := manager.auths[id]; a != nil {
+				a.Quota.NextRecoverAt = expiredQuota
+				a.NextRetryAfter = expiredQuota
+			}
+		}
+		manager.mu.Unlock()
+
+		seq2 := manager.NextExecutionSeq()
+		seq3 := manager.NextExecutionSeq()
+		manager.MarkResult(ctx, Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			ExecutionSeq: seq3,
+			Success:      false,
+			RetryAfter:   &retryShort,
+			Error:        &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "auth 503"},
+		})
+
+		expired503 := time.Now().Add(-time.Second)
+		manager.mu.Lock()
+		if b := manager.auths[pool.aStandby]; b != nil {
+			b.NextRetryAfter = expired503
+			b.credentialRetryAfter = expired503
+			b.nonAuthCredentialRetryAfter = expired503
+			b.nonQuotaCooldownUntil = expired503
+		}
+		manager.mu.Unlock()
+
+		seq4 := manager.NextExecutionSeq()
+		manager.MarkResult(ctx, Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			ExecutionSeq: seq4,
+			Success:      true,
+		})
+
+		gotB := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if gotB.quotaResetSeq != seq1 || gotB.cooldownExpiredSeq != seq3 {
+			t.Fatalf("standby auth watermarks after 503 expiry = (quotaResetSeq=%d cooldownExpiredSeq=%d), want (%d, %d)", gotB.quotaResetSeq, gotB.cooldownExpiredSeq, seq1, seq3)
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          pool.aPrimary,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq2,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryLong,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "peer cred quota after seq1"},
+		})
+		gotA := mustAccountGroupAuth(t, manager, pool.aPrimary)
+		gotB = mustAccountGroupAuth(t, manager, pool.aStandby)
+		if !gotA.Quota.Exceeded || !gotB.Quota.Exceeded {
+			t.Fatalf("genuine peer credential 429 (seq2=%d) was fenced by sibling 503 expiry (seq3=%d): a=%+v b=%+v", seq2, seq3, gotA.Quota, gotB.Quota)
+		}
+	})
+}
