@@ -7664,3 +7664,241 @@ func TestAccountGroupQuotaReleaseRetainsExpiredIndependentNonQuotaFence(t *testi
 		}
 	})
 }
+
+func TestAccountGroupCredentialQuotaFeedbackChecksPeerModelRecoveryFence(t *testing.T) {
+	base := time.Date(2026, time.January, 10, 12, 0, 0, 0, time.UTC)
+	retryAfter := 5 * time.Minute
+
+	newPair := func(prefix string) (a, b *Auth) {
+		accountID := uuid.NewString()
+		orgID := uuid.NewString()
+		a = claudeLoginAuth(prefix+"-a-"+uuid.NewString(), accountID, base)
+		b = claudeLoginAuth(prefix+"-b-"+uuid.NewString(), accountID, base.Add(time.Minute))
+		a.Metadata["organization_uuid"] = orgID
+		b.Metadata["organization_uuid"] = orgID
+		return a, b
+	}
+
+	t.Run("manager delayed sweep", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-cred-peer-model-fence-sweep-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		a, b := newPair("cred-peer-model-sweep")
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		if _, errReg := manager.Register(WithSkipPersist(ctx), a); errReg != nil {
+			t.Fatalf("Register(a): %v", errReg)
+		}
+		if _, errReg := manager.Register(WithSkipPersist(ctx), b); errReg != nil {
+			t.Fatalf("Register(b): %v", errReg)
+		}
+
+		seq1 := manager.NextExecutionSeq()
+		manager.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq1,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryAfter,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model quota"},
+		})
+
+		seq2 := manager.NextExecutionSeq()
+		seq3 := manager.NextExecutionSeq()
+		manager.mu.Lock()
+		liveA := manager.auths[a.ID]
+		eff := applyCredentialResult(ctx, liveA, Result{
+			AuthID:       a.ID,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: seq3,
+			Success:      true,
+		}, modelKey, time.Now(), nil, CredentialResultPolicy{}, false, manager.currentExecutionSeq)
+		manager.releaseAccountGroupQuotaLocked(accountGroupKey(liveA), modelKey, false, seq3, seq3, time.Time{}, time.Time{}, time.Now())
+		aSnap := liveA.Clone()
+		manager.mu.Unlock()
+		if !eff.releasedModelQuota {
+			t.Fatalf("verify did not release model quota on a")
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq2,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "stale pre-verify cred 429"},
+		})
+		gotB := mustAccountGroupAuth(t, manager, b.ID)
+		gotA := mustAccountGroupAuth(t, manager, a.ID)
+		now := time.Now()
+		if hasActiveAuthQuotaCooldown(gotB, now) || hasActiveAuthQuotaCooldown(gotA, now) {
+			t.Fatalf("stale credential-scoped 429 for recovered model cooled account: a=%+v b=%+v", gotA.Quota, gotB.Quota)
+		}
+		if stB := existingModelState(gotB, modelKey); stB == nil || !stB.Quota.Exceeded || stB.quotaRecordedSeq != seq1 {
+			t.Fatalf("stale credential-scoped 429 mutated sibling b model state: got=%+v wantSeq=%d", stB, seq1)
+		}
+
+		manager.releaseAccountGroupSiblingModelQuota(ctx, aSnap, modelKey, model, seq3, time.Time{}, time.Time{})
+		if stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey); stB == nil || stB.Quota.Exceeded {
+			t.Fatalf("resumed model sibling sweep failed to clear b: %+v", stB)
+		}
+
+		seq4 := manager.NextExecutionSeq()
+		manager.MarkResult(ctx, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq4,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "post-verify cred 429"},
+		})
+		gotB = mustAccountGroupAuth(t, manager, b.ID)
+		gotA = mustAccountGroupAuth(t, manager, a.ID)
+		now = time.Now()
+		if !hasActiveAuthQuotaCooldown(gotB, now) || !hasActiveAuthQuotaCooldown(gotA, now) {
+			t.Fatalf("post-verify credential-scoped 429 did not cool both logins: a=%+v b=%+v", gotA.Quota, gotB.Quota)
+		}
+	})
+
+	t.Run("manager retained-only fence", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-cred-peer-model-fence-retained-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		otherModel := "claude-cred-peer-model-fence-other-" + uuid.NewString()
+		a, b := newPair("cred-peer-model-retained")
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		if _, errReg := manager.Register(WithSkipPersist(ctx), a); errReg != nil {
+			t.Fatalf("Register(a): %v", errReg)
+		}
+		if _, errReg := manager.Register(WithSkipPersist(ctx), b); errReg != nil {
+			t.Fatalf("Register(b): %v", errReg)
+		}
+
+		seq2 := manager.NextExecutionSeq()
+		seq3 := manager.NextExecutionSeq()
+		manager.mu.Lock()
+		manager.releaseAccountGroupQuotaLocked(accountGroupKey(a), modelKey, false, seq3, seq3, time.Time{}, time.Time{}, time.Now())
+		manager.mu.Unlock()
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    seq2,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "stale pre-verify cred 429"},
+		})
+		gotB := mustAccountGroupAuth(t, manager, b.ID)
+		gotA := mustAccountGroupAuth(t, manager, a.ID)
+		now := time.Now()
+		if hasActiveAuthQuotaCooldown(gotB, now) || hasActiveAuthQuotaCooldown(gotA, now) {
+			t.Fatalf("retained model fence did not reject stale credential-scoped 429: a=%+v b=%+v", gotA.Quota, gotB.Quota)
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           otherModel,
+			ExecutionSeq:    seq2,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "other model cred 429"},
+		})
+		gotB = mustAccountGroupAuth(t, manager, b.ID)
+		gotA = mustAccountGroupAuth(t, manager, a.ID)
+		now = time.Now()
+		if !hasActiveAuthQuotaCooldown(gotB, now) || !hasActiveAuthQuotaCooldown(gotA, now) {
+			t.Fatalf("unrelated model credential-scoped 429 was fenced by %s recovery: a=%+v b=%+v", modelKey, gotA.Quota, gotB.Quota)
+		}
+	})
+
+	t.Run("standalone ApplyCredentialResultToAccountGroup", func(t *testing.T) {
+		model := "claude-cred-peer-model-fence-standalone-" + uuid.NewString()
+		otherModel := "claude-cred-peer-model-fence-standalone-other-" + uuid.NewString()
+		t0 := base.Add(-10 * time.Second)
+		t1 := base
+		t2 := base.Add(10 * time.Second)
+		t3 := base.Add(20 * time.Second)
+		t4 := base.Add(30 * time.Second)
+
+		recoverModel := func(a *Auth) {
+			ApplyCredentialResultToAccountGroup(a, nil, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t0,
+				ObservedAt:      t0,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model quota"},
+			}, t0, CredentialResultPolicy{})
+			ApplyCredentialResultToAccountGroup(a, nil, Result{
+				AuthID:     a.ID,
+				Provider:   "claude",
+				Model:      model,
+				Success:    true,
+				StartedAt:  t2,
+				ObservedAt: t3,
+			}, t3, CredentialResultPolicy{})
+		}
+
+		a, b := newPair("cred-peer-model-standalone")
+		recoverModel(a)
+		_, staleChanged := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			StartedAt:       t1,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "stale cred 429"},
+		}, t4, CredentialResultPolicy{})
+		if len(staleChanged) != 0 || b.Quota.Exceeded || a.Quota.Exceeded {
+			t.Fatalf("stale credential-scoped 429 bypassed peer model fence: changed=%v a=%+v b=%+v", staleChanged, a.Quota, b.Quota)
+		}
+
+		_, freshChanged := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			StartedAt:       t4,
+			ObservedAt:      t4,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "post-verify cred 429"},
+		}, t4.Add(time.Second), CredentialResultPolicy{})
+		if len(freshChanged) != 1 || freshChanged[0] != a || !b.Quota.Exceeded || !a.Quota.Exceeded {
+			t.Fatalf("post-verify credential-scoped 429 did not cool both logins: changed=%v a=%+v b=%+v", freshChanged, a.Quota, b.Quota)
+		}
+
+		a2, b2 := newPair("cred-peer-model-standalone-other")
+		recoverModel(a2)
+		_, otherChanged := ApplyCredentialResultToAccountGroup(b2, []*Auth{a2}, Result{
+			AuthID:          b2.ID,
+			Provider:        "claude",
+			Model:           otherModel,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			StartedAt:       t1,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "other model cred 429"},
+		}, t4, CredentialResultPolicy{})
+		if len(otherChanged) != 1 || otherChanged[0] != a2 || !b2.Quota.Exceeded || !a2.Quota.Exceeded {
+			t.Fatalf("unrelated model credential-scoped 429 was fenced by model recovery: changed=%v a2=%+v b2=%+v", otherChanged, a2.Quota, b2.Quota)
+		}
+	})
+}

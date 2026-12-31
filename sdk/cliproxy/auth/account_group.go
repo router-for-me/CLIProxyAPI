@@ -732,6 +732,42 @@ func (m *Manager) ensureAccountGroupQuotaStateLocked(group string) *accountGroup
 	return gs
 }
 
+func accountGroupQuotaValuesFencedByValues(recordedSeq uint64, observedAt time.Time, resetSeq uint64, resetAt time.Time) bool {
+	if recordedSeq > 0 && resetSeq > 0 && recordedSeq <= resetSeq {
+		return true
+	}
+	return !observedAt.IsZero() && !resetAt.IsZero() && !observedAt.After(resetAt)
+}
+
+func accountGroupQuotaValuesFencedByPeerModel(peer *Auth, modelKey string, recordedSeq uint64, observedAt time.Time) bool {
+	if peer == nil || modelKey == "" {
+		return false
+	}
+	state := existingModelState(peer, modelKey)
+	if state == nil {
+		return false
+	}
+	resetSeq := state.quotaResetSeq
+	resetAt := laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)
+	if shadow := state.credentialQuotaShadow; shadow != nil {
+		if shadow.quotaResetSeq > resetSeq {
+			resetSeq = shadow.quotaResetSeq
+		}
+		resetAt = laterTime(resetAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
+	}
+	return accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, resetSeq, resetAt)
+}
+
+func accountGroupQuotaValuesFencedByPeer(peer *Auth, modelKey string, recordedSeq uint64, observedAt time.Time) bool {
+	if peer == nil {
+		return false
+	}
+	if accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, peer.quotaResetSeq, peer.QuotaResetAt) {
+		return true
+	}
+	return accountGroupQuotaValuesFencedByPeerModel(peer, modelKey, recordedSeq, observedAt)
+}
+
 func (m *Manager) accountGroupQuotaFencedLocked(group, modelKey string, credentialScope bool, recordedSeq uint64, observedAt time.Time) bool {
 	if m == nil || group == "" {
 		return false
@@ -740,16 +776,13 @@ func (m *Manager) accountGroupQuotaFencedLocked(group, modelKey string, credenti
 	if gs == nil {
 		return false
 	}
-	if (recordedSeq > 0 && gs.credential.resetSeq > 0 && recordedSeq <= gs.credential.resetSeq) ||
-		(!observedAt.IsZero() && !gs.credential.resetAt.IsZero() && !observedAt.After(gs.credential.resetAt)) {
+	if accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, gs.credential.resetSeq, gs.credential.resetAt) {
 		return true
 	}
-	if !credentialScope && modelKey != "" {
-		if entry := gs.models[modelKey]; entry != nil {
-			if (recordedSeq > 0 && entry.resetSeq > 0 && recordedSeq <= entry.resetSeq) ||
-				(!observedAt.IsZero() && !entry.resetAt.IsZero() && !observedAt.After(entry.resetAt)) {
-				return true
-			}
+	if modelKey != "" {
+		if entry := gs.models[modelKey]; entry != nil &&
+			accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, entry.resetSeq, entry.resetAt) {
+			return true
 		}
 	}
 	return false
@@ -1209,6 +1242,18 @@ func ApplyAccountGroupQuotaCooldown(reporter *Auth, peers []*Auth, model string,
 	if !ok {
 		return nil
 	}
+	if accountGroupQuotaValuesFencedByPeer(reporter, modelKey, recordedSeq, observedAt) {
+		return nil
+	}
+	for _, peer := range peers {
+		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+			continue
+		}
+		if accountGroupQuotaValuesFencedByPeer(peer, modelKey, recordedSeq, observedAt) {
+			return nil
+		}
+	}
 	var changed []*Auth
 	for _, peer := range peers {
 		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
@@ -1453,14 +1498,14 @@ func accountGroupQuotaResultFencedByValues(result Result, resetSeq uint64, reset
 	return false
 }
 
-func accountGroupQuotaResultFencedByPeer(peer *Auth, result Result, modelKey string, credentialScope bool) bool {
+func accountGroupQuotaResultFencedByPeer(peer *Auth, result Result, modelKey string) bool {
 	if peer == nil {
 		return false
 	}
 	if accountGroupQuotaResultFencedByValues(result, peer.quotaResetSeq, peer.QuotaResetAt) {
 		return true
 	}
-	if !credentialScope && modelKey != "" {
+	if modelKey != "" {
 		if state := existingModelState(peer, modelKey); state != nil {
 			resetSeq := state.quotaResetSeq
 			resetAt := laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)
@@ -1483,16 +1528,12 @@ func hasAccountGroupPeerQuotaResetFence(reporter *Auth, peers []*Auth, result Re
 	if group == "" || isAuthDisabled(reporter) || hasUnauthorizedAuthFailure(reporter) {
 		return false
 	}
-	credentialScope := result.CredentialScope
-	if !credentialScope && modelKey == "" {
-		credentialScope = true
-	}
 	for _, peer := range peers {
 		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
 			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
 			continue
 		}
-		if accountGroupQuotaResultFencedByPeer(peer, result, modelKey, credentialScope) {
+		if accountGroupQuotaResultFencedByPeer(peer, result, modelKey) {
 			return true
 		}
 	}
@@ -1507,15 +1548,11 @@ func (m *Manager) isAccountGroupQuotaFailureFencedLocked(auth *Auth, result Resu
 	if group == "" {
 		return false
 	}
-	credentialScope := result.CredentialScope
-	if !credentialScope && modelKey == "" {
-		credentialScope = true
-	}
 	if gs := m.accountGroupQuotas[group]; gs != nil {
 		if accountGroupQuotaResultFencedByValues(result, gs.credential.resetSeq, gs.credential.resetAt) {
 			return true
 		}
-		if !credentialScope && modelKey != "" {
+		if modelKey != "" {
 			if entry := gs.models[modelKey]; entry != nil &&
 				accountGroupQuotaResultFencedByValues(result, entry.resetSeq, entry.resetAt) {
 				return true
@@ -1527,7 +1564,7 @@ func (m *Manager) isAccountGroupQuotaFailureFencedLocked(auth *Auth, result Resu
 			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) || m.cooldownDisabledForAuth(peer) {
 			continue
 		}
-		if accountGroupQuotaResultFencedByPeer(peer, result, modelKey, credentialScope) {
+		if accountGroupQuotaResultFencedByPeer(peer, result, modelKey) {
 			return true
 		}
 	}
@@ -1636,10 +1673,7 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 			if !hasActiveAuthQuotaCooldown(liveReporter, now) {
 				return false
 			}
-			if recordedSeq > 0 && liveReporter.quotaResetSeq > 0 && recordedSeq <= liveReporter.quotaResetSeq {
-				return false
-			}
-			if !observedAt.IsZero() && !liveReporter.QuotaResetAt.IsZero() && !observedAt.After(liveReporter.QuotaResetAt) {
+			if accountGroupQuotaValuesFencedByPeer(liveReporter, modelKey, recordedSeq, observedAt) {
 				return false
 			}
 		} else {
@@ -1670,6 +1704,9 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 			effectiveSeq = seq
 		}
 		if credentialScope {
+			if modelKey != "" && accountGroupQuotaValuesFencedByPeerModel(sibling, modelKey, effectiveSeq, observedAt) {
+				return false
+			}
 			return applySiblingCredentialQuota(sibling, cooldown, lastErr, statusMessage, effectiveSeq, observedAt, now)
 		}
 		return applySiblingModelQuota(sibling, modelKey, cooldown, lastErr, statusMessage, effectiveSeq, observedAt, now)
