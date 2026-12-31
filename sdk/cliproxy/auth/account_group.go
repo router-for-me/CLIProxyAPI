@@ -1841,6 +1841,115 @@ func isAccountGroupQuotaFailure(result Result) bool {
 	return isQuotaCooldownResultError(result.Error)
 }
 
+func accountGroupQuotaBlocksSuccess(result Result, recordedSeq uint64, observedAt time.Time) bool {
+	if result.ExecutionSeq > 0 && recordedSeq > 0 && result.ExecutionSeq <= recordedSeq {
+		return true
+	}
+	if !observedAt.IsZero() {
+		if !result.StartedAt.IsZero() && !result.StartedAt.After(observedAt) {
+			return true
+		}
+		if !result.ObservedAt.IsZero() && !result.ObservedAt.After(observedAt) {
+			return true
+		}
+	}
+	return false
+}
+
+func syncAccountGroupQuotasForSuccess(target *Auth, peers []*Auth, groupState *accountGroupQuotaState, modelKey string, result Result, now time.Time, policy CredentialResultPolicy) (syncedCred, syncedModel, blockedCred, blockedModel bool) {
+	if target == nil || !result.Success || result.SkipQuotaObservation || now.IsZero() ||
+		policy.DisableCooling || isAuthDisabled(target) || hasUnauthorizedAuthFailure(target) {
+		return false, false, false, false
+	}
+	group := AccountGroupKey(target)
+	if group == "" {
+		return false, false, false, false
+	}
+	credResetSeq, credResetAt, modelResetSeq, modelResetAt := collectAccountGroupRecoveryFences(target, peers, groupState)
+	if target.quotaResetSeq > credResetSeq {
+		credResetSeq = target.quotaResetSeq
+	}
+	credResetAt = laterTime(credResetAt, target.QuotaResetAt)
+	applyCredCandidate := func(cooldown QuotaState, lastErr *Error, statusMessage string, recordedSeq uint64, observedAt time.Time) {
+		if !cooldown.Exceeded || !cooldown.NextRecoverAt.After(now) {
+			return
+		}
+		if accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, credResetSeq, credResetAt) {
+			return
+		}
+		if !accountGroupQuotaBlocksSuccess(result, recordedSeq, observedAt) {
+			return
+		}
+		blockedCred = true
+		if applySiblingCredentialQuota(target, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now) {
+			syncedCred = true
+		}
+	}
+	applyModelCandidate := func(cooldown QuotaState, lastErr *Error, statusMessage string, recordedSeq uint64, observedAt time.Time) {
+		if modelKey == "" || !cooldown.Exceeded || !cooldown.NextRecoverAt.After(now) {
+			return
+		}
+		if accountGroupQuotaValuesFencedByValues(recordedSeq, observedAt, modelResetSeq[modelKey], modelResetAt[modelKey]) ||
+			accountGroupQuotaValuesFencedByPeerModel(target, modelKey, recordedSeq, observedAt) {
+			return
+		}
+		if !accountGroupQuotaBlocksSuccess(result, recordedSeq, observedAt) {
+			return
+		}
+		blockedModel = true
+		if applySiblingModelQuota(target, modelKey, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now) {
+			syncedModel = true
+		}
+	}
+	if groupState != nil {
+		applyCredCandidate(groupState.credential.cooldown, groupState.credential.lastErr, groupState.credential.statusMessage, groupState.credential.recordedSeq, groupState.credential.observedAt)
+		if modelKey != "" {
+			if entry := groupState.models[modelKey]; entry != nil {
+				applyModelCandidate(entry.cooldown, entry.lastErr, entry.statusMessage, entry.recordedSeq, entry.observedAt)
+			}
+		}
+	}
+	for _, peer := range peers {
+		if peer == nil || peer == target || peer.ID == target.ID || AccountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+			continue
+		}
+		if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(peer, "", true, now); ok {
+			applyCredCandidate(cooldown, lastErr, statusMessage, recordedSeq, observedAt)
+		}
+		if modelKey != "" {
+			if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(peer, modelKey, false, now); ok {
+				applyModelCandidate(cooldown, lastErr, statusMessage, recordedSeq, observedAt)
+			}
+		}
+	}
+	if syncedCred || syncedModel {
+		target.UpdatedAt = now
+	}
+	return syncedCred, syncedModel, blockedCred, blockedModel
+}
+
+func (m *Manager) syncAccountGroupQuotasForSuccessLocked(target *Auth, modelKey string, result Result, now time.Time) (syncedCred, syncedModel, blocked bool) {
+	if m == nil || target == nil || !result.Success || result.SkipQuotaObservation ||
+		isAuthDisabled(target) || hasUnauthorizedAuthFailure(target) || m.cooldownDisabledForAuth(target) {
+		return false, false, false
+	}
+	group := accountGroupKey(target)
+	if group == "" {
+		return false, false, false
+	}
+	var peers []*Auth
+	for id, peer := range m.auths {
+		if id == target.ID || peer == nil || accountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) || m.cooldownDisabledForAuth(peer) {
+			continue
+		}
+		peers = append(peers, peer)
+	}
+	sc, sm, bc, bm := syncAccountGroupQuotasForSuccess(target, peers, m.accountGroupQuotas[group], modelKey, result, now, CredentialResultPolicy{})
+	return sc, sm, bc || bm
+}
+
 // ApplyCredentialResultToAccountGroup applies result to reporter using the standalone availability rules and propagates resulting quota cooldowns or verified quota releases to eligible peers in the same account group.
 func ApplyCredentialResultToAccountGroup(reporter *Auth, peers []*Auth, result Result, now time.Time, policy CredentialResultPolicy) (credentialScope bool, changedPeers []*Auth) {
 	if reporter == nil || now.IsZero() {
@@ -1854,6 +1963,15 @@ func ApplyCredentialResultToAccountGroup(reporter *Auth, peers []*Auth, result R
 	}
 	if !result.Success && !policy.DisableCooling && isAccountGroupQuotaFailure(scopedResult) &&
 		hasAccountGroupPeerQuotaResetFence(reporter, peers, scopedResult, modelKey) {
+		return scopedResult.CredentialScope, nil
+	}
+	var blockedByGroupQuota bool
+	if result.Success && !result.SkipQuotaObservation && !policy.DisableCooling &&
+		!isAuthDisabled(reporter) && !hasUnauthorizedAuthFailure(reporter) && AccountGroupKey(reporter) != "" {
+		_, _, blockedCred, blockedModel := syncAccountGroupQuotasForSuccess(reporter, peers, nil, modelKey, result, now, policy)
+		blockedByGroupQuota = blockedCred || blockedModel
+	}
+	if blockedByGroupQuota && result.ExecutionSeq == 0 && result.ObservedAt.IsZero() {
 		return scopedResult.CredentialScope, nil
 	}
 	effect := applyCredentialResult(context.Background(), reporter, result, modelKey, now, nil, policy, rejectsAccessToken(result), func() uint64 { return standaloneObservationSeq(result) })

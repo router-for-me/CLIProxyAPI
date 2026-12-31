@@ -11763,3 +11763,374 @@ func TestAccountGroupModelReleaseClearsDisabledModelQuota(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupVerifyChecksAcceptedPeerAndRetainedQuotas(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 12, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	policy := CredentialResultPolicy{}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scope", credentialScope: true},
+		{name: "model scope", credentialScope: false},
+	} {
+		t.Run("manager delayed sibling sweep/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-peer-verify-delay-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			accountA := uuid.NewString()
+			a := claudeLoginAuth("peer-ver-a-"+uuid.NewString(), accountA, base)
+			b := claudeLoginAuth("peer-ver-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+			c := claudeLoginAuth("peer-ver-c-"+uuid.NewString(), accountA, base.Add(2*time.Minute))
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a, b} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			seq1 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+
+			seq2 := manager.NextExecutionSeq()
+			seq3 := manager.NextExecutionSeq()
+
+			// Record a newer seq3 quota on B without propagating to A yet.
+			now := time.Now()
+			manager.mu.Lock()
+			liveB := manager.auths[b.ID]
+			applyCredentialResult(ctx, liveB, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq2,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, modelKey, now, nil, CredentialResultPolicy{}, false, func() uint64 { return seq3 })
+			if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(liveB, modelKey, tc.credentialScope, now); ok {
+				manager.recordAccountGroupQuotaLocked(accountGroupKey(liveB), modelKey, tc.credentialScope, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+			}
+			bSnap := liveB.Clone()
+			manager.mu.Unlock()
+
+			// Deliver A's seq3 verification; B's accepted seq3 quota must block clearing A.
+			manager.MarkResult(ctx, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      seq3,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: true,
+			})
+
+			gotA := mustAccountGroupAuth(t, manager, a.ID)
+			gotB := mustAccountGroupAuth(t, manager, b.ID)
+			if tc.credentialScope {
+				if !gotA.Quota.Exceeded || gotA.quotaRecordedSeq != seq3 || gotA.quotaResetSeq != 0 {
+					t.Fatalf("a cleared credential quota despite peer seq3 quota: quota=%+v rec=%d reset=%d", gotA.Quota, gotA.quotaRecordedSeq, gotA.quotaResetSeq)
+				}
+				if !gotB.Quota.Exceeded || gotB.quotaRecordedSeq != seq3 {
+					t.Fatalf("b lost seq3 credential quota: quota=%+v rec=%d", gotB.Quota, gotB.quotaRecordedSeq)
+				}
+			} else {
+				stA, stB := existingModelState(gotA, modelKey), existingModelState(gotB, modelKey)
+				if stA == nil || !stA.Quota.Exceeded || stA.quotaRecordedSeq != seq3 || stA.quotaResetSeq != 0 {
+					t.Fatalf("a cleared model quota despite peer seq3 quota: %+v", stA)
+				}
+				if stB == nil || !stB.Quota.Exceeded || stB.quotaRecordedSeq != seq3 {
+					t.Fatalf("b lost seq3 model quota: %+v", stB)
+				}
+			}
+
+			manager.coolAccountGroupSiblings(ctx, bSnap, modelKey, "", tc.credentialScope)
+			if _, errReg := manager.Register(WithSkipPersist(ctx), c); errReg != nil {
+				t.Fatalf("Register(c): %v", errReg)
+			}
+			gotC := mustAccountGroupAuth(t, manager, c.ID)
+			if tc.credentialScope {
+				if !gotC.Quota.Exceeded || gotC.quotaResetSeq != 0 {
+					t.Fatalf("c did not inherit seq3 credential quota without reset fence: quota=%+v reset=%d", gotC.Quota, gotC.quotaResetSeq)
+				}
+			} else if stC := existingModelState(gotC, modelKey); stC == nil || !stC.Quota.Exceeded || stC.quotaResetSeq != 0 {
+				t.Fatalf("c did not inherit seq3 model quota without reset fence: %+v", stC)
+			}
+
+			seq4 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      seq4,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: true,
+			})
+			for label, id := range map[string]string{"a": a.ID, "b": b.ID, "c": c.ID} {
+				got := mustAccountGroupAuth(t, manager, id)
+				if tc.credentialScope {
+					if got.Quota.Exceeded {
+						t.Fatalf("seq4 verify did not clear credential quota on %s: %+v", label, got.Quota)
+					}
+				} else if st := existingModelState(got, modelKey); st != nil && st.Quota.Exceeded {
+					t.Fatalf("seq4 verify did not clear model quota on %s: %+v", label, st)
+				}
+			}
+		})
+
+		t.Run("manager retained group quota after peer removal/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-peer-verify-ret-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			accountA := uuid.NewString()
+			a := claudeLoginAuth("peer-ret-a-"+uuid.NewString(), accountA, base)
+			b := claudeLoginAuth("peer-ret-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a, b} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			seq1 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+			seq2 := manager.NextExecutionSeq()
+			seq3 := manager.NextExecutionSeq()
+
+			now := time.Now()
+			manager.mu.Lock()
+			liveB := manager.auths[b.ID]
+			applyCredentialResult(ctx, liveB, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    seq2,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, modelKey, now, nil, CredentialResultPolicy{}, false, func() uint64 { return seq3 })
+			if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(liveB, modelKey, tc.credentialScope, now); ok {
+				manager.recordAccountGroupQuotaLocked(accountGroupKey(liveB), modelKey, tc.credentialScope, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+			}
+			manager.mu.Unlock()
+
+			if !manager.RemoveIf(ctx, b.ID, nil) {
+				t.Fatalf("RemoveIf(%s) returned false", b.ID)
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      seq3,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: true,
+			})
+			gotA := mustAccountGroupAuth(t, manager, a.ID)
+			if tc.credentialScope {
+				if !gotA.Quota.Exceeded || gotA.quotaRecordedSeq != seq3 || gotA.quotaResetSeq != 0 {
+					t.Fatalf("a cleared credential quota despite retained seq3 quota: quota=%+v rec=%d reset=%d", gotA.Quota, gotA.quotaRecordedSeq, gotA.quotaResetSeq)
+				}
+			} else if stA := existingModelState(gotA, modelKey); stA == nil || !stA.Quota.Exceeded || stA.quotaRecordedSeq != seq3 || stA.quotaResetSeq != 0 {
+				t.Fatalf("a cleared model quota despite retained seq3 quota: %+v", stA)
+			}
+
+			seq4 := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      seq4,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: true,
+			})
+			gotA = mustAccountGroupAuth(t, manager, a.ID)
+			if tc.credentialScope {
+				if gotA.Quota.Exceeded {
+					t.Fatalf("seq4 verify did not clear retained credential quota on a: %+v", gotA.Quota)
+				}
+			} else if stA := existingModelState(gotA, modelKey); stA != nil && stA.Quota.Exceeded {
+				t.Fatalf("seq4 verify did not clear retained model quota on a: %+v", stA)
+			}
+		})
+
+		t.Run("standalone sequence-only/"+tc.name, func(t *testing.T) {
+			accountA := uuid.NewString()
+			model := "claude-peer-verify-sa-seq-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			a := claudeLoginAuth("peer-sa-seq-a-"+uuid.NewString(), accountA, base)
+			b := claudeLoginAuth("peer-sa-seq-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    1,
+				ObservedSeq:     1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, base, policy)
+			ApplyCredentialResult(b, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    2,
+				ObservedSeq:     3,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, base.Add(time.Second), policy)
+
+			_, changed := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      3,
+				ObservedSeq:       3,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: true,
+			}, base.Add(2*time.Second), policy)
+			if len(changed) != 0 {
+				t.Fatalf("seq3 verify unexpectedly changed peers: %v", changed)
+			}
+			if tc.credentialScope {
+				if !a.Quota.Exceeded || !b.Quota.Exceeded || a.quotaResetSeq != 0 {
+					t.Fatalf("seq3 verify cleared seq3 credential quota: a=(quota:%+v reset:%d) b=%+v", a.Quota, a.quotaResetSeq, b.Quota)
+				}
+			} else if stA, stB := existingModelState(a, modelKey), existingModelState(b, modelKey); !stA.Quota.Exceeded || !stB.Quota.Exceeded || stA.quotaResetSeq != 0 {
+				t.Fatalf("seq3 verify cleared seq3 model quota: a=%+v b=%+v", stA, stB)
+			}
+
+			_, changed = ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      4,
+				ObservedSeq:       4,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: true,
+			}, base.Add(3*time.Second), policy)
+			if len(changed) != 1 || changed[0] != b {
+				t.Fatalf("seq4 verify changed = %v, want [b]", changed)
+			}
+			if tc.credentialScope {
+				if a.Quota.Exceeded || b.Quota.Exceeded {
+					t.Fatalf("seq4 verify did not clear credential quotas: a=%+v b=%+v", a.Quota, b.Quota)
+				}
+			} else if existingModelState(a, modelKey).Quota.Exceeded || existingModelState(b, modelKey).Quota.Exceeded {
+				t.Fatalf("seq4 verify did not clear model quotas: a=%+v b=%+v", existingModelState(a, modelKey), existingModelState(b, modelKey))
+			}
+		})
+
+		t.Run("standalone timestamped/"+tc.name, func(t *testing.T) {
+			t1 := base
+			t2 := base.Add(time.Minute)
+			t3 := base.Add(2 * time.Minute)
+			t4 := base.Add(3 * time.Minute)
+			t5 := base.Add(4 * time.Minute)
+			accountA := uuid.NewString()
+			model := "claude-peer-verify-sa-ts-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			a := claudeLoginAuth("peer-sa-ts-a-"+uuid.NewString(), accountA, t1)
+			b := claudeLoginAuth("peer-sa-ts-b-"+uuid.NewString(), accountA, t2)
+
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				StartedAt:       t1,
+				ObservedAt:      t1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, t1, policy)
+			ApplyCredentialResult(b, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				StartedAt:       t2,
+				ObservedAt:      t3,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}, t3, policy)
+
+			// StartedAt t2 <= peer ObservedAt t3 must keep both cooled even with ObservedAt t4 or zero ObservedAt.
+			for _, obs := range []time.Time{t4, {}} {
+				ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+					AuthID:            a.ID,
+					Provider:          "claude",
+					Model:             model,
+					StartedAt:         t2,
+					ObservedAt:        obs,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: true,
+				}, t4, policy)
+				if tc.credentialScope {
+					if !a.Quota.Exceeded || !b.Quota.Exceeded || !a.QuotaResetAt.IsZero() {
+						t.Fatalf("timestamped verify (obs=%v) cleared credential quota: a=(quota:%+v reset:%v) b=%+v", obs, a.Quota, a.QuotaResetAt, b.Quota)
+					}
+				} else if stA, stB := existingModelState(a, modelKey), existingModelState(b, modelKey); !stA.Quota.Exceeded || !stB.Quota.Exceeded || !stA.QuotaResetAt.IsZero() {
+					t.Fatalf("timestamped verify (obs=%v) cleared model quota: a=%+v b=%+v", obs, stA, stB)
+				}
+			}
+
+			_, changed := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				StartedAt:         t4,
+				ObservedAt:        t5,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: true,
+			}, t5, policy)
+			if len(changed) != 1 || changed[0] != b {
+				t.Fatalf("post-quota timestamped verify changed = %v, want [b]", changed)
+			}
+			if tc.credentialScope {
+				if a.Quota.Exceeded || b.Quota.Exceeded {
+					t.Fatalf("post-quota verify did not clear credential quotas: a=%+v b=%+v", a.Quota, b.Quota)
+				}
+			} else if existingModelState(a, modelKey).Quota.Exceeded || existingModelState(b, modelKey).Quota.Exceeded {
+				t.Fatalf("post-quota verify did not clear model quotas: a=%+v b=%+v", existingModelState(a, modelKey), existingModelState(b, modelKey))
+			}
+		})
+	}
+}

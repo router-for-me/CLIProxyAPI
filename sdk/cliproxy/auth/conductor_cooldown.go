@@ -2478,6 +2478,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	appliedVerification := false
 	adoptedCredentials := false
 	wasTOSSkippedBefore := false
+	syncedGroupCredQuota := false
+	syncedGroupModelQuota := false
+	staleSynced := false
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
 	rejectsToken := rejectsAccessToken(result)
@@ -2540,8 +2543,19 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			m.publishErrorEvent(result, nil)
 			return false
 		}
-		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
-		if effect.stale {
+		var blockedByGroupQuota bool
+		if result.Success && !result.SkipQuotaObservation && !policy.DisableCooling &&
+			!isAuthDisabled(auth) && !hasUnauthorizedAuthFailure(auth) && accountGroupKey(auth) != "" {
+			syncedGroupCredQuota, syncedGroupModelQuota, blockedByGroupQuota = m.syncAccountGroupQuotasForSuccessLocked(auth, modelKey, result, now)
+		}
+		var effect credentialResultEffect
+		if blockedByGroupQuota && result.ExecutionSeq == 0 && result.ObservedAt.IsZero() {
+			effect = credentialResultEffect{stale: true, retainedCooldown: true}
+		} else {
+			effect = applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
+		}
+		staleSynced = effect.stale && (syncedGroupCredQuota || syncedGroupModelQuota)
+		if effect.stale && !staleSynced {
 			m.mu.Unlock()
 			releaseMutation()
 			if !result.stateOnly {
@@ -2550,52 +2564,56 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			m.publishErrorEvent(result, nil)
 			return false
 		}
-		if !result.stateOnly {
-			auth.recordRecentRequest(now, result.Success)
-			if result.Success {
-				auth.Success++
-			} else {
-				auth.Failed++
-			}
-		}
-		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
-		releasedCredentialQuota, releasedModelQuota, appliedVerification = effect.releasedCredentialQuota, effect.releasedModelQuota, effect.appliedVerification
-		recheckRefresh = effect.recheckRefresh
-		result.CredentialScope = effect.credentialScope
-		if result.Success && !result.SkipQuotaObservation && !effect.retainedCooldown &&
-			!isAuthDisabled(auth) && !hasUnauthorizedAuthFailure(auth) && !policy.DisableCooling && accountGroupKey(auth) != "" {
-			recoverySeq := result.ExecutionSeq
-			if recoverySeq == 0 {
-				recoverySeq = m.currentExecutionSeq()
-			}
-			if !releasedCredentialQuota && !hasActiveAuthQuotaCooldown(auth, now) &&
-				m.hasReleasableAccountGroupPeerCredentialQuotaLocked(auth, result, modelKey, now) {
-				stampAccountGroupCredentialRecoveryFence(auth, recoverySeq, result.ObservedAt, result.StartedAt)
-				releasedCredentialQuota = true
-			}
-			if modelKey != "" && !releasedModelQuota && !hasActiveAuthQuotaCooldown(auth, now) {
-				existing := existingModelState(auth, modelKey)
-				if (existing == nil || existing.Status != StatusDisabled) && !modelStateHasActiveModelQuota(existing, now) &&
-					m.hasReleasableAccountGroupPeerModelQuotaLocked(auth, modelKey, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now) {
-					stampAccountGroupModelRecoveryFence(auth, modelKey, recoverySeq, result.ObservedAt, result.StartedAt, now)
-					releasedModelQuota = true
+		if staleSynced {
+			auth.Generation++
+		} else {
+			if !result.stateOnly {
+				auth.recordRecentRequest(now, result.Success)
+				if result.Success {
+					auth.Success++
+				} else {
+					auth.Failed++
 				}
 			}
-			if releasedCredentialQuota {
-				m.releaseAccountGroupQuotaLocked(accountGroupKey(auth), "", true, result.ExecutionSeq, recoverySeq, result.ObservedAt, result.StartedAt, now)
+			scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
+			releasedCredentialQuota, releasedModelQuota, appliedVerification = effect.releasedCredentialQuota, effect.releasedModelQuota, effect.appliedVerification
+			recheckRefresh = effect.recheckRefresh
+			result.CredentialScope = effect.credentialScope
+			if result.Success && !result.SkipQuotaObservation && !effect.retainedCooldown &&
+				!isAuthDisabled(auth) && !hasUnauthorizedAuthFailure(auth) && !policy.DisableCooling && accountGroupKey(auth) != "" {
+				recoverySeq := result.ExecutionSeq
+				if recoverySeq == 0 {
+					recoverySeq = m.currentExecutionSeq()
+				}
+				if !releasedCredentialQuota && !hasActiveAuthQuotaCooldown(auth, now) &&
+					m.hasReleasableAccountGroupPeerCredentialQuotaLocked(auth, result, modelKey, now) {
+					stampAccountGroupCredentialRecoveryFence(auth, recoverySeq, result.ObservedAt, result.StartedAt)
+					releasedCredentialQuota = true
+				}
+				if modelKey != "" && !releasedModelQuota && !hasActiveAuthQuotaCooldown(auth, now) {
+					existing := existingModelState(auth, modelKey)
+					if (existing == nil || existing.Status != StatusDisabled) && !modelStateHasActiveModelQuota(existing, now) &&
+						m.hasReleasableAccountGroupPeerModelQuotaLocked(auth, modelKey, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now) {
+						stampAccountGroupModelRecoveryFence(auth, modelKey, recoverySeq, result.ObservedAt, result.StartedAt, now)
+						releasedModelQuota = true
+					}
+				}
+				if releasedCredentialQuota {
+					m.releaseAccountGroupQuotaLocked(accountGroupKey(auth), "", true, result.ExecutionSeq, recoverySeq, result.ObservedAt, result.StartedAt, now)
+				}
+				if releasedModelQuota && modelKey != "" {
+					m.releaseAccountGroupQuotaLocked(accountGroupKey(auth), modelKey, false, result.ExecutionSeq, recoverySeq, result.ObservedAt, result.StartedAt, now)
+				}
 			}
-			if releasedModelQuota && modelKey != "" {
-				m.releaseAccountGroupQuotaLocked(accountGroupKey(auth), modelKey, false, result.ExecutionSeq, recoverySeq, result.ObservedAt, result.StartedAt, now)
+			if !result.Success && isQuotaCooldownResultError(result.Error) && !policy.DisableCooling &&
+				!isAuthDisabled(auth) && !hasUnauthorizedAuthFailure(auth) && accountGroupKey(auth) != "" {
+				if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(auth, modelKey, result.CredentialScope, now); ok {
+					m.recordAccountGroupQuotaLocked(accountGroupKey(auth), modelKey, result.CredentialScope, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+				}
 			}
-		}
-		if !result.Success && isQuotaCooldownResultError(result.Error) && !policy.DisableCooling &&
-			!isAuthDisabled(auth) && !hasUnauthorizedAuthFailure(auth) && accountGroupKey(auth) != "" {
-			if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(auth, modelKey, result.CredentialScope, now); ok {
-				m.recordAccountGroupQuotaLocked(accountGroupKey(auth), modelKey, result.CredentialScope, cooldown, lastErr, statusMessage, recordedSeq, observedAt, now)
+			if terminalAntigravityGrant {
+				m.notifyAuthChangeLocked(auth.ID)
 			}
-		}
-		if terminalAntigravityGrant {
-			m.notifyAuthChangeLocked(auth.ID)
 		}
 		adopted, adoptedCooldown, _ := m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
 		if adopted {
@@ -2612,11 +2630,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 	m.mu.Unlock()
 	releaseMutation()
-	if authSnapshot != nil && !result.stateOnly && result.Success {
+	if authSnapshot != nil && !result.stateOnly && result.Success && !staleSynced {
 		recordRemoteUpstreamSuccess(ctx, authSnapshot, result.Provider, result.startedAt, now)
 	}
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant || adoptedCredentials
+		credentialScopedResult := result.CredentialScope || syncedGroupCredQuota || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant || adoptedCredentials
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)
