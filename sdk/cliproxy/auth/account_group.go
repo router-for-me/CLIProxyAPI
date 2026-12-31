@@ -1710,27 +1710,57 @@ func (m *Manager) reconcileAccountGroupCooldownsWithConfigLocked(cfg *internalco
 	return changed
 }
 
-// ReconcileAccountGroupQuotaCooldowns reconciles active credential-wide and model-scoped quota cooldowns in both directions between member and same-group peers without requiring a Manager.
+// ReconcileAccountGroupQuotaCooldowns reconciles recovery fences and active credential-wide and model-scoped quota cooldowns across member and eligible same-group peers without requiring a Manager.
 func ReconcileAccountGroupQuotaCooldowns(member *Auth, peers []*Auth, now time.Time, policy CredentialResultPolicy) (memberChanged bool, changedPeers []*Auth) {
+	if member == nil || now.IsZero() || policy.DisableCooling {
+		return false, nil
+	}
+	group := AccountGroupKey(member)
+	if group == "" {
+		return false, nil
+	}
 	memberChanged = InheritAccountGroupQuotaCooldowns(member, peers, now, policy)
-	if member == nil || now.IsZero() || policy.DisableCooling || isAuthDisabled(member) ||
-		hasUnauthorizedAuthFailure(member) || AccountGroupKey(member) == "" {
-		return memberChanged, nil
+	allMembers := make([]*Auth, 0, len(peers)+1)
+	allMembers = append(allMembers, member)
+	for _, peer := range peers {
+		if peer == nil || peer == member || peer.ID == member.ID || AccountGroupKey(peer) != group {
+			continue
+		}
+		allMembers = append(allMembers, peer)
 	}
 	seen := make(map[*Auth]struct{})
-	appendUnique := func(updated []*Auth) {
-		for _, peer := range updated {
-			if peer == nil {
-				continue
-			}
-			if _, ok := seen[peer]; ok {
-				continue
-			}
-			seen[peer] = struct{}{}
-			changedPeers = append(changedPeers, peer)
+	appendUnique := func(peer *Auth) {
+		if peer == nil {
+			return
+		}
+		if _, ok := seen[peer]; ok {
+			return
+		}
+		seen[peer] = struct{}{}
+		changedPeers = append(changedPeers, peer)
+	}
+	processedPeers := make(map[*Auth]struct{}, len(peers))
+	for _, peer := range peers {
+		if peer == nil || peer == member || peer.ID == member.ID || AccountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+			continue
+		}
+		if _, dup := processedPeers[peer]; dup {
+			continue
+		}
+		processedPeers[peer] = struct{}{}
+		fences := collectAccountGroupRecoveryFences(peer, allMembers, nil)
+		if applyAccountGroupRecoveryFences(peer, fences, now) {
+			peer.UpdatedAt = now
+			appendUnique(peer)
 		}
 	}
-	appendUnique(ApplyAccountGroupQuotaCooldown(member, peers, "", true, now, policy))
+	if isAuthDisabled(member) || hasUnauthorizedAuthFailure(member) {
+		return memberChanged, changedPeers
+	}
+	for _, peer := range ApplyAccountGroupQuotaCooldown(member, peers, "", true, now, policy) {
+		appendUnique(peer)
+	}
 	if len(member.ModelStates) > 0 {
 		modelKeys := make([]string, 0, len(member.ModelStates))
 		for modelKey := range member.ModelStates {
@@ -1740,7 +1770,9 @@ func ReconcileAccountGroupQuotaCooldowns(member *Auth, peers []*Auth, now time.T
 		}
 		sort.Strings(modelKeys)
 		for _, modelKey := range modelKeys {
-			appendUnique(ApplyAccountGroupQuotaCooldown(member, peers, modelKey, false, now, policy))
+			for _, peer := range ApplyAccountGroupQuotaCooldown(member, peers, modelKey, false, now, policy) {
+				appendUnique(peer)
+			}
 		}
 	}
 	return memberChanged, changedPeers
