@@ -1420,43 +1420,142 @@ func quotaStrictlyOlderThanRelease(quotaSeq uint64, quotaObs time.Time, releaseS
 	return !observedAt.IsZero() || !startedAt.IsZero()
 }
 
-func (m *Manager) accountGroupQuotaSupersedesReleaseLocked(group string, reporter *Auth, modelKey string, credentialScope bool, releaseSeq uint64, observedAt, startedAt, now time.Time) bool {
-	if m == nil || group == "" {
+func peerQuotaProvesNewerThanRelease(quotaSeq uint64, quotaObs time.Time, releaseSeq uint64, observedAt, startedAt time.Time, strictAfter bool) bool {
+	if quotaSeq == 0 && quotaObs.IsZero() {
+		return false
+	}
+	if strictAfter {
+		if releaseSeq > 0 && quotaSeq > 0 && quotaSeq > releaseSeq {
+			return true
+		}
+		if !observedAt.IsZero() && !quotaObs.IsZero() && quotaObs.After(observedAt) {
+			return true
+		}
+		if !startedAt.IsZero() && !quotaObs.IsZero() && quotaObs.After(startedAt) {
+			return true
+		}
+		return false
+	}
+	return !quotaStrictlyOlderThanRelease(quotaSeq, quotaObs, releaseSeq, observedAt, startedAt)
+}
+
+func accountGroupReleaseWatermarks(reporter *Auth, modelKey string, credentialScope bool, executionSeq uint64, observedAt time.Time) (uint64, time.Time) {
+	releaseSeq := executionSeq
+	releaseObservedAt := observedAt
+	if reporter == nil {
+		return releaseSeq, releaseObservedAt
+	}
+	if credentialScope || modelKey == "" {
+		if releaseSeq == 0 {
+			releaseSeq = reporter.quotaResetSeq
+		}
+		if releaseObservedAt.IsZero() && executionSeq == 0 {
+			releaseObservedAt = reporter.QuotaResetAt
+		}
+		return releaseSeq, releaseObservedAt
+	}
+	if reporterState := existingModelState(reporter, modelKey); reporterState != nil {
+		if releaseSeq == 0 {
+			if reporterState.quotaResetSeq > 0 {
+				releaseSeq = reporterState.quotaResetSeq
+			} else if reporterState.credentialQuotaShadow != nil && reporterState.credentialQuotaShadow.quotaResetSeq > 0 {
+				releaseSeq = reporterState.credentialQuotaShadow.quotaResetSeq
+			}
+		}
+		if releaseObservedAt.IsZero() && executionSeq == 0 {
+			releaseObservedAt = laterTime(reporterState.QuotaResetAt, reporterState.QuotaResetFenceAt)
+			if shadow := reporterState.credentialQuotaShadow; shadow != nil {
+				releaseObservedAt = laterTime(releaseObservedAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
+			}
+		}
+	}
+	return releaseSeq, releaseObservedAt
+}
+
+func accountGroupQuotaSupersedesRelease(group string, reporter *Auth, peers []*Auth, groupState *accountGroupQuotaState, modelKey string, credentialScope bool, releaseSeq uint64, observedAt, startedAt, now time.Time, strictAfter bool) bool {
+	if group == "" {
 		return false
 	}
 	if !credentialScope && modelKey == "" {
 		credentialScope = true
 	}
-	if gs := m.accountGroupQuotas[group]; gs != nil {
+	if !credentialScope {
+		modelKey = canonicalModelKey(modelKey)
+		if modelKey == "" {
+			credentialScope = true
+		}
+	}
+	allMembers := make([]*Auth, 0, len(peers)+1)
+	seenMembers := make(map[*Auth]struct{}, len(peers)+1)
+	addMember := func(member *Auth) {
+		if member == nil || AccountGroupKey(member) != group {
+			return
+		}
+		if _, seen := seenMembers[member]; seen {
+			return
+		}
+		seenMembers[member] = struct{}{}
+		allMembers = append(allMembers, member)
+	}
+	addMember(reporter)
+	for _, peer := range peers {
+		addMember(peer)
+	}
+	groupFences := collectAccountGroupRecoveryFencesForGroup(group, "", allMembers, groupState)
+	if groupState != nil {
 		var entry *accountGroupQuotaEntry
 		if credentialScope {
-			entry = &gs.credential
+			entry = &groupState.credential
 		} else {
-			entry = gs.models[modelKey]
+			entry = groupState.models[modelKey]
 		}
 		if entry != nil && entry.cooldown.Exceeded && entry.cooldown.NextRecoverAt.After(now) &&
-			!m.accountGroupQuotaFencedLocked(group, modelKey, credentialScope, entry.recordedSeq, entry.observedAt) &&
+			!accountGroupQuotaFencedByRecoveryFences(groupFences, modelKey, credentialScope, entry.recordedSeq, entry.observedAt) &&
 			!quotaStrictlyOlderThanRelease(entry.recordedSeq, entry.observedAt, releaseSeq, observedAt, startedAt) {
 			return true
 		}
 	}
-	if reporter != nil {
-		liveReporter := m.auths[reporter.ID]
-		if liveReporter != nil &&
-			accountGroupKey(liveReporter) == group &&
-			!isAuthDisabled(liveReporter) &&
-			!m.cooldownDisabledForAuth(liveReporter) &&
-			!hasUnauthorizedAuthFailure(liveReporter) &&
-			(credentialScope || !isModelStateDisabled(liveReporter, modelKey)) {
-			if _, _, _, liveSeq, liveObs, okLive := extractReporterQuotaCooldown(liveReporter, modelKey, credentialScope, now); okLive &&
-				!m.accountGroupQuotaFencedLocked(group, modelKey, credentialScope, liveSeq, liveObs) &&
-				!accountGroupQuotaValuesFencedByPeerForScope(liveReporter, modelKey, credentialScope, liveSeq, liveObs) &&
-				!quotaStrictlyOlderThanRelease(liveSeq, liveObs, releaseSeq, observedAt, startedAt) {
-				return true
-			}
+	for _, member := range allMembers {
+		if isAuthDisabled(member) ||
+			hasUnauthorizedAuthFailure(member) ||
+			(!credentialScope && isModelStateDisabled(member, modelKey)) {
+			continue
 		}
+		_, _, _, memberSeq, memberObs, ok := extractReporterQuotaCooldown(member, modelKey, credentialScope, now)
+		if !ok ||
+			accountGroupQuotaValuesFencedByPeerForScope(member, modelKey, credentialScope, memberSeq, memberObs) ||
+			!peerQuotaProvesNewerThanRelease(memberSeq, memberObs, releaseSeq, observedAt, startedAt, strictAfter) {
+			continue
+		}
+		if credentialScope {
+			if peerCredentialQuotaFencedByGroup(member, groupFences, memberSeq, memberObs, now) {
+				continue
+			}
+		} else if peerModelQuotaFencedByGroup(member, modelKey, groupFences, memberSeq, memberObs, now) {
+			continue
+		}
+		return true
 	}
 	return false
+}
+
+func (m *Manager) accountGroupQuotaSupersedesReleaseLocked(group string, reporter *Auth, modelKey string, credentialScope bool, releaseSeq uint64, observedAt, startedAt, now time.Time, strictAfter bool) bool {
+	if m == nil || group == "" {
+		return false
+	}
+	var liveReporter *Auth
+	var peers []*Auth
+	for id, auth := range m.auths {
+		if auth == nil || accountGroupKey(auth) != group || m.cooldownDisabledForAuth(auth) {
+			continue
+		}
+		if reporter != nil && id == reporter.ID {
+			liveReporter = auth
+			continue
+		}
+		peers = append(peers, auth)
+	}
+	return accountGroupQuotaSupersedesRelease(group, liveReporter, peers, m.accountGroupQuotas[group], modelKey, credentialScope, releaseSeq, observedAt, startedAt, now, strictAfter)
 }
 
 func (m *Manager) recordAccountGroupQuotaLocked(group, modelKey string, credentialScope bool, cooldown QuotaState, lastErr *Error, statusMessage string, recordedSeq uint64, observedAt, now time.Time) {
@@ -2148,6 +2247,10 @@ func ApplyAccountGroupQuotaRelease(reporter *Auth, peers []*Auth, model string, 
 	if !credentialScope && modelKey == "" {
 		return nil
 	}
+	releaseSeq, releaseObservedAt := accountGroupReleaseWatermarks(reporter, modelKey, credentialScope, executionSeq, observedAt)
+	if accountGroupQuotaSupersedesRelease(group, reporter, peers, nil, modelKey, credentialScope, releaseSeq, releaseObservedAt, startedAt, now, false) {
+		return nil
+	}
 	var changed []*Auth
 	for _, peer := range peers {
 		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
@@ -2725,16 +2828,9 @@ func (m *Manager) releaseAccountGroupSiblingQuota(ctx context.Context, reporter 
 	}
 	now := time.Now()
 	group := accountGroupKey(reporter)
-	releaseSeq := executionSeq
-	if releaseSeq == 0 {
-		releaseSeq = reporter.quotaResetSeq
-	}
-	releaseObservedAt := observedAt
-	if releaseObservedAt.IsZero() && executionSeq == 0 {
-		releaseObservedAt = reporter.QuotaResetAt
-	}
+	releaseSeq, releaseObservedAt := accountGroupReleaseWatermarks(reporter, "", true, executionSeq, observedAt)
 	m.updateAccountGroupSiblings(ctx, reporter, now, nil, true, func(sibling *Auth, seq uint64) bool {
-		if m.accountGroupQuotaSupersedesReleaseLocked(group, reporter, "", true, releaseSeq, releaseObservedAt, startedAt, now) {
+		if m.accountGroupQuotaSupersedesReleaseLocked(group, reporter, "", true, releaseSeq, releaseObservedAt, startedAt, now, false) {
 			return false
 		}
 		return releaseSiblingCredentialQuota(sibling, reporter, executionSeq, seq, observedAt, startedAt, now)
@@ -2750,29 +2846,13 @@ func (m *Manager) releaseAccountGroupSiblingModelQuota(ctx context.Context, repo
 	}
 	now := time.Now()
 	group := accountGroupKey(reporter)
-	releaseSeq := executionSeq
-	releaseObservedAt := observedAt
-	if reporterState := existingModelState(reporter, modelKey); reporterState != nil {
-		if releaseSeq == 0 {
-			if reporterState.quotaResetSeq > 0 {
-				releaseSeq = reporterState.quotaResetSeq
-			} else if reporterState.credentialQuotaShadow != nil && reporterState.credentialQuotaShadow.quotaResetSeq > 0 {
-				releaseSeq = reporterState.credentialQuotaShadow.quotaResetSeq
-			}
-		}
-		if releaseObservedAt.IsZero() && executionSeq == 0 {
-			releaseObservedAt = laterTime(reporterState.QuotaResetAt, reporterState.QuotaResetFenceAt)
-			if shadow := reporterState.credentialQuotaShadow; shadow != nil {
-				releaseObservedAt = laterTime(releaseObservedAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
-			}
-		}
-	}
+	releaseSeq, releaseObservedAt := accountGroupReleaseWatermarks(reporter, modelKey, false, executionSeq, observedAt)
 	targetModels := []string{modelKey}
 	if routeKey := canonicalModelKey(routeModel); routeKey != "" && !sameCanonicalModelKey(routeKey, modelKey) {
 		targetModels = append(targetModels, routeKey)
 	}
 	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, false, func(sibling *Auth, seq uint64) bool {
-		if m.accountGroupQuotaSupersedesReleaseLocked(group, reporter, modelKey, false, releaseSeq, releaseObservedAt, startedAt, now) {
+		if m.accountGroupQuotaSupersedesReleaseLocked(group, reporter, modelKey, false, releaseSeq, releaseObservedAt, startedAt, now, false) {
 			return false
 		}
 		return releaseSiblingModelQuota(sibling, reporter, modelKey, executionSeq, seq, observedAt, startedAt, now)
@@ -2975,6 +3055,9 @@ func resetSiblingQuotaWithGuard(sibling *Auth, models []string, resetSeq uint64,
 		if state == nil {
 			continue
 		}
+		if isProtected != nil && isProtected(key, false) {
+			continue
+		}
 		s := state
 		if wrappedCred && (state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota") {
 			s = state.credentialQuotaShadow
@@ -3103,7 +3186,9 @@ func ResetAccountGroupCredentialQuota(target *Auth, peers []*Auth, models []stri
 			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
 			continue
 		}
-		if resetSiblingQuota(peer, models, resetSeq, now) {
+		if resetSiblingQuotaWithGuard(peer, models, resetSeq, now, func(modelKey string, credentialScope bool) bool {
+			return accountGroupQuotaSupersedesRelease(group, target, peers, nil, modelKey, credentialScope, resetSeq, now, time.Time{}, now, true)
+		}) {
 			peer.UpdatedAt = now
 			changedPeers = append(changedPeers, peer)
 		}
@@ -3125,7 +3210,7 @@ func (m *Manager) resetAccountGroupSiblingQuotas(ctx context.Context, reporter *
 	}
 	m.updateAccountGroupSiblings(ctx, reporter, now, nil, true, func(sibling *Auth, _ uint64) bool {
 		return resetSiblingQuotaWithGuard(sibling, nil, resetSeq, now, func(modelKey string, credentialScope bool) bool {
-			return m.accountGroupQuotaSupersedesReleaseLocked(group, reporter, modelKey, credentialScope, resetSeq, now, time.Time{}, checkNow)
+			return m.accountGroupQuotaSupersedesReleaseLocked(group, reporter, modelKey, credentialScope, resetSeq, now, time.Time{}, checkNow, true)
 		})
 	})
 }

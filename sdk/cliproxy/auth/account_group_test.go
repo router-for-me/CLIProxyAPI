@@ -15836,6 +15836,7 @@ func TestAccountGroupApplyResetFencesBeforeReducingFreshReporterQuota(t *testing
 
 			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, fail1hOnA, t1, policy)
 			ResetAccountGroupCredentialQuota(a, nil, nil, resetSeq, t2)
+			resetSnapA := a.Clone()
 			_, changedPeers := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, fail1mOnB, t3, policy)
 			if len(changedPeers) != 1 || changedPeers[0] != a {
 				t.Fatalf("ApplyCredentialResultToAccountGroup(b) changedPeers = %v, want [a]", changedPeers)
@@ -15864,7 +15865,7 @@ func TestAccountGroupApplyResetFencesBeforeReducingFreshReporterQuota(t *testing
 			}
 
 			checkBoth("after ApplyCredentialResultToAccountGroup(b)")
-			ResetAccountGroupCredentialQuota(a, []*Auth{b}, nil, resetSeq, t2)
+			ResetAccountGroupCredentialQuota(resetSnapA, []*Auth{b}, nil, resetSeq, t2)
 			checkBoth("after delayed standalone reset")
 		})
 	}
@@ -16476,4 +16477,300 @@ func TestAccountGroupIdentityChangeClearsDisabledModelUnavailability(t *testing.
 		}
 		assertAccountGroupBlocked(t, mgr, a1.ID, model, false)
 	})
+}
+
+func TestAccountGroupSDKReleaseRevalidatesAgainstNewerPeerQuota(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	t1 := base.Add(time.Second)
+	t2 := base.Add(2 * time.Second)
+	t3 := base.Add(3 * time.Second)
+	t4 := base.Add(4 * time.Second)
+	t5 := base.Add(5 * time.Second)
+	retryHour := time.Hour
+	retryLong := 2 * time.Hour
+	quotaErr := &Error{Code: "rate_limit_error", Message: "quota exceeded", HTTPStatus: http.StatusTooManyRequests}
+	policy := CredentialResultPolicy{}
+
+	assertQuotaActive := func(t *testing.T, label string, got *Auth, modelKey string, credentialScope bool, wantUntil time.Time, wantSeq uint64) {
+		t.Helper()
+		if credentialScope {
+			if !got.Quota.Exceeded || !got.Quota.NextRecoverAt.Equal(wantUntil) {
+				t.Fatalf("%s credential quota = %+v, want %v", label, got.Quota, wantUntil)
+			}
+			if wantSeq > 0 && got.quotaRecordedSeq != wantSeq {
+				t.Fatalf("%s quotaRecordedSeq = %d, want %d", label, got.quotaRecordedSeq, wantSeq)
+			}
+			return
+		}
+		st := existingModelState(got, modelKey)
+		if st == nil || !st.Quota.Exceeded || !st.Quota.NextRecoverAt.Equal(wantUntil) {
+			t.Fatalf("%s model quota = %+v, want %v", label, st, wantUntil)
+		}
+		if wantSeq > 0 && st.quotaRecordedSeq != wantSeq {
+			t.Fatalf("%s model quotaRecordedSeq = %d, want %d", label, st.quotaRecordedSeq, wantSeq)
+		}
+	}
+
+	assertQuotaCleared := func(t *testing.T, label string, got *Auth, modelKey string, credentialScope bool) {
+		t.Helper()
+		if credentialScope {
+			if got.Quota.Exceeded {
+				t.Fatalf("%s credential quota unexpectedly active: %+v", label, got.Quota)
+			}
+			return
+		}
+		if st := existingModelState(got, modelKey); st != nil && st.Quota.Exceeded {
+			t.Fatalf("%s model quota unexpectedly active: %+v", label, st.Quota)
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+		sequenced       bool
+		newerOnReporter bool
+	}{
+		{name: "standalone sequenced credential peer newer", credentialScope: true, sequenced: true},
+		{name: "standalone sequenced model peer newer", credentialScope: false, sequenced: true},
+		{name: "standalone timestamped credential peer newer", credentialScope: true, sequenced: false},
+		{name: "standalone timestamped model peer newer", credentialScope: false, sequenced: false},
+		{name: "standalone sequenced credential reporter newer", credentialScope: true, sequenced: true, newerOnReporter: true},
+		{name: "standalone timestamped model reporter newer", credentialScope: false, sequenced: false, newerOnReporter: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := uuid.NewString()
+			model := "claude-sdk-rel-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+
+			a := claudeLoginAuth("sdk-rel-a-"+uuid.NewString(), account, base)
+			b := claudeLoginAuth("sdk-rel-b-"+uuid.NewString(), account, base.Add(time.Minute))
+			c := claudeLoginAuth("sdk-rel-c-"+uuid.NewString(), account, base.Add(2*time.Minute))
+
+			failInitial := Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}
+			failNewer := Result{
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryLong,
+				Error:           quotaErr,
+			}
+			var releaseSeq uint64
+			var releaseObs, releaseStart, newerAt time.Time
+			var wantSeq uint64
+			if tc.sequenced {
+				failInitial.ExecutionSeq = 1
+				releaseSeq = 2
+				failNewer.ExecutionSeq = 3
+				wantSeq = 3
+				newerAt = t3
+			} else {
+				failInitial.StartedAt = t1
+				failInitial.ObservedAt = t1
+				releaseStart = t2
+				releaseObs = t3
+				failNewer.StartedAt = t4
+				failNewer.ObservedAt = t4
+				newerAt = t4
+			}
+
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b, c}, failInitial, t1, policy)
+			if tc.newerOnReporter {
+				failNewer.AuthID = a.ID
+				applyCredentialResult(context.Background(), a, failNewer, modelKey, newerAt, nil, policy, false, nil)
+			} else {
+				failNewer.AuthID = b.ID
+				applyCredentialResult(context.Background(), b, failNewer, modelKey, newerAt, nil, policy, false, nil)
+			}
+
+			changed := ApplyAccountGroupQuotaRelease(a, []*Auth{b, c}, model, tc.credentialScope, releaseSeq, releaseObs, releaseStart, t5, policy)
+			if len(changed) != 0 {
+				t.Fatalf("ApplyAccountGroupQuotaRelease changed = %v, want empty", changed)
+			}
+			if tc.newerOnReporter {
+				assertQuotaActive(t, "a", a, modelKey, tc.credentialScope, newerAt.Add(retryLong), wantSeq)
+				assertQuotaActive(t, "b", b, modelKey, tc.credentialScope, t1.Add(retryHour), map[bool]uint64{true: 1, false: 0}[tc.sequenced])
+			} else {
+				assertQuotaActive(t, "b", b, modelKey, tc.credentialScope, newerAt.Add(retryLong), wantSeq)
+			}
+			assertQuotaActive(t, "c", c, modelKey, tc.credentialScope, t1.Add(retryHour), map[bool]uint64{true: 1, false: 0}[tc.sequenced])
+		})
+	}
+
+	t.Run("standalone release clears all peers when no newer quota exists", func(t *testing.T) {
+		account := uuid.NewString()
+		model := "claude-sdk-rel-clear-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+
+		a := claudeLoginAuth("sdk-rel-ca-"+uuid.NewString(), account, base)
+		b := claudeLoginAuth("sdk-rel-cb-"+uuid.NewString(), account, base.Add(time.Minute))
+		c := claudeLoginAuth("sdk-rel-cc-"+uuid.NewString(), account, base.Add(2*time.Minute))
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b, c}, Result{
+			AuthID:       a.ID,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: 1,
+			Success:      false,
+			RetryAfter:   &retryHour,
+			Error:        quotaErr,
+		}, t1, policy)
+
+		changed := ApplyAccountGroupQuotaRelease(a, []*Auth{b, c}, model, false, 2, t2, t2, t3, policy)
+		if len(changed) != 2 {
+			t.Fatalf("ApplyAccountGroupQuotaRelease changed = %d, want 2", len(changed))
+		}
+		assertQuotaCleared(t, "b", b, modelKey, false)
+		assertQuotaCleared(t, "c", c, modelKey, false)
+	})
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+		sequenced       bool
+	}{
+		{name: "standalone delayed reset sequenced credential", credentialScope: true, sequenced: true},
+		{name: "standalone delayed reset sequenced model", credentialScope: false, sequenced: true},
+		{name: "standalone delayed reset timestamped credential", credentialScope: true, sequenced: false},
+		{name: "standalone delayed reset timestamped model", credentialScope: false, sequenced: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := uuid.NewString()
+			model := "claude-sdk-reset-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+
+			a := claudeLoginAuth("sdk-rst-a-"+uuid.NewString(), account, base)
+			b := claudeLoginAuth("sdk-rst-b-"+uuid.NewString(), account, base.Add(time.Minute))
+			c := claudeLoginAuth("sdk-rst-c-"+uuid.NewString(), account, base.Add(2*time.Minute))
+
+			failInitial := Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			}
+			failPostReset := Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryLong,
+				Error:           quotaErr,
+			}
+			var resetSeq, wantSeq uint64
+			if tc.sequenced {
+				failInitial.ExecutionSeq = 1
+				resetSeq = 2
+				failPostReset.ExecutionSeq = 3
+				wantSeq = 3
+			} else {
+				failInitial.StartedAt = t1
+				failInitial.ObservedAt = t1
+				failPostReset.StartedAt = t3
+				failPostReset.ObservedAt = t3
+			}
+
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b, c}, failInitial, t1, policy)
+			ResetAccountGroupCredentialQuota(a, nil, nil, resetSeq, t2)
+			resetSnapA := a.Clone()
+			applyCredentialResult(context.Background(), b, failPostReset, modelKey, t3, nil, policy, false, nil)
+
+			_, changedPeers := ResetAccountGroupCredentialQuota(resetSnapA, []*Auth{b, c}, nil, resetSeq, t2)
+			if tc.credentialScope && len(changedPeers) != 0 {
+				t.Fatalf("ResetAccountGroupCredentialQuota changedPeers = %v, want empty", changedPeers)
+			}
+			assertQuotaActive(t, "b", b, modelKey, tc.credentialScope, t3.Add(retryLong), wantSeq)
+			assertQuotaActive(t, "c", c, modelKey, tc.credentialScope, t1.Add(retryHour), map[bool]uint64{true: 1, false: 0}[tc.sequenced])
+		})
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "manager release checks peer quota when retained cache is empty credential", credentialScope: true},
+		{name: "manager release checks peer quota when retained cache is empty model", credentialScope: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			account := uuid.NewString()
+			org := uuid.NewString()
+			model := "claude-mgr-rel-peer-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+
+			newLogin := func(id string, offset time.Duration) *Auth {
+				return &Auth{
+					ID:        id,
+					Provider:  "claude",
+					Status:    StatusActive,
+					CreatedAt: base.Add(offset),
+					Metadata: map[string]any{
+						"account_uuid":      account,
+						"organization_uuid": org,
+					},
+				}
+			}
+
+			a := newLogin("mgr-rp-a-"+uuid.NewString(), 0)
+			b := newLogin("mgr-rp-b-"+uuid.NewString(), time.Minute)
+			c := newLogin("mgr-rp-c-"+uuid.NewString(), 2*time.Minute)
+			mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, login := range []*Auth{a, b, c} {
+				if _, errReg := mgr.Register(WithSkipPersist(ctx), login); errReg != nil {
+					t.Fatalf("Register(%s): %v", login.ID, errReg)
+				}
+			}
+
+			mgr.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    1,
+				ObservedAt:      t1,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+
+			mgr.mu.Lock()
+			applyCredentialResult(ctx, mgr.auths[b.ID], Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    3,
+				ObservedAt:      t3,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryLong,
+				Error:           quotaErr,
+			}, modelKey, t3, nil, CredentialResultPolicy{}, false, nil)
+			delete(mgr.accountGroupQuotas, AccountGroupKey(a))
+			reporterSnap := mgr.auths[a.ID].Clone()
+			mgr.mu.Unlock()
+
+			if tc.credentialScope {
+				mgr.releaseAccountGroupSiblingQuota(ctx, reporterSnap, 2, t2, t2)
+			} else {
+				mgr.releaseAccountGroupSiblingModelQuota(ctx, reporterSnap, modelKey, model, 2, t2, t2)
+			}
+
+			gotB := mustAccountGroupAuth(t, mgr, b.ID)
+			gotC := mustAccountGroupAuth(t, mgr, c.ID)
+			assertQuotaActive(t, "b", gotB, modelKey, tc.credentialScope, t3.Add(retryLong), 3)
+			assertQuotaActive(t, "c", gotC, modelKey, tc.credentialScope, t1.Add(retryHour), 1)
+		})
+	}
 }
