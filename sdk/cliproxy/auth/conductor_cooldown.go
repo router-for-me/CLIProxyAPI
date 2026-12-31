@@ -2501,6 +2501,8 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	wasTOSSkippedBefore := false
 	syncedGroupCredQuota := false
 	syncedGroupModelQuota := false
+	syncedGroupRecoveryFences := false
+	clearedGroupCredQuota := false
 	staleSynced := false
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
@@ -2554,15 +2556,19 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		if normalizeAccountGroupQuotaScope(auth, modelKey, scopedResult) {
 			scopedResult.CredentialScope = true
 		}
-		if !result.Success && !policy.DisableCooling && isAccountGroupQuotaFailure(scopedResult) &&
-			m.isAccountGroupQuotaFailureFencedLocked(auth, scopedResult, modelKey) {
-			m.mu.Unlock()
-			releaseMutation()
-			if !result.stateOnly {
-				m.hook.onResult(ctx, result, snapshot)
+		if !result.Success && !policy.DisableCooling && isAccountGroupQuotaFailure(scopedResult) {
+			fenced, fenceApplied, fenceCredScope := m.prepareAccountGroupReporterForQuotaFailureLocked(auth, modelKey, scopedResult, now, policy)
+			if fenced {
+				m.mu.Unlock()
+				releaseMutation()
+				if !result.stateOnly {
+					m.hook.onResult(ctx, result, snapshot)
+				}
+				m.publishErrorEvent(result, nil)
+				return false
 			}
-			m.publishErrorEvent(result, nil)
-			return false
+			syncedGroupRecoveryFences = fenceApplied
+			clearedGroupCredQuota = fenceCredScope
 		}
 		var blockedByGroupQuota bool
 		if result.Success && !result.SkipQuotaObservation && !policy.DisableCooling &&
@@ -2575,7 +2581,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		} else {
 			effect = applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
 		}
-		staleSynced = effect.stale && (syncedGroupCredQuota || syncedGroupModelQuota)
+		staleSynced = effect.stale && (syncedGroupCredQuota || syncedGroupModelQuota || syncedGroupRecoveryFences)
 		if effect.stale && !staleSynced {
 			m.mu.Unlock()
 			releaseMutation()
@@ -2655,7 +2661,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		recordRemoteUpstreamSuccess(ctx, authSnapshot, result.Provider, result.startedAt, now)
 	}
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || syncedGroupCredQuota || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant || adoptedCredentials
+		credentialScopedResult := result.CredentialScope || syncedGroupCredQuota || clearedGroupCredQuota || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant || adoptedCredentials
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)
