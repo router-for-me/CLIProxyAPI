@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/devin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -169,6 +170,79 @@ func TestDevinRemoteOAuthFlow(t *testing.T) {
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/oauth-callback", strings.NewReader(string(body))))
 	if w.Code != http.StatusConflict {
 		t.Fatalf("replay: %d", w.Code)
+	}
+}
+
+func TestDevinOAuthReusesOnlyUnambiguousLegacyCredential(t *testing.T) {
+	dir := t.TempDir()
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: dir}, nil)
+	const legacy = `{"type":"devin","auth_kind":"oauth","user_id":"uid-1","org_id":"work","user_name":"old","priority":7,"api_key":"old","session_token":"old"}`
+	path := filepath.Join(dir, "devin-old.json")
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkLoaded := func(token string) {
+		t.Helper()
+		auths, err := synthesizer.NewFileSynthesizer().Synthesize(&synthesizer.SynthesisContext{AuthDir: dir})
+		if err != nil || len(auths) != 1 || auths[0].ID != "devin-old.json" || auths[0].AuthKind() != coreauth.AuthKindOAuth ||
+			auths[0].Metadata["priority"] != float64(7) || auths[0].Metadata["api_key"] != token || auths[0].Metadata["session_token"] != token {
+			t.Fatalf("expected one usable credential at the original path with its priority, got %d, err=%v", len(auths), err)
+		}
+	}
+	checkLoaded("old")
+	login := func() *coreauth.Auth {
+		return &coreauth.Auth{
+			ID: "devin-uid-new.json", FileName: "devin-uid-new.json", Provider: "devin",
+			Metadata: map[string]any{
+				"type": "devin", "auth_kind": "oauth", "user_id": "uid-1", "org_id": "work", "user_name": "renamed", "api_key": "new", "session_token": "new",
+			},
+		}
+	}
+	record := login()
+	saved, err := h.saveTokenRecord(t.Context(), record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved != path || record.ID != "devin-old.json" {
+		t.Fatal("untargeted OAuth login did not keep the existing credential")
+	}
+	checkLoaded("new")
+	personal := login()
+	personal.ID, personal.FileName = "devin-personal.json", "devin-personal.json"
+	personal.Metadata["org_id"] = "personal"
+	if other, errSave := h.saveTokenRecord(t.Context(), personal); errSave != nil || other == path || personal.Metadata["priority"] != nil {
+		t.Fatalf("login for another organization was not isolated: %v", errSave)
+	}
+	if errWrite := os.WriteFile(filepath.Join(dir, "devin-duplicate.json"), []byte(legacy), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	if _, errSave := h.saveTokenRecord(t.Context(), login()); errSave == nil {
+		t.Fatal("untargeted login chose between duplicate credentials")
+	}
+}
+
+func TestDevinOAuthTargetNeverMatchesByDisplayName(t *testing.T) {
+	record := &coreauth.Auth{
+		Provider: "devin", FileName: "devin-shared.json",
+		Metadata: map[string]any{"user_name": "shared"},
+	}
+	email, accountID := authIdentityEmailAndAccountID(record)
+	target := oauthRecoveryTarget{
+		Provider: "devin", AuthID: record.FileName, FileName: record.FileName,
+		Email: email, AccountID: accountID,
+	}
+	if applyOAuthRecoveryTargetToRecord(target, record) {
+		t.Fatal("matching display names alone authorized a targeted overwrite")
+	}
+	target.AccountID = "uid-A"
+	record.Metadata["user_id"] = "uid-a"
+	if applyOAuthRecoveryTargetToRecord(target, record) {
+		t.Fatal("different opaque user IDs authorized a targeted overwrite")
+	}
+	target.AccountID, target.OrganizationID = "uid-a", "work"
+	record.Metadata["org_id"] = "personal"
+	if applyOAuthRecoveryTargetToRecord(target, record) {
+		t.Fatal("same user in a different organization authorized a targeted overwrite")
 	}
 }
 
