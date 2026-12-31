@@ -367,7 +367,7 @@ func TestRegisterModelsForAuth_AntigravityFetchesWebSearchCapability(t *testing.
 	}
 }
 
-func TestRegisterModelsForAuth_DevinSWE16SlowIncluded(t *testing.T) {
+func TestRegisterModelsForAuth_DevinSWE16SlowRemoved_Issue9053(t *testing.T) {
 	service := &Service{}
 	auth := &coreauth.Auth{
 		ID:       "auth-devin-test-swe16slow",
@@ -386,18 +386,14 @@ func TestRegisterModelsForAuth_DevinSWE16SlowIncluded(t *testing.T) {
 
 	service.registerModelsForAuth(context.Background(), auth)
 
-	models := registry.GetModelsForClient(auth.ID)
 	var foundSlow *internalregistry.ModelInfo
-	for _, m := range models {
+	for _, m := range registry.GetModelsForClient(auth.ID) {
 		if m != nil && m.ID == "devin/swe-1-6-slow" {
 			foundSlow = m
 			break
 		}
 	}
-	if foundSlow == nil {
-		t.Fatal("expected devin/swe-1-6-slow to be registered for devin auth")
-	}
-	if foundSlow.DisplayName != "SWE-1.6 Slow" {
-		t.Errorf("DisplayName = %q, want 'SWE-1.6 Slow'", foundSlow.DisplayName)
+	if foundSlow != nil {
+		t.Fatalf("swe-1-6-slow should no longer be registered for devin auth: %+v", foundSlow)
 	}
 }
