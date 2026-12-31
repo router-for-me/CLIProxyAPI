@@ -2177,7 +2177,7 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 			targetModels = append(targetModels, routeKey)
 		}
 	}
-	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, credentialScope, func(sibling *Auth, seq uint64) bool {
+	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, credentialScope, func(sibling *Auth, _ uint64) bool {
 		// Revalidate and copy from the live reporter (or retained group quota after removal, account-group change, disable, cooling exemption, or unauthorized failure) under the manager lock so a stale or unsequenced 429 snapshot cannot overwrite siblings with an obsolete pre-reset deadline.
 		group := accountGroupKey(reporter)
 		if m.accountGroupQuotaFencedLocked(group, modelKey, credentialScope, recordedSeq, observedAt) {
@@ -2229,17 +2229,13 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 			}
 			copyCooldown = copyCooldown.Clone()
 		}
-		effectiveSeq := copySeq
-		if effectiveSeq == 0 {
-			effectiveSeq = seq
-		}
 		if credentialScope {
-			if modelKey != "" && accountGroupQuotaValuesFencedByPeerModel(sibling, modelKey, effectiveSeq, copyObs) {
+			if modelKey != "" && accountGroupQuotaValuesFencedByPeerModel(sibling, modelKey, copySeq, copyObs) {
 				return false
 			}
-			return applySiblingCredentialQuota(sibling, copyCooldown, copyErr, copyMsg, effectiveSeq, copyObs, now)
+			return applySiblingCredentialQuota(sibling, copyCooldown, copyErr, copyMsg, copySeq, copyObs, now)
 		}
-		return applySiblingModelQuota(sibling, modelKey, copyCooldown, copyErr, copyMsg, effectiveSeq, copyObs, now)
+		return applySiblingModelQuota(sibling, modelKey, copyCooldown, copyErr, copyMsg, copySeq, copyObs, now)
 	})
 }
 

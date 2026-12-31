@@ -3965,14 +3965,14 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					} else {
 						auth.Quota.cooldownSignals = nil
 					}
+					if cooldownSeq > auth.quotaRecordedSeq {
+						auth.quotaRecordedSeq = cooldownSeq
+					}
+					if !result.ObservedAt.IsZero() {
+						auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, result.ObservedAt)
+					}
 					if result.CredentialScope && !shouldSkipCredentialCooldown(result.Error) {
 						auth.Quota.Reason = "credential_quota"
-						if cooldownSeq > auth.quotaRecordedSeq {
-							auth.quotaRecordedSeq = cooldownSeq
-						}
-						if !result.ObservedAt.IsZero() {
-							auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, result.ObservedAt)
-						}
 						if isForceCooldownError(result.Error) && ownAuthForceDeadline.After(auth.credQuotaForceUntil) {
 							auth.credQuotaForceUntil = ownAuthForceDeadline
 							auth.forceCooldownSeeded = true

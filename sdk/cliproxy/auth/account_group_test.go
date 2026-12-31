@@ -13617,3 +13617,169 @@ func TestAccountGroupResetQuotaWrapperPreservesExecutionClock(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountGroupRestoredQuotaMetadataUpdatePreservesUnknownSequence(t *testing.T) {
+	retryHour := time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+
+	for _, scope := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential", credentialScope: true},
+		{name: "model", credentialScope: false},
+	} {
+		t.Run("restored/"+scope.name, func(t *testing.T) {
+			ctx := context.Background()
+			base := time.Now().UTC().Add(-time.Hour)
+			accountUUID := uuid.NewString()
+			orgUUID := uuid.NewString()
+			model := "claude-restored-meta-seq-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			models := []*registry.ModelInfo{{ID: model}}
+			reg := registry.GetGlobalRegistry()
+
+			a := claudeLoginAuth("rms-a-"+uuid.NewString(), accountUUID, base)
+			b := claudeLoginAuth("rms-b-"+uuid.NewString(), accountUUID, base.Add(time.Minute))
+			for _, auth := range []*Auth{a, b} {
+				auth.Metadata["organization_uuid"] = orgUUID
+				reg.RegisterClient(auth.ID, "claude", models)
+				authID := auth.ID
+				t.Cleanup(func() { reg.UnregisterClient(authID) })
+			}
+
+			cooldownStore := NewFileCooldownStateStore(t.TempDir())
+			initial := NewManager(&antigravityReloadTestStore{}, &RoundRobinSelector{}, nil)
+			initial.SetCooldownStateStore(cooldownStore)
+			for _, auth := range []*Auth{a, b} {
+				if _, errReg := initial.Register(ctx, auth.Clone()); errReg != nil {
+					t.Fatalf("initial.Register(%s): %v", auth.ID, errReg)
+				}
+			}
+			initial.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: scope.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+			records, errLoad := cooldownStore.Load(ctx)
+			if errLoad != nil {
+				t.Fatalf("cooldownStore.Load: %v", errLoad)
+			}
+			if len(records) == 0 {
+				t.Fatal("expected persisted cooldown records")
+			}
+
+			reloadStore := &antigravityReloadTestStore{items: []*Auth{a.Clone(), b.Clone()}}
+			restarted := NewManager(reloadStore, &RoundRobinSelector{}, nil)
+			restarted.SetCooldownStateStore(cooldownStore)
+			if errLoadAuths := restarted.Load(ctx); errLoadAuths != nil {
+				t.Fatalf("restarted.Load: %v", errLoadAuths)
+			}
+			if errRestore := restarted.RestoreCooldownStates(ctx); errRestore != nil {
+				t.Fatalf("restarted.RestoreCooldownStates: %v", errRestore)
+			}
+			assertAccountGroupBlocked(t, restarted, a.ID, model, true)
+			assertAccountGroupBlocked(t, restarted, b.ID, model, true)
+
+			checkZeroSeq := func(stage string) {
+				t.Helper()
+				gotA := mustAccountGroupAuth(t, restarted, a.ID)
+				if scope.credentialScope {
+					if gotA.quotaRecordedSeq != 0 || gotA.cooldownRecordedSeq != 0 {
+						t.Fatalf("%s: a gained sequence watermark on credential quota: quotaSeq=%d cooldownSeq=%d", stage, gotA.quotaRecordedSeq, gotA.cooldownRecordedSeq)
+					}
+					return
+				}
+				stA := existingModelState(gotA, modelKey)
+				if stA == nil || !stA.Quota.Exceeded {
+					t.Fatalf("%s: expected active restored model quota on a, got %+v", stage, stA)
+				}
+				if stA.quotaRecordedSeq != 0 || stA.cooldownRecordedSeq != 0 {
+					t.Fatalf("%s: a gained sequence watermark on model quota: quotaSeq=%d cooldownSeq=%d", stage, stA.quotaRecordedSeq, stA.cooldownRecordedSeq)
+				}
+			}
+			checkZeroSeq("after restore")
+
+			verifySeq := restarted.NextExecutionSeq()
+
+			editedB := mustAccountGroupAuth(t, restarted, b.ID).Clone()
+			editedB.Attributes = map[string]string{"note": "metadata edit"}
+			if _, errUpd := restarted.Update(WithSkipPersist(ctx), editedB); errUpd != nil {
+				t.Fatalf("restarted.Update(b): %v", errUpd)
+			}
+			checkZeroSeq("after metadata update on b")
+
+			restarted.MarkResult(ctx, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      verifySeq,
+				Success:           true,
+				OperatorVerify:    scope.credentialScope,
+				CompletedResponse: true,
+			})
+			for label, id := range map[string]string{"a": a.ID, "b": b.ID} {
+				got := mustAccountGroupAuth(t, restarted, id)
+				if got.Quota.Exceeded || got.Unavailable {
+					t.Fatalf("verification did not clear %s after metadata update on b: unavail=%v quota=%+v", label, got.Unavailable, got.Quota)
+				}
+				if st := existingModelState(got, modelKey); st != nil && st.Quota.Exceeded {
+					t.Fatalf("verification did not clear %s model quota after metadata update on b: %+v", label, st)
+				}
+			}
+		})
+	}
+
+	t.Run("auth-only 429 stamps source sequence and observed timestamp directly", func(t *testing.T) {
+		ctx := context.Background()
+		base := time.Now().UTC().Add(-time.Minute)
+		obs := base.Add(15 * time.Second)
+		accountUUID := uuid.NewString()
+		a := claudeLoginAuth("ao-seq-a-"+uuid.NewString(), accountUUID, base)
+		b := claudeLoginAuth("ao-seq-b-"+uuid.NewString(), accountUUID, base.Add(time.Minute))
+
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		// Seed an active non-quota auth cooldown on a so authQuotaRecordedSeq cannot rely on cooldownRecordedSeq.
+		seq1 := mgr.NextExecutionSeq()
+		mgr.MarkResult(ctx, Result{
+			AuthID:       a.ID,
+			Provider:     "claude",
+			Model:        "",
+			ExecutionSeq: seq1,
+			Success:      false,
+			Error:        &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "temporary outage"},
+		})
+
+		seq2 := mgr.NextExecutionSeq()
+		mgr.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           "",
+			ExecutionSeq:    seq2,
+			Success:         false,
+			CredentialScope: false,
+			ObservedAt:      obs,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+
+		gotA := mustAccountGroupAuth(t, mgr, a.ID)
+		if gotA.quotaRecordedSeq != seq2 || !gotA.QuotaObservedAt.Equal(obs) {
+			t.Fatalf("a auth-only 429 = (quotaSeq=%d obs=%v), want (%d %v)", gotA.quotaRecordedSeq, gotA.QuotaObservedAt, seq2, obs)
+		}
+		gotB := mustAccountGroupAuth(t, mgr, b.ID)
+		if !gotB.Quota.Exceeded || gotB.quotaRecordedSeq != seq2 || !gotB.QuotaObservedAt.Equal(obs) {
+			t.Fatalf("b copied auth-only 429 = (exceeded=%v quotaSeq=%d obs=%v), want (true %d %v)", gotB.Quota.Exceeded, gotB.quotaRecordedSeq, gotB.QuotaObservedAt, seq2, obs)
+		}
+	})
+}
