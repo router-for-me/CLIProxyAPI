@@ -59,7 +59,12 @@ const (
 	// plugins via capabilities.session_binding_outcome_observer and session_binding.outcome.
 	// Version 16 adds opt-in post-restart explicit session binding restore via
 	// capabilities.session_binding_restorer and the session_binding.restore.* methods.
-	SchemaVersion uint32 = 16
+	// Version 17 adds plugin-owned public data-plane routes
+	// (capabilities.data_plane_api) with a declared upstream target.
+	SchemaVersion uint32 = 17
+	// SchemaVersionDataPlaneAPI is the first schema version that supports
+	// plugin-owned public data-plane routes (capability data_plane_api).
+	SchemaVersionDataPlaneAPI uint32 = 17
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
@@ -189,6 +194,9 @@ const (
 
 	MethodManagementRegister = "management.register"
 	MethodManagementHandle   = "management.handle"
+
+	MethodDataPlaneRegister = "data_plane.register"
+	MethodDataPlaneHandle   = "data_plane.handle"
 
 	MethodQuotaIdentifier = "quota.identifier"
 	MethodQuotaDescribe   = "quota.describe"

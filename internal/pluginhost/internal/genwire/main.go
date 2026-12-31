@@ -44,7 +44,7 @@ var binaryMethods = map[wire.Key]binaryMethod{
 		records[r[2]] = true
 		fmt.Fprintf(&b, "{Direction:%d,ID:%d}: {newBinaryRecord[%s],newBinaryRecord[%s]}, // %s\n", direction, k.ID, r[1], r[2], r[0])
 	}
-	if len(seen) != 76 {
+	if len(seen) != 78 {
 		panic("incomplete method mapping")
 	}
 	b.WriteString("}\n")
@@ -60,6 +60,7 @@ var binaryMethods = map[wire.Key]binaryMethod{
 
 func emitFields(b *strings.Builder, records map[string]bool) {
 	structs := map[string]*ast.StructType{}
+	aliases := map[string]string{}
 	for _, p := range []string{"../../sdk/pluginapi/types.go", "rpc_schema.go", "host_callbacks.go", "stream_bridge.go", "auth_callbacks.go", "wire_v2.go"} {
 		file, err := parser.ParseFile(token.NewFileSet(), p, nil, 0)
 		if err != nil {
@@ -69,6 +70,9 @@ func emitFields(b *strings.Builder, records map[string]bool) {
 			if t, ok := n.(*ast.TypeSpec); ok {
 				if st, okStruct := t.Type.(*ast.StructType); okStruct {
 					structs[t.Name.Name] = st
+				} else if target, okAlias := t.Type.(*ast.Ident); okAlias && t.Assign.IsValid() {
+					// type X = Y: the data-plane records alias the management records.
+					aliases[t.Name.Name] = target.Name
 				}
 			}
 			return true
@@ -82,7 +86,11 @@ func emitFields(b *strings.Builder, records map[string]bool) {
 	b.WriteString("func binaryFields(value any, visit func(string,any)) bool {switch x:=value.(type){\n")
 	var fields func(string)
 	fields = func(name string) {
-		st := structs[strings.TrimPrefix(name, "pluginapi.")]
+		name = strings.TrimPrefix(name, "pluginapi.")
+		st := structs[name]
+		if target, okAlias := aliases[name]; okAlias && st == nil {
+			name, st = target, structs[target]
+		}
 		if st == nil {
 			panic("unmapped record: " + name)
 		}
@@ -110,7 +118,17 @@ func emitFields(b *strings.Builder, records map[string]bool) {
 			}
 		}
 	}
+	emitted := map[string]bool{}
 	for _, name := range names {
+		target := strings.TrimPrefix(name, "pluginapi.")
+		if alias, okAlias := aliases[target]; okAlias {
+			target = alias
+		}
+		// An alias and its target are one Go type: a second case would not compile.
+		if emitted[target] {
+			continue
+		}
+		emitted[target] = true
 		fmt.Fprintf(b, "case *%s:\n", name)
 		fields(name)
 	}
