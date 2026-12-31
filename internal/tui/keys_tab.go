@@ -241,6 +241,22 @@ func (m keysTabModel) Update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 				m.viewport.SetContent(m.renderContent())
 			}
 			return m, nil
+		case "g":
+			// Copy the selected key's AgentConfig import link to the clipboard.
+			if m.cursor < len(m.keys) {
+				key := m.keys[m.cursor]
+				return m, func() tea.Msg {
+					link, err := m.client.GetAgentConfigLink(key)
+					if err != nil {
+						return keyActionMsg{err: fmt.Errorf("%s: %w", T("agentconfig_copy_failed"), err)}
+					}
+					if err := clipboard.WriteAll(link); err != nil {
+						return keyActionMsg{err: fmt.Errorf("%s: %w", T("copy_failed"), err)}
+					}
+					return keyActionMsg{action: T("agentconfig_copied")}
+				}
+			}
+			return m, nil
 		case "c":
 			// Copy selected key to clipboard
 			if m.cursor < len(m.keys) {
