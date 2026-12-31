@@ -329,6 +329,14 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	gemDetail := helps.ParseGeminiUsage(data)
 	helps.ApplyGeminiRequestImageConfig(&gemDetail, body)
+	if isCompactionSummary && action != "countTokens" {
+		if errSummary := validateGeminiCompactionSummaryOutput(out); errSummary != nil {
+			err = errSummary
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			reporter.PublishFailureWithDetail(ctx, gemDetail, err)
+			return cliproxyexecutor.Response{}, err
+		}
+	}
 	reporter.Publish(ctx, gemDetail)
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
