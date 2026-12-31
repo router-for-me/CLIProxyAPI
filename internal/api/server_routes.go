@@ -1333,6 +1333,9 @@ func (s *Server) handleHomeModels(c *gin.Context) {
 		if entry.ownedBy != "" {
 			model["owned_by"] = entry.ownedBy
 		}
+		if entry.thinking != nil && len(entry.thinking.Levels) > 0 {
+			model["thinking_levels"] = append([]string(nil), entry.thinking.Levels...)
+		}
 		filtered = append(filtered, model)
 	}
 	s.writeModelListResponse(c, "openai", gin.H{
