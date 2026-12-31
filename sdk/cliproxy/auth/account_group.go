@@ -47,6 +47,29 @@ func accountGroupKey(auth *Auth) string {
 	return AccountGroupKey(auth)
 }
 
+func isModelStateDisabled(auth *Auth, modelKey string) bool {
+	if auth == nil || modelKey == "" {
+		return false
+	}
+	state := existingModelState(auth, modelKey)
+	return state != nil && state.Status == StatusDisabled
+}
+
+func hasNewlyDisabledModelState(before, after *Auth) bool {
+	if before == nil || after == nil || len(after.ModelStates) == 0 {
+		return false
+	}
+	for modelKey, curr := range after.ModelStates {
+		if modelKey == "" || curr == nil || curr.Status != StatusDisabled {
+			continue
+		}
+		if prev := existingModelState(before, modelKey); prev == nil || prev.Status != StatusDisabled {
+			return true
+		}
+	}
+	return false
+}
+
 // AccountLoginBefore reports whether login a ranks before login b within an account group. Logins with a recorded login time rank first, earliest first; logins without one rank after them by auth ID, which is also the tie-break. The ID is used rather than CreatedAt because file-backed stores derive CreatedAt from the file modification time, which every token refresh rewrites, so it would reorder the group on each refresh.
 func AccountLoginBefore(a, b *Auth) bool {
 	aTime, aOK := AuthLoginTime(a)
@@ -1830,13 +1853,18 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 		}
 	}
 	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, credentialScope, func(sibling *Auth, seq uint64) bool {
-		// Revalidate the live reporter (or retained group quota after removal or account-group change) under the manager lock so a stale 429 snapshot cannot re-cool siblings after a subsequent verified recovery cleared the quota.
+		// Revalidate the live reporter (or retained group quota after removal, account-group change, disable, cooling exemption, or unauthorized failure) under the manager lock so a stale 429 snapshot cannot re-cool siblings after a subsequent verified recovery cleared the quota.
 		group := accountGroupKey(reporter)
 		if m.accountGroupQuotaFencedLocked(group, modelKey, credentialScope, recordedSeq, observedAt) {
 			return false
 		}
 		liveReporter := m.auths[reporter.ID]
-		if liveReporter == nil || accountGroupKey(liveReporter) != group {
+		if liveReporter == nil ||
+			accountGroupKey(liveReporter) != group ||
+			isAuthDisabled(liveReporter) ||
+			m.cooldownDisabledForAuth(liveReporter) ||
+			hasUnauthorizedAuthFailure(liveReporter) ||
+			(!credentialScope && isModelStateDisabled(liveReporter, modelKey)) {
 			if !m.accountGroupQuotaAllowsCopyLocked(group, modelKey, credentialScope, recordedSeq, observedAt, now) {
 				return false
 			}

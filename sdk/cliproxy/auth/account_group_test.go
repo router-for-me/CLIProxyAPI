@@ -10602,3 +10602,196 @@ func TestAccountGroupMovedReporterUsesRetainedQuotaForOldGroup(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountGroupDisabledReporterUsesRetainedQuota(t *testing.T) {
+	base := time.Date(2026, time.January, 23, 12, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account A quota"}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scope", credentialScope: true},
+		{name: "model scope", credentialScope: false},
+	} {
+		t.Run("disabled reporter cools sibling/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-disabled-reporter-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			accountA := uuid.NewString()
+			a1 := claudeLoginAuth("disabled-a1-"+uuid.NewString(), accountA, base)
+			a2 := claudeLoginAuth("disabled-a2-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a1, a2} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:          a1.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    manager.NextExecutionSeq(),
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+
+			manager.mu.Lock()
+			reporterSnapshot := manager.auths[a1.ID].Clone()
+			standby := manager.auths[a2.ID]
+			standby.Quota = QuotaState{}
+			standby.ModelStates = nil
+			standby.Unavailable = false
+			standby.Status = StatusActive
+			standby.LastError = nil
+			standby.StatusMessage = ""
+			manager.mu.Unlock()
+
+			disabledA1 := reporterSnapshot.Clone()
+			disabledA1.Disabled = true
+			disabledA1.Status = StatusDisabled
+			if _, errUpd := manager.Update(WithSkipPersist(ctx), disabledA1); errUpd != nil {
+				t.Fatalf("Update(disabledA1): %v", errUpd)
+			}
+
+			gotA1 := mustAccountGroupAuth(t, manager, a1.ID)
+			if gotA1.Quota.Exceeded {
+				t.Fatalf("disabled reporter retained local quota unexpectedly: %+v", gotA1.Quota)
+			}
+
+			manager.coolAccountGroupSiblings(ctx, reporterSnapshot, modelKey, "", tc.credentialScope)
+
+			gotA2 := mustAccountGroupAuth(t, manager, a2.ID)
+			if tc.credentialScope {
+				if !gotA2.Unavailable || !gotA2.Quota.Exceeded || gotA2.Quota.Reason != "credential_quota" {
+					t.Fatalf("sibling a2 did not inherit retained credential quota after reporter disabled: unavail=%v quota=%+v", gotA2.Unavailable, gotA2.Quota)
+				}
+			} else if stA2 := existingModelState(gotA2, modelKey); stA2 == nil || !stA2.Unavailable || !stA2.Quota.Exceeded || stA2.Quota.Reason != "quota" {
+				t.Fatalf("sibling a2 did not inherit retained model quota after reporter disabled: %+v", stA2)
+			}
+		})
+
+		t.Run("verify fences delayed sweep after reporter disabled/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-disabled-reporter-verify-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			accountA := uuid.NewString()
+			a1 := claudeLoginAuth("disabled-ver-a1-"+uuid.NewString(), accountA, base)
+			a2 := claudeLoginAuth("disabled-ver-a2-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			for _, auth := range []*Auth{a1, a2} {
+				if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errReg)
+				}
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:          a1.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    manager.NextExecutionSeq(),
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+
+			manager.mu.Lock()
+			reporterSnapshot := manager.auths[a1.ID].Clone()
+			standby := manager.auths[a2.ID]
+			standby.Quota = QuotaState{}
+			standby.ModelStates = nil
+			standby.Unavailable = false
+			standby.Status = StatusActive
+			standby.LastError = nil
+			standby.StatusMessage = ""
+			manager.mu.Unlock()
+
+			disabledA1 := reporterSnapshot.Clone()
+			disabledA1.Disabled = true
+			disabledA1.Status = StatusDisabled
+			if _, errUpd := manager.Update(WithSkipPersist(ctx), disabledA1); errUpd != nil {
+				t.Fatalf("Update(disabledA1): %v", errUpd)
+			}
+
+			manager.MarkResult(ctx, Result{
+				AuthID:            a2.ID,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      manager.NextExecutionSeq(),
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: true,
+			})
+
+			manager.coolAccountGroupSiblings(ctx, reporterSnapshot, modelKey, "", tc.credentialScope)
+
+			gotA2 := mustAccountGroupAuth(t, manager, a2.ID)
+			if gotA2.Quota.Exceeded {
+				t.Fatalf("delayed sweep re-cooled verified sibling a2 after reporter disabled: %+v", gotA2.Quota)
+			}
+			if stA2 := existingModelState(gotA2, modelKey); stA2 != nil && stA2.Quota.Exceeded {
+				t.Fatalf("delayed sweep re-cooled verified model quota on a2 after reporter disabled: %+v", stA2)
+			}
+		})
+	}
+
+	t.Run("disabled model on reporter cools sibling", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-disabled-model-reporter-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		accountA := uuid.NewString()
+		a1 := claudeLoginAuth("disabled-mod-a1-"+uuid.NewString(), accountA, base)
+		a2 := claudeLoginAuth("disabled-mod-a2-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a1, a2} {
+			if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          a1.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+
+		manager.mu.Lock()
+		reporterSnapshot := manager.auths[a1.ID].Clone()
+		standby := manager.auths[a2.ID]
+		standby.Quota = QuotaState{}
+		standby.ModelStates = nil
+		standby.Unavailable = false
+		standby.Status = StatusActive
+		standby.LastError = nil
+		standby.StatusMessage = ""
+		manager.mu.Unlock()
+
+		disabledModelA1 := reporterSnapshot.Clone()
+		disabledModelA1.ModelStates = map[string]*ModelState{
+			modelKey: {Status: StatusDisabled},
+		}
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), disabledModelA1); errUpd != nil {
+			t.Fatalf("Update(disabledModelA1): %v", errUpd)
+		}
+
+		manager.coolAccountGroupSiblings(ctx, reporterSnapshot, modelKey, "", false)
+
+		gotA2 := mustAccountGroupAuth(t, manager, a2.ID)
+		if stA2 := existingModelState(gotA2, modelKey); stA2 == nil || !stA2.Unavailable || !stA2.Quota.Exceeded || stA2.Quota.Reason != "quota" {
+			t.Fatalf("sibling a2 did not inherit retained model quota after reporter model disabled: %+v", stA2)
+		}
+	})
+}

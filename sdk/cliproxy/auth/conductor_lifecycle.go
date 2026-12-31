@@ -998,6 +998,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	auth.UpdatedAt = now
 	cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged
 	seedInitialForceCooldownDeadlines(auth)
+	if oldGroup != "" && (auth.Disabled || auth.Status == StatusDisabled || m.cooldownDisabledForAuth(auth) || hasNewlyDisabledModelState(existing, auth)) {
+		m.retainAuthAccountGroupQuotasLocked(existing, now)
+	}
 	if auth.Disabled || auth.Status == StatusDisabled {
 		cooldownStateChanged = clearCooldownStateForAuth(auth, now) || cooldownStateChanged
 	} else if m.cooldownDisabledForAuth(auth) {
