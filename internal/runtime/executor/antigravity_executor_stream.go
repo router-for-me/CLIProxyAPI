@@ -479,9 +479,19 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			}
 			// Replay is settled before forwarding completion; accounting still waits
 			// for the HTTP consumer, which may need EOF to acknowledge delivery.
+			effectiveStreamErr := streamErr
+			if effectiveStreamErr == nil {
+				effectiveStreamErr = ctx.Err()
+			}
+			cleanTerminalCompletion := terminalDelivered || nativeContinuationDelivered || (isKeepalive && keepaliveUsageDelivered)
+			noTranslationErr := !translatedErrorStopped && translatedClaudeErr == nil && helps.ApplyPatchTranslationError(param) == nil
+			transientNotFoundCleared := noTranslationErr && (effectiveStreamErr == nil || (cleanTerminalCompletion && errors.Is(effectiveStreamErr, context.Canceled))) && (emittedToClient || cleanTerminalCompletion)
+			if transientNotFoundCleared {
+				clearAntigravityTransientNotFoundBackoff(auth, selection.ID)
+			}
 			if terminalDelivered {
 				commitReplay()
-				if useCredits && !translatedErrorStopped && translatedClaudeErr == nil && helps.ApplyPatchTranslationError(param) == nil && (streamErr == nil || errors.Is(streamErr, context.Canceled)) {
+				if useCredits && noTranslationErr && (streamErr == nil || errors.Is(streamErr, context.Canceled)) {
 					clearAntigravityCreditsFailureState(auth)
 				}
 			}
@@ -1075,7 +1085,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						}
 						if currentLeg == 1 {
 							if !emittedToClient && !zeroOutputGuard.Emitted() && attempt < helps.AntigravityMaxTPURetries {
-								if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, statusCode, nil, unwrappedPayload); retryable {
+								if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, statusCode, nil, payload); retryable {
 									backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
 									log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d on pre-first-byte in-band status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, statusCode, backoff)
 									if dialStreamLeg(requestPayload, false, true, &attempt, &leg401Retried, backoff) {
@@ -1091,7 +1101,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							finalizeSyntheticMaxTokens()
 							return
 						} else if !legEmittedToClient && !legObservedPayload && legAttempt < helps.AntigravityMaxContinuationRetriesPerLeg {
-							if retryable, retryAfter := e.shouldAntigravityContinuationLegRetry(ctx, auth, statusCode, nil, unwrappedPayload); retryable {
+							if retryable, retryAfter := e.shouldAntigravityContinuationLegRetry(ctx, auth, statusCode, nil, payload); retryable {
 								backoff := helps.AntigravityContinuationRetryBackoff(legAttempt, retryAfter)
 								log.Debugf("antigravity executor: continuation leg %d same-auth retry %d/%d on in-band status %d (backoff=%s)", currentLeg, legAttempt+1, helps.AntigravityMaxContinuationRetriesPerLeg, statusCode, backoff)
 								if dialStreamLeg(currentLegPayload, true, true, &legAttempt, &leg401Retried, backoff) {
@@ -1167,8 +1177,8 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 								e.evictRejectedAICodeAccessToken(auth, rejectedToken)
 							}
 						}
-						streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, antigravityInBandSSEHeaders(resp.Header), unwrappedPayload, antigravityFailedAICodeToken(usingAICode, httpReq))
-						streamErr = annotateAntigravityUnauthorizedError(streamErr, statusCode, leg401Retried, usingAICode, "application/json", unwrappedPayload, false)
+						streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, antigravityInBandSSEHeaders(resp.Header), payload, antigravityFailedAICodeToken(usingAICode, httpReq))
+						streamErr = annotateAntigravityUnauthorizedError(streamErr, statusCode, leg401Retried, usingAICode, "application/json", payload, false)
 						stopDeliverySupport()
 						helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 						emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})

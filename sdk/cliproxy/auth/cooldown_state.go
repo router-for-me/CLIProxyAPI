@@ -114,6 +114,27 @@ type CooldownStateRecord struct {
 	// IndependentNonAuthNonCapacityCooldownUntil persists NonAuthNonCapacityCooldownUntil
 	// for IndependentState beneath a credential_quota wrap.
 	IndependentNonAuthNonCapacityCooldownUntil time.Time `json:"independent_non_auth_non_capacity_cooldown_until,omitempty"`
+	// TransientNotFoundUntil persists the deadline contributed by an
+	// Antigravity generic transient 404 NOT_FOUND failure so startup restore
+	// can strip it regardless of failure arrival order.
+	TransientNotFoundUntil time.Time `json:"transient_not_found_until,omitempty"`
+	// IndependentTransientNotFoundUntil persists TransientNotFoundUntil for
+	// IndependentState beneath a credential_quota wrap.
+	IndependentTransientNotFoundUntil time.Time `json:"independent_transient_not_found_until,omitempty"`
+	// NonTransientNotFoundUntil persists the deadline of any active non-quota
+	// Antigravity cooldown layer other than generic transient 404 NOT_FOUND so
+	// startup restore can strip transient 404 without dropping or extending
+	// overlapping legitimate cooldowns.
+	NonTransientNotFoundUntil time.Time `json:"non_transient_not_found_until,omitempty"`
+	// NonTransientNotFoundError persists the underlying error paired with
+	// NonTransientNotFoundUntil.
+	NonTransientNotFoundError *Error `json:"non_transient_not_found_error,omitempty"`
+	// IndependentNonTransientNotFoundUntil persists NonTransientNotFoundUntil
+	// for IndependentState beneath a credential_quota wrap.
+	IndependentNonTransientNotFoundUntil time.Time `json:"independent_non_transient_not_found_until,omitempty"`
+	// IndependentNonTransientNotFoundError persists NonTransientNotFoundError
+	// for IndependentState beneath a credential_quota wrap.
+	IndependentNonTransientNotFoundError *Error `json:"independent_non_transient_not_found_error,omitempty"`
 }
 
 // CooldownStateStore persists runtime cooldown state independently from auth tokens.
