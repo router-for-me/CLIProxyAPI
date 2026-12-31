@@ -395,6 +395,11 @@ func (a *Auth) SchedulingMetadata() map[string]any {
 		if authRefreshToken(a) != "" {
 			out[claudeRenewalHintKey] = renewalHint(true)
 		}
+		for _, key := range []string{"account_uuid", "organization_uuid", MetadataKeyLoginAt} {
+			if value, ok := a.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
+				out[key] = strings.TrimSpace(value)
+			}
+		}
 	case "codex":
 		if a.hasCodexRefreshGrant(time.Now()) {
 			out[codexRenewalHintKey] = renewalHint(true)

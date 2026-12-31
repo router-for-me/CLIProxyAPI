@@ -6111,3 +6111,98 @@ func TestAccountGroupRecoveryBeforeQuotaPropagationCompletes(t *testing.T) {
 		}
 	})
 }
+
+func TestSchedulingMetadataPreservesClaudeAccountGroupFields(t *testing.T) {
+	base := time.Date(2026, time.January, 4, 12, 0, 0, 0, time.UTC)
+	accountA := uuid.NewString()
+	accountB := uuid.NewString()
+	orgA := uuid.NewString()
+	orgB := uuid.NewString()
+	loginPrimary := base.Format(time.RFC3339Nano)
+	loginStandby := base.Add(time.Minute).Format(time.RFC3339Nano)
+	loginB := base.Add(2 * time.Minute).Format(time.RFC3339Nano)
+
+	// Give the earlier login a later ID so login-order ranking depends on logged_in_at surviving projection.
+	aPrimary := claudeLoginAuth("sched-meta-a-2", " "+accountA+" ", base)
+	aPrimary.Metadata["organization_uuid"] = " " + orgA + " "
+	aPrimary.Metadata[MetadataKeyLoginAt] = " " + loginPrimary + " "
+	aPrimary.Metadata["access_token"] = "secret-access"
+	aPrimary.Metadata["id_token"] = "secret-id"
+
+	aStandby := claudeLoginAuth("sched-meta-a-1", accountA, base.Add(time.Minute))
+	aStandby.Metadata["organization_uuid"] = orgA
+	aStandby.Metadata[MetadataKeyLoginAt] = loginStandby
+
+	b1 := claudeLoginAuth("sched-meta-b-1", accountB, base.Add(2*time.Minute))
+	b1.Metadata["organization_uuid"] = orgB
+	b1.Metadata[MetadataKeyLoginAt] = loginB
+
+	proj := func(orig *Auth) *Auth {
+		return &Auth{
+			ID:       orig.ID,
+			Provider: orig.Provider,
+			Status:   orig.Status,
+			Metadata: orig.SchedulingMetadata(),
+		}
+	}
+
+	projPrimary := proj(aPrimary)
+	projStandby := proj(aStandby)
+	projB := proj(b1)
+
+	if got := projPrimary.Metadata["account_uuid"]; got != accountA {
+		t.Fatalf("projected account_uuid = %v, want %q", got, accountA)
+	}
+	if got := projPrimary.Metadata["organization_uuid"]; got != orgA {
+		t.Fatalf("projected organization_uuid = %v, want %q", got, orgA)
+	}
+	if got := projPrimary.Metadata[MetadataKeyLoginAt]; got != loginPrimary {
+		t.Fatalf("projected %s = %v, want %q", MetadataKeyLoginAt, got, loginPrimary)
+	}
+	if _, ok := projPrimary.Metadata[claudeRenewalHintKey]; !ok {
+		t.Fatalf("projected metadata missing %s", claudeRenewalHintKey)
+	}
+	for _, secretKey := range []string{"access_token", "refresh_token", "id_token"} {
+		if _, leaked := projPrimary.Metadata[secretKey]; leaked {
+			t.Fatalf("projected metadata leaked secret key %q", secretKey)
+		}
+	}
+
+	if AccountGroupKey(projPrimary) != AccountGroupKey(aPrimary) || AccountGroupKey(projStandby) != AccountGroupKey(aStandby) || AccountGroupKey(projB) != AccountGroupKey(b1) {
+		t.Fatalf("projected AccountGroupKey mismatch: (%q,%q,%q) vs (%q,%q,%q)",
+			AccountGroupKey(projPrimary), AccountGroupKey(projStandby), AccountGroupKey(projB),
+			AccountGroupKey(aPrimary), AccountGroupKey(aStandby), AccountGroupKey(b1))
+	}
+	if !AccountLoginBefore(projPrimary, projStandby) || AccountLoginBefore(projStandby, projPrimary) {
+		t.Fatalf("projected AccountLoginBefore failed to preserve login order between %s and %s", projPrimary.ID, projStandby.ID)
+	}
+
+	candidates := []*Auth{projPrimary, projStandby, projB}
+
+	wrr := &WeightedRoundRobinSelector{}
+	wrrCounts := make(map[string]int)
+	for range 4 {
+		id, finish := wrr.ReserveCandidates("claude:test-model", candidates, "")
+		if id == "" || finish == nil {
+			t.Fatalf("ReserveCandidates returned empty (%q, %v)", id, finish)
+		}
+		finish(true)
+		wrrCounts[id]++
+	}
+	if wrrCounts[projPrimary.ID] != 2 || wrrCounts[projB.ID] != 2 || wrrCounts[projStandby.ID] != 0 {
+		t.Fatalf("projected ReserveCandidates counts = %v, want {%s:2 %s:2 %s:0}", wrrCounts, projPrimary.ID, projB.ID, projStandby.ID)
+	}
+
+	rr := &RoundRobinSelector{}
+	rrCounts := make(map[string]int)
+	for range 4 {
+		picked, errPick := rr.Pick(context.Background(), "claude", accountGroupTestModel, cliproxyexecutor.Options{}, candidates)
+		if errPick != nil || picked == nil {
+			t.Fatalf("RoundRobinSelector.Pick failed: picked=%v err=%v", picked, errPick)
+		}
+		rrCounts[picked.ID]++
+	}
+	if rrCounts[projPrimary.ID] != 2 || rrCounts[projB.ID] != 2 || rrCounts[projStandby.ID] != 0 {
+		t.Fatalf("projected RoundRobinSelector.Pick counts = %v, want {%s:2 %s:2 %s:0}", rrCounts, projPrimary.ID, projB.ID, projStandby.ID)
+	}
+}
