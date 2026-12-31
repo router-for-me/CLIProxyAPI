@@ -30,11 +30,14 @@ func (memoryJournalStore) List(context.Context) ([]*cliproxyauth.Auth, error)   
 func (memoryJournalStore) Save(context.Context, *cliproxyauth.Auth) (string, error) { return "", nil }
 func (memoryJournalStore) Delete(context.Context, string) error                     { return nil }
 
-func offlineClaudeClient(t *testing.T, calls *int) *http.Client {
+// offlineClaudeClient fails every request and counts those sent to the token endpoint, the only ones that spend a refresh grant. A refresh also looks up the account profile after it adopts a receipt, which is not counted.
+func offlineClaudeClient(t *testing.T, tokenCalls *int) *http.Client {
 	t.Helper()
-	return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		*calls++
-		return nil, errors.New("unexpected upstream OAuth request")
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() == claudeauth.RefreshTokenURL {
+			*tokenCalls++
+		}
+		return nil, errors.New("offline test client")
 	})}
 }
 
@@ -128,7 +131,7 @@ func TestRefreshClaudeAndRefreshCredentialPendingPeerDeferral(t *testing.T) {
 		t.Fatalf("adopted refresh_token = %v, want refresh-pending-1", got)
 	}
 	if calls != 0 {
-		t.Fatalf("pending checks and receipt adoption sent %d upstream OAuth requests", calls)
+		t.Fatalf("pending checks and receipt adoption sent %d token requests", calls)
 	}
 
 	// A non-pending unknown outcome (such as transport) must still reject the grant.
@@ -296,7 +299,7 @@ func TestRefreshCredentialReusesFileTokenStoreJournalResolver(t *testing.T) {
 		t.Fatalf("adopted access_token = %v, want access-filestore-1", got)
 	}
 	if calls != 0 {
-		t.Fatalf("receipt adoption sent %d upstream OAuth requests", calls)
+		t.Fatalf("receipt adoption sent %d token requests", calls)
 	}
 	if _, errStat := os.Stat(filepath.Join(subDir, ".codex-refresh")); !os.IsNotExist(errStat) {
 		t.Fatalf("expected no subdirectory refresh journal at %s, stat err=%v", filepath.Join(subDir, ".codex-refresh"), errStat)
@@ -409,7 +412,7 @@ func TestRefreshCredentialClaimFailureRecoversWithoutReplayingClaim(t *testing.T
 			t.Fatalf("adopted access_token = %v, want access-claim-1", got)
 		}
 		if calls != 0 {
-			t.Fatalf("receipt adoption sent %d upstream OAuth requests", calls)
+			t.Fatalf("receipt adoption sent %d token requests", calls)
 		}
 	})
 
