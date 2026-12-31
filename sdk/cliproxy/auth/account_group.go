@@ -1562,6 +1562,12 @@ func (m *Manager) recordAccountGroupQuotaLocked(group, modelKey string, credenti
 	if !credentialScope && modelKey == "" {
 		credentialScope = true
 	}
+	if !credentialScope {
+		modelKey = canonicalModelKey(modelKey)
+		if modelKey == "" {
+			return
+		}
+	}
 	if m == nil || group == "" || !cooldown.Exceeded || !cooldown.NextRecoverAt.After(now) {
 		return
 	}
@@ -1578,7 +1584,10 @@ func (m *Manager) recordAccountGroupQuotaLocked(group, modelKey string, credenti
 		}
 		entry = gs.models[modelKey]
 		if entry == nil {
-			entry = &accountGroupQuotaEntry{}
+			entry = &accountGroupQuotaEntry{
+				resetSeq: gs.allModelsResetSeq,
+				resetAt:  gs.allModelsResetAt,
+			}
 			gs.models[modelKey] = entry
 		}
 	}
@@ -1826,7 +1835,7 @@ func (m *Manager) resetAccountGroupQuotaLocked(group string, resetSeq uint64, no
 	}
 }
 
-func foldAccountGroupQuotaFence(entry *accountGroupQuotaEntry, resetSeq uint64, resetAt time.Time) {
+func foldAccountGroupQuotaFenceWithUntracked(entry *accountGroupQuotaEntry, resetSeq uint64, resetAt time.Time, allowUntrackedClear bool) {
 	if entry == nil {
 		return
 	}
@@ -1840,13 +1849,17 @@ func foldAccountGroupQuotaFence(entry *accountGroupQuotaEntry, resetSeq uint64, 
 	if entry.cooldown.Exceeded &&
 		((entry.recordedSeq > 0 && entry.resetSeq > 0 && entry.recordedSeq <= entry.resetSeq) ||
 			(!entry.observedAt.IsZero() && !entry.resetAt.IsZero() && !entry.observedAt.After(entry.resetAt)) ||
-			(advances && entry.recordedSeq == 0 && entry.observedAt.IsZero())) {
+			(allowUntrackedClear && advances && entry.recordedSeq == 0 && entry.observedAt.IsZero())) {
 		entry.cooldown = QuotaState{}
 		entry.lastErr = nil
 		entry.statusMessage = ""
 		entry.recordedSeq = 0
 		entry.observedAt = time.Time{}
 	}
+}
+
+func foldAccountGroupQuotaFence(entry *accountGroupQuotaEntry, resetSeq uint64, resetAt time.Time) {
+	foldAccountGroupQuotaFenceWithUntracked(entry, resetSeq, resetAt, true)
 }
 
 func (m *Manager) foldAuthAccountGroupRecoveryFencesLocked(auth *Auth) {
@@ -1863,15 +1876,17 @@ func (m *Manager) foldAuthAccountGroupRecoveryFencesLocked(auth *Auth) {
 	}
 	if auth.fullQuotaResetSeq > 0 || !auth.FullQuotaResetAt.IsZero() {
 		gs := m.ensureAccountGroupQuotaStateLocked(group)
+		allModelsAdvances := (auth.fullQuotaResetSeq > 0 && auth.fullQuotaResetSeq > gs.allModelsResetSeq) ||
+			(!auth.FullQuotaResetAt.IsZero() && auth.FullQuotaResetAt.After(gs.allModelsResetAt))
 		if auth.fullQuotaResetSeq > gs.allModelsResetSeq {
 			gs.allModelsResetSeq = auth.fullQuotaResetSeq
 		}
 		if !auth.FullQuotaResetAt.IsZero() {
 			gs.allModelsResetAt = laterTime(gs.allModelsResetAt, auth.FullQuotaResetAt)
 		}
-		foldAccountGroupQuotaFence(&gs.credential, auth.fullQuotaResetSeq, auth.FullQuotaResetAt)
+		foldAccountGroupQuotaFenceWithUntracked(&gs.credential, auth.fullQuotaResetSeq, auth.FullQuotaResetAt, allModelsAdvances)
 		for _, entry := range gs.models {
-			foldAccountGroupQuotaFence(entry, auth.fullQuotaResetSeq, auth.FullQuotaResetAt)
+			foldAccountGroupQuotaFenceWithUntracked(entry, auth.fullQuotaResetSeq, auth.FullQuotaResetAt, allModelsAdvances)
 		}
 	}
 	if len(auth.ModelStates) == 0 {
@@ -1884,9 +1899,13 @@ func (m *Manager) foldAuthAccountGroupRecoveryFencesLocked(auth *Auth) {
 		}
 	}
 	sort.Strings(modelKeys)
-	for _, modelKey := range modelKeys {
-		state := auth.ModelStates[modelKey]
+	for _, rawModelKey := range modelKeys {
+		state := auth.ModelStates[rawModelKey]
 		if state == nil {
+			continue
+		}
+		modelKey := canonicalModelKey(rawModelKey)
+		if modelKey == "" {
 			continue
 		}
 		resetSeq := state.quotaResetSeq
@@ -1904,7 +1923,10 @@ func (m *Manager) foldAuthAccountGroupRecoveryFencesLocked(auth *Auth) {
 			}
 			entry := gs.models[modelKey]
 			if entry == nil {
-				entry = &accountGroupQuotaEntry{}
+				entry = &accountGroupQuotaEntry{
+					resetSeq: gs.allModelsResetSeq,
+					resetAt:  gs.allModelsResetAt,
+				}
 				gs.models[modelKey] = entry
 			}
 			foldAccountGroupQuotaFence(entry, resetSeq, resetAt)
@@ -2003,6 +2025,7 @@ func (m *Manager) applyRetainedAccountGroupQuotasWithConfigLocked(target *Auth, 
 	if gs == nil {
 		return false
 	}
+	m.foldAuthAccountGroupRecoveryFencesLocked(target)
 	changed := false
 	if gs.credential.cooldown.Exceeded && gs.credential.cooldown.NextRecoverAt.After(now) &&
 		!m.accountGroupQuotaFencedLocked(group, "", true, gs.credential.recordedSeq, gs.credential.observedAt) {
@@ -2047,6 +2070,12 @@ func (m *Manager) inheritAccountGroupCooldownsLocked(target *Auth, now time.Time
 	}
 	if len(peers) == 0 && m.accountGroupQuotas[group] == nil {
 		return false
+	}
+	if m.accountGroupQuotas[group] != nil {
+		m.foldAuthAccountGroupRecoveryFencesLocked(target)
+		for _, peer := range peers {
+			m.foldAuthAccountGroupRecoveryFencesLocked(peer)
+		}
 	}
 	changed := inheritAccountGroupQuotaCooldowns(target, peers, m.accountGroupQuotas[group], now, CredentialResultPolicy{})
 	if m.applyRetainedAccountGroupQuotasLocked(target, group, now) {
@@ -2098,6 +2127,11 @@ func (m *Manager) reconcileAccountGroupCooldownsWithConfigLocked(cfg *internalco
 	for _, group := range groupKeys {
 		members := groups[group]
 		allPeers := allPeersByGroup[group]
+		if m.accountGroupQuotas[group] != nil {
+			for _, peer := range allPeers {
+				m.foldAuthAccountGroupRecoveryFencesLocked(peer)
+			}
+		}
 		gs := m.accountGroupQuotas[group]
 		sort.Slice(members, func(i, j int) bool { return members[i].ID < members[j].ID })
 		changedSet := reconcileAccountGroupMembers(members, allPeers, gs, now)

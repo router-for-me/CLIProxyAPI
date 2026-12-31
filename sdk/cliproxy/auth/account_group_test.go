@@ -16774,3 +16774,181 @@ func TestAccountGroupSDKReleaseRevalidatesAgainstNewerPeerQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountGroupRetainedQuotaHonorsIncomingResetFences(t *testing.T) {
+	base := time.Date(2026, time.January, 31, 2, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	retryMinute := time.Minute
+	quotaErr := &Error{Code: "rate_limit_error", Message: "quota exceeded", HTTPStatus: http.StatusTooManyRequests}
+
+	newLogin := func(id, accountUUID, orgUUID string, offset time.Duration) *Auth {
+		auth := claudeLoginAuth(id, accountUUID, base.Add(offset))
+		auth.Metadata["organization_uuid"] = orgUUID
+		return auth
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "full reset clears untracked retained credential quota", credentialScope: true},
+		{name: "full reset clears untracked retained model quota", credentialScope: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			account, org := uuid.NewString(), uuid.NewString()
+			model := "claude-ret-full-" + uuid.NewString()
+			mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+
+			a := newLogin("ret-full-a-"+uuid.NewString(), account, org, 0)
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), a); errReg != nil {
+				t.Fatalf("Register(a): %v", errReg)
+			}
+			mgr.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+			if !mgr.RemoveIf(ctx, a.ID, nil) {
+				t.Fatalf("RemoveIf(a) returned false")
+			}
+
+			b := newLogin("ret-full-b-"+uuid.NewString(), account, org, time.Minute)
+			ResetAccountGroupCredentialQuota(b, nil, nil, 0, time.Now().Add(time.Second))
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), b); errReg != nil {
+				t.Fatalf("Register(b): %v", errReg)
+			}
+			assertAccountGroupBlocked(t, mgr, b.ID, model, false)
+
+			c := newLogin("ret-full-c-"+uuid.NewString(), account, org, 2*time.Minute)
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), c); errReg != nil {
+				t.Fatalf("Register(c): %v", errReg)
+			}
+			assertAccountGroupBlocked(t, mgr, c.ID, model, false)
+		})
+	}
+
+	t.Run("named model reset clears only matching untracked retained model quota", func(t *testing.T) {
+		ctx := context.Background()
+		account, org := uuid.NewString(), uuid.NewString()
+		model1 := "claude-ret-m1-" + uuid.NewString()
+		model2 := "claude-ret-m2-" + uuid.NewString()
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+
+		a := newLogin("ret-nm-a-"+uuid.NewString(), account, org, 0)
+		if _, errReg := mgr.Register(WithSkipPersist(ctx), a); errReg != nil {
+			t.Fatalf("Register(a): %v", errReg)
+		}
+		for _, m := range []string{model1, model2} {
+			mgr.MarkResult(ctx, Result{
+				AuthID:     a.ID,
+				Provider:   "claude",
+				Model:      m,
+				Success:    false,
+				RetryAfter: &retryHour,
+				Error:      quotaErr,
+			})
+		}
+		if !mgr.RemoveIf(ctx, a.ID, nil) {
+			t.Fatalf("RemoveIf(a) returned false")
+		}
+
+		b := newLogin("ret-nm-b-"+uuid.NewString(), account, org, time.Minute)
+		ResetAccountGroupCredentialQuota(b, nil, []string{model1}, 0, time.Now().Add(time.Second))
+		if _, errReg := mgr.Register(WithSkipPersist(ctx), b); errReg != nil {
+			t.Fatalf("Register(b): %v", errReg)
+		}
+		assertAccountGroupBlocked(t, mgr, b.ID, model1, false)
+		assertAccountGroupBlocked(t, mgr, b.ID, model2, true)
+	})
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "incoming verify fence clears untracked retained credential quota", credentialScope: true},
+		{name: "incoming verify fence clears untracked retained model quota", credentialScope: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			account, org := uuid.NewString(), uuid.NewString()
+			model := "claude-ret-ver-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+
+			a := newLogin("ret-ver-a-"+uuid.NewString(), account, org, 0)
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), a); errReg != nil {
+				t.Fatalf("Register(a): %v", errReg)
+			}
+			mgr.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+			if !mgr.RemoveIf(ctx, a.ID, nil) {
+				t.Fatalf("RemoveIf(a) returned false")
+			}
+
+			b := newLogin("ret-ver-b-"+uuid.NewString(), account, org, time.Minute)
+			fenceAt := time.Now().Add(time.Second)
+			if tc.credentialScope {
+				b.QuotaResetAt = fenceAt
+			} else {
+				b.ModelStates = map[string]*ModelState{
+					modelKey: {
+						Status:            StatusActive,
+						QuotaResetFenceAt: fenceAt,
+					},
+				}
+			}
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), b); errReg != nil {
+				t.Fatalf("Register(b): %v", errReg)
+			}
+			assertAccountGroupBlocked(t, mgr, b.ID, model, false)
+		})
+	}
+
+	t.Run("post-reset unsequenced quota on previously unseen model survives RemoveIf", func(t *testing.T) {
+		ctx := context.Background()
+		account, org := uuid.NewString(), uuid.NewString()
+		modelUnseen := "claude-ret-unseen-" + uuid.NewString()
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+
+		a := newLogin("ret-unseen-a-"+uuid.NewString(), account, org, 0)
+		if _, errReg := mgr.Register(WithSkipPersist(ctx), a); errReg != nil {
+			t.Fatalf("Register(a): %v", errReg)
+		}
+		if _, _, errReset := mgr.ResetQuota(ctx, a.ID); errReset != nil {
+			t.Fatalf("ResetQuota(a): %v", errReset)
+		}
+		resetSnap := mustAccountGroupAuth(t, mgr, a.ID)
+
+		mgr.MarkResult(ctx, Result{
+			AuthID:     a.ID,
+			Provider:   "claude",
+			Model:      modelUnseen,
+			Success:    false,
+			RetryAfter: &retryMinute,
+			Error:      quotaErr,
+		})
+		if !mgr.RemoveIf(ctx, a.ID, nil) {
+			t.Fatalf("RemoveIf(a) returned false")
+		}
+
+		b := newLogin("ret-unseen-b-"+uuid.NewString(), account, org, time.Minute)
+		b.fullQuotaResetSeq = resetSnap.fullQuotaResetSeq
+		b.FullQuotaResetAt = resetSnap.FullQuotaResetAt
+		if _, errReg := mgr.Register(WithSkipPersist(ctx), b); errReg != nil {
+			t.Fatalf("Register(b): %v", errReg)
+		}
+		assertAccountGroupBlocked(t, mgr, b.ID, modelUnseen, true)
+	})
+}
