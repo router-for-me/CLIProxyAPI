@@ -13275,3 +13275,248 @@ func TestAccountGroupUnsequencedDelayedSweepRevalidatesAgainstCurrentQuota(t *te
 		}
 	}
 }
+
+func TestAccountGroupDelayedReleaseRevalidatesAgainstCurrentQuota(t *testing.T) {
+	base := time.Date(2026, time.January, 30, 16, 0, 0, 0, time.UTC)
+	retryHour := time.Hour
+	retryMin := time.Minute
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+
+	for _, scope := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential", credentialScope: true},
+		{name: "model", credentialScope: false},
+	} {
+		for _, mode := range []struct {
+			name           string
+			replacementOn  string
+			removeReporter bool
+			expectCleared  bool
+		}{
+			{name: "no replacement clears sibling", expectCleared: true},
+			{name: "replacement on live reporter keeps sibling quota", replacementOn: "a"},
+			{name: "replacement on removed reporter keeps sibling quota", replacementOn: "a", removeReporter: true},
+			{name: "replacement on sibling keeps sibling quota", replacementOn: "b"},
+		} {
+			t.Run("verify/"+scope.name+"/"+mode.name, func(t *testing.T) {
+				ctx := context.Background()
+				accountA := uuid.NewString()
+				model := "claude-delayed-rel-" + uuid.NewString()
+				modelKey := canonicalModelKey(model)
+				a := claudeLoginAuth("dr-a-"+uuid.NewString(), accountA, base)
+				b := claudeLoginAuth("dr-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+				mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+				for _, auth := range []*Auth{a, b} {
+					if _, errReg := mgr.Register(WithSkipPersist(ctx), auth); errReg != nil {
+						t.Fatalf("Register(%s): %v", auth.ID, errReg)
+					}
+				}
+
+				mgr.MarkResult(ctx, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: scope.credentialScope,
+					RetryAfter:      &retryHour,
+					Error:           quotaErr,
+				})
+
+				// Pause legacy unsequenced verify after releasing reporter a and group state.
+				mgr.mu.Lock()
+				liveA := mgr.auths[a.ID]
+				eff := applyCredentialResult(ctx, liveA, Result{
+					AuthID:            a.ID,
+					Provider:          "claude",
+					Model:             model,
+					Success:           true,
+					OperatorVerify:    scope.credentialScope,
+					CompletedResponse: true,
+				}, modelKey, time.Now(), nil, CredentialResultPolicy{}, false, mgr.currentExecutionSeq)
+				if scope.credentialScope {
+					mgr.releaseAccountGroupQuotaLocked(accountGroupKey(liveA), "", true, 0, 0, time.Time{}, time.Time{}, time.Now())
+				} else {
+					mgr.releaseAccountGroupQuotaLocked(accountGroupKey(liveA), modelKey, false, 0, 0, time.Time{}, time.Time{}, time.Now())
+				}
+				aSnap := liveA.Clone()
+				mgr.mu.Unlock()
+				if scope.credentialScope && !eff.releasedCredentialQuota {
+					t.Fatalf("expected credential quota release on a")
+				}
+				if !scope.credentialScope && !eff.releasedModelQuota {
+					t.Fatalf("expected model quota release on a")
+				}
+
+				var expectedRecover time.Time
+				if mode.replacementOn != "" {
+					targetID := a.ID
+					if mode.replacementOn == "b" {
+						targetID = b.ID
+					}
+					mgr.MarkResult(ctx, Result{
+						AuthID:          targetID,
+						Provider:        "claude",
+						Model:           model,
+						Success:         false,
+						CredentialScope: scope.credentialScope,
+						RetryAfter:      &retryMin,
+						Error:           quotaErr,
+					})
+					gotB := mustAccountGroupAuth(t, mgr, b.ID)
+					if scope.credentialScope {
+						expectedRecover = gotB.Quota.NextRecoverAt
+					} else if st := existingModelState(gotB, modelKey); st != nil {
+						expectedRecover = st.Quota.NextRecoverAt
+					}
+					if expectedRecover.IsZero() {
+						t.Fatalf("expected active quota on sibling b after replacement 429 on %s", targetID)
+					}
+					if mode.removeReporter {
+						if !mgr.RemoveIf(ctx, a.ID, nil) {
+							t.Fatalf("RemoveIf(%s) returned false", a.ID)
+						}
+					}
+				}
+
+				if scope.credentialScope {
+					mgr.releaseAccountGroupSiblingQuota(ctx, aSnap, 0, time.Time{}, time.Time{})
+				} else {
+					mgr.releaseAccountGroupSiblingModelQuota(ctx, aSnap, modelKey, model, 0, time.Time{}, time.Time{})
+				}
+
+				gotB := mustAccountGroupAuth(t, mgr, b.ID)
+				var exceeded bool
+				var gotRecover time.Time
+				if scope.credentialScope {
+					exceeded = gotB.Quota.Exceeded
+					gotRecover = gotB.Quota.NextRecoverAt
+				} else if stB := existingModelState(gotB, modelKey); stB != nil {
+					exceeded = stB.Quota.Exceeded
+					gotRecover = stB.Quota.NextRecoverAt
+				}
+				if mode.expectCleared {
+					if exceeded {
+						t.Fatalf("delayed unsequenced release did not clear b: recover=%v", gotRecover)
+					}
+					return
+				}
+				if !exceeded || !gotRecover.Equal(expectedRecover) {
+					t.Fatalf("delayed unsequenced release clobbered replacement quota on b: exceeded=%v recover=%v want=%v", exceeded, gotRecover, expectedRecover)
+				}
+			})
+		}
+	}
+
+	t.Run("reset/preserves replacement credential quota", func(t *testing.T) {
+		ctx := context.Background()
+		accountA := uuid.NewString()
+		model := "claude-delayed-reset-cred-" + uuid.NewString()
+		a := claudeLoginAuth("drr-cred-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("drr-cred-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		mgr.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryHour,
+			Error:           quotaErr,
+		})
+		resetTime := time.Now()
+		mgr.mu.Lock()
+		liveA := mgr.auths[a.ID]
+		ResetCredentialQuota(liveA, nil, resetTime)
+		liveA.QuotaResetAt = resetTime
+		mgr.resetAccountGroupQuotaLocked(accountGroupKey(liveA), 0, resetTime)
+		aSnap := liveA.Clone()
+		mgr.mu.Unlock()
+
+		mgr.MarkResult(ctx, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryMin,
+			Error:           quotaErr,
+		})
+		expectedRecover := mustAccountGroupAuth(t, mgr, b.ID).Quota.NextRecoverAt
+
+		mgr.resetAccountGroupSiblingQuotas(ctx, aSnap, 0, resetTime)
+
+		gotB := mustAccountGroupAuth(t, mgr, b.ID)
+		if !gotB.Quota.Exceeded || !gotB.Quota.NextRecoverAt.Equal(expectedRecover) {
+			t.Fatalf("delayed reset sweep cleared replacement credential quota on b: quota=%+v want=%v", gotB.Quota, expectedRecover)
+		}
+	})
+
+	t.Run("reset/preserves replacement model quota and clears unrelated model", func(t *testing.T) {
+		ctx := context.Background()
+		accountA := uuid.NewString()
+		model1 := "claude-delayed-reset-m1-" + uuid.NewString()
+		model2 := "claude-delayed-reset-m2-" + uuid.NewString()
+		key1 := canonicalModelKey(model1)
+		key2 := canonicalModelKey(model2)
+		a := claudeLoginAuth("drr-mod-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("drr-mod-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := mgr.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		for _, m := range []string{model1, model2} {
+			mgr.MarkResult(ctx, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           m,
+				Success:         false,
+				CredentialScope: false,
+				RetryAfter:      &retryHour,
+				Error:           quotaErr,
+			})
+		}
+		resetTime := time.Now()
+		mgr.mu.Lock()
+		liveA := mgr.auths[a.ID]
+		ResetCredentialQuota(liveA, nil, resetTime)
+		liveA.QuotaResetAt = resetTime
+		mgr.resetAccountGroupQuotaLocked(accountGroupKey(liveA), 0, resetTime)
+		aSnap := liveA.Clone()
+		mgr.mu.Unlock()
+
+		mgr.MarkResult(ctx, Result{
+			AuthID:          b.ID,
+			Provider:        "claude",
+			Model:           model1,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryMin,
+			Error:           quotaErr,
+		})
+		expectedRecover := existingModelState(mustAccountGroupAuth(t, mgr, b.ID), key1).Quota.NextRecoverAt
+
+		mgr.resetAccountGroupSiblingQuotas(ctx, aSnap, 0, resetTime)
+
+		gotB := mustAccountGroupAuth(t, mgr, b.ID)
+		if st1 := existingModelState(gotB, key1); st1 == nil || !st1.Quota.Exceeded || !st1.Quota.NextRecoverAt.Equal(expectedRecover) {
+			t.Fatalf("delayed reset sweep cleared replacement model1 quota on b: %+v want=%v", st1, expectedRecover)
+		}
+		if st2 := existingModelState(gotB, key2); st2 != nil && st2.Quota.Exceeded {
+			t.Fatalf("delayed reset sweep kept unrelated model2 quota on b: %+v", st2)
+		}
+	})
+}
