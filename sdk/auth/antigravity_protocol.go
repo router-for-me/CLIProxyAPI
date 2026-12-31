@@ -45,6 +45,13 @@ func IsAntigravityHardBillingReason(reason string) bool {
 	return antigravity.IsAntigravityHardBillingReason(reason)
 }
 
+// IsAntigravityTransientNotFoundError identifies Google Cloud Code / ESF's
+// generic transient 404 NOT_FOUND ("Requested entity was not found.") without
+// typed ErrorInfo or denial details.
+func IsAntigravityTransientNotFoundError(status int, body []byte) bool {
+	return antigravity.IsAntigravityTransientNotFoundError(status, body)
+}
+
 // ShouldOmitAntigravityUserProjectHeader applies the account and host rules.
 func ShouldOmitAntigravityUserProjectHeader(mode, endpoint string) bool {
 	return antigravity.ShouldOmitAntigravityUserProjectHeader(mode, endpoint)

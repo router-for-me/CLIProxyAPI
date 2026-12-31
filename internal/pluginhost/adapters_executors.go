@@ -44,20 +44,52 @@ type executorRegistration struct {
 	adapter  *executorAdapter
 }
 
-func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelProviderRegistry) {
-	if h == nil || manager == nil {
-		return
-	}
+type executorArbitrationInput struct {
+	records              []capabilityRecord
+	fused                map[string]bool
+	registrations        []pluginModelRegistration
+	primaryRegByPlugin   map[string]pluginModelRegistration
+	allRegsByPlugin      map[string][]pluginModelRegistration
+	execProviderByPlugin map[string]string
+	oauthProvsByPlugin   map[string][]string
+}
 
-	snap := h.Snapshot()
-	records := h.activeRecordsFromSnapshot(snap)
-	registrations := h.snapshotModelRegistrations()
+type executorArbitrationPlan struct {
+	providerModels             map[string][]*registry.ModelInfo
+	staticAppendProviderModels map[string][]*registry.ModelInfo
+	executorStaticModels       map[string]map[string][]*registry.ModelInfo
+	executorRegistrations      []executorRegistration
+	nextProviders              map[string]struct{}
+	modelClientRegistrations   []modelClientRegistration
+	nextModelClients           map[string]struct{}
+	nativeProviders            map[string]bool
+}
+
+func (h *Host) planExecutorState(
+	input executorArbitrationInput,
+	manager executorManager,
+	modelRegistry modelProviderRegistry,
+) executorArbitrationPlan {
 	selectedModels := make(map[string][]*registry.ModelInfo)
 	providerModels := make(map[string][]*registry.ModelInfo)
 	staticAppendProviderModels := make(map[string][]*registry.ModelInfo)
 	claimedModels := make(map[string]struct{})
 	claimedProviders := make(map[string]string)
-	for _, registration := range registrations {
+	nativeProviders := make(map[string]bool)
+
+	isNativeProvider := func(provider string) bool {
+		if provider == "" {
+			return false
+		}
+		if cached, ok := nativeProviders[provider]; ok {
+			return cached
+		}
+		isNative := h.providerHasNativeExecutor(manager, provider)
+		nativeProviders[provider] = isNative
+		return isNative
+	}
+
+	for _, registration := range input.registrations {
 		if registration.hasExecutor {
 			continue
 		}
@@ -66,7 +98,7 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 		// Reserve native catalog models before plugin arbitration, independently of
 		// credential publication or exclusions. This preserves native priority without
 		// publishing availability, which remains credential-bound.
-		if h.providerHasNativeExecutor(manager, registration.provider) {
+		if isNativeProvider(registration.provider) {
 			for _, model := range registration.models {
 				if model != nil {
 					if modelID := strings.TrimSpace(model.ID); modelID != "" {
@@ -76,31 +108,51 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 			}
 		}
 	}
-	for _, record := range records {
+
+	for _, record := range input.records {
 		executor := record.plugin.Capabilities.Executor
-		if executor == nil || h.isPluginFused(record.id) {
+		if executor == nil || input.fused[record.id] {
 			continue
 		}
-		provider, okProvider := h.executorProvider(record, executor)
-		if !okProvider {
-			continue
-		}
+		provider := input.execProviderByPlugin[record.id]
 		if !executorScopeAllowsStaticModels(record.plugin.Capabilities) {
+			if provider != "" && !isNativeProvider(provider) {
+				if _, claimed := claimedProviders[provider]; !claimed {
+					claimedProviders[provider] = record.id
+				}
+			}
+			for _, authID := range input.oauthProvsByPlugin[record.id] {
+				if authID == "" || isNativeProvider(authID) {
+					continue
+				}
+				if _, claimed := claimedProviders[authID]; !claimed {
+					claimedProviders[authID] = record.id
+				}
+			}
 			continue
 		}
-		registration := h.modelRegistration(record.id)
-		if h.providerHasNativeExecutor(manager, provider) {
+		if provider == "" {
+			continue
+		}
+		registration := input.primaryRegByPlugin[record.id]
+		if isNativeProvider(provider) {
 			appendModelsForProvider(providerModels, provider, registration.models)
 			appendModelsForProvider(staticAppendProviderModels, provider, registration.models)
 			continue
 		}
 		if len(registration.models) == 0 {
+			if _, claimed := claimedProviders[provider]; !claimed {
+				claimedProviders[provider] = record.id
+			}
 			continue
 		}
 		if owner := claimedProviders[provider]; owner != "" && owner != record.id {
 			continue
 		}
 		for _, model := range registration.models {
+			if model == nil {
+				continue
+			}
 			modelID := strings.TrimSpace(model.ID)
 			if modelID == "" {
 				continue
@@ -124,26 +176,23 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 	nextExecutorStaticModels := make(map[string]map[string][]*registry.ModelInfo)
 	executorRegistrations := make([]executorRegistration, 0)
 	modelClientRegistrations := make([]modelClientRegistration, 0)
-	for _, record := range records {
+	for _, record := range input.records {
 		executor := record.plugin.Capabilities.Executor
-		if executor == nil || h.isPluginFused(record.id) {
+		if executor == nil || input.fused[record.id] {
 			continue
 		}
 
 		allowsStatic := executorScopeAllowsStaticModels(record.plugin.Capabilities)
-		registration := h.modelRegistration(record.id)
+		registration := input.primaryRegByPlugin[record.id]
 		if allowsStatic && len(registration.models) > 0 && len(selectedModels[record.id]) == 0 {
 			continue
 		}
 
-		provider, okProvider := h.executorProvider(record, executor)
-		if h.isPluginFused(record.id) {
-			continue
-		}
-		if okProvider {
+		provider := input.execProviderByPlugin[record.id]
+		if provider != "" {
 			if _, seenProvider := seenProviders[provider]; !seenProvider {
 				seenProviders[provider] = struct{}{}
-				if !h.providerHasNativeExecutor(manager, provider) {
+				if !isNativeProvider(provider) {
 					nextProviders[provider] = struct{}{}
 					executorRegistrations = append(executorRegistrations, newExecutorAdapterRegistration(h, record, provider, executor))
 					if allowsStatic {
@@ -152,6 +201,7 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 						if len(selectedModels[record.id]) > 0 {
 							clientID := pluginExecutorModelClientID(record.id, provider)
 							modelClientRegistrations = append(modelClientRegistrations, modelClientRegistration{
+								pluginID: record.id,
 								clientID: clientID,
 								provider: provider,
 								models:   selectedModels[record.id],
@@ -167,7 +217,7 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 			}
 		}
 		if !allowsStatic {
-			for _, reg := range h.pluginRegistrations(record.id) {
+			for _, reg := range input.allRegsByPlugin[record.id] {
 				if _, seenCatalog := seenCatalogProviders[reg.provider]; seenCatalog {
 					continue
 				}
@@ -178,7 +228,7 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 				}
 			}
 		}
-		for _, authID := range h.recordOAuthExecutorProviders(record) {
+		for _, authID := range input.oauthProvsByPlugin[record.id] {
 			if authID == "" || authID == provider {
 				continue
 			}
@@ -186,14 +236,107 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 				continue
 			}
 			seenProviders[authID] = struct{}{}
-			if h.providerHasNativeExecutor(manager, authID) {
+			if isNativeProvider(authID) {
 				continue
 			}
 			nextProviders[authID] = struct{}{}
 			executorRegistrations = append(executorRegistrations, newExecutorAdapterRegistration(h, record, authID, executor))
 		}
 	}
-	h.commitExecutorState(snap, manager, modelRegistry, providerModels, staticAppendProviderModels, nextExecutorStaticModels, executorRegistrations, nextProviders, modelClientRegistrations, nextModelClients)
+
+	return executorArbitrationPlan{
+		providerModels:             providerModels,
+		staticAppendProviderModels: staticAppendProviderModels,
+		executorStaticModels:       nextExecutorStaticModels,
+		executorRegistrations:      executorRegistrations,
+		nextProviders:              nextProviders,
+		modelClientRegistrations:   modelClientRegistrations,
+		nextModelClients:           nextModelClients,
+		nativeProviders:            nativeProviders,
+	}
+}
+
+func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelProviderRegistry) {
+	if h == nil || manager == nil {
+		return
+	}
+
+	snap := h.Snapshot()
+	records := h.activeRecordsFromSnapshot(snap)
+	h.mu.Lock()
+	registrations := h.snapshotModelRegistrationsLocked()
+	primaryRegByPlugin := make(map[string]pluginModelRegistration, len(records))
+	allRegsByPlugin := make(map[string][]pluginModelRegistration, len(records))
+	modelProviderByPlugin := make(map[string]string, len(records))
+	fused := make(map[string]bool, len(records))
+	for _, record := range records {
+		reg := h.modelRegistrations[record.id]
+		reg.models = cloneRegistryModels(reg.models)
+		primaryRegByPlugin[record.id] = reg
+		allRegsByPlugin[record.id] = h.pluginRegistrationsLocked(record.id)
+		modelProviderByPlugin[record.id] = normalizeProviderID(h.modelProviders[record.id])
+		fused[record.id] = h.isPluginFusedLocked(record.id)
+	}
+	h.mu.Unlock()
+
+	execProviderByPlugin := make(map[string]string, len(records))
+	resolvedIdentifiers := make(map[string]string, len(records))
+	oauthProvsByPlugin := make(map[string][]string, len(records))
+	for _, record := range records {
+		executor := record.plugin.Capabilities.Executor
+		if executor == nil || fused[record.id] || h.isPluginFused(record.id) {
+			fused[record.id] = true
+			continue
+		}
+		if !h.recordCurrent(record) {
+			continue
+		}
+		allowsStatic := executorScopeAllowsStaticModels(record.plugin.Capabilities)
+		var provider string
+		if allowsStatic {
+			provider = modelProviderByPlugin[record.id]
+		}
+		if provider == "" {
+			identifier, okIdentifier := h.callExecutorIdentifier(record.id, executor)
+			if !okIdentifier || h.isPluginFused(record.id) {
+				fused[record.id] = true
+				continue
+			}
+			normalized := normalizeProviderID(identifier)
+			if normalized != "" {
+				resolvedIdentifiers[record.id] = normalized
+			}
+			provider = normalized
+		}
+		if provider == "" {
+			provider = modelProviderByPlugin[record.id]
+		}
+		if provider != "" {
+			execProviderByPlugin[record.id] = provider
+		}
+		if executorScopeAllowsOAuthModels(record.plugin.Capabilities) && hasRecordAuthProvider(record) {
+			oauthProvs := h.recordOAuthExecutorProviders(record)
+			if h.isPluginFused(record.id) {
+				fused[record.id] = true
+				continue
+			}
+			if len(oauthProvs) > 0 {
+				oauthProvsByPlugin[record.id] = oauthProvs
+			}
+		}
+	}
+
+	plan := h.planExecutorState(executorArbitrationInput{
+		records:              records,
+		fused:                fused,
+		registrations:        registrations,
+		primaryRegByPlugin:   primaryRegByPlugin,
+		allRegsByPlugin:      allRegsByPlugin,
+		execProviderByPlugin: execProviderByPlugin,
+		oauthProvsByPlugin:   oauthProvsByPlugin,
+	}, manager, modelRegistry)
+
+	h.commitExecutorState(snap, manager, modelRegistry, plan, resolvedIdentifiers, oauthProvsByPlugin)
 }
 
 func (h *Host) recordOAuthExecutorProviders(record capabilityRecord) []string {
@@ -232,7 +375,14 @@ func pluginExecutorModelClientID(pluginID, provider string) string {
 	return "plugin:" + pluginID + ":" + provider + ":executor"
 }
 
-func (h *Host) commitExecutorState(snap *Snapshot, manager executorManager, modelRegistry modelRegistry, providerModels, staticAppendProviderModels map[string][]*registry.ModelInfo, executorStaticModels map[string]map[string][]*registry.ModelInfo, registrations []executorRegistration, nextProviders map[string]struct{}, modelClientRegistrations []modelClientRegistration, nextModelClients map[string]struct{}) {
+func (h *Host) commitExecutorState(
+	snap *Snapshot,
+	manager executorManager,
+	modelRegistry modelRegistry,
+	plan executorArbitrationPlan,
+	resolvedIdentifiers map[string]string,
+	oauthProvsByPlugin map[string][]string,
+) {
 	if h == nil || manager == nil {
 		return
 	}
@@ -243,30 +393,43 @@ func (h *Host) commitExecutorState(snap *Snapshot, manager executorManager, mode
 		return
 	}
 
-	h.providerModels = make(map[string][]*registryModelInfo, len(providerModels))
-	for provider, models := range providerModels {
+	h.providerModels = make(map[string][]*registryModelInfo, len(plan.providerModels))
+	for provider, models := range plan.providerModels {
 		h.providerModels[provider] = cloneRegistryModels(models)
 	}
-	h.staticAppendProviderModels = make(map[string][]*registryModelInfo, len(staticAppendProviderModels))
-	for provider, models := range staticAppendProviderModels {
+	h.staticAppendProviderModels = make(map[string][]*registryModelInfo, len(plan.staticAppendProviderModels))
+	for provider, models := range plan.staticAppendProviderModels {
 		h.staticAppendProviderModels[provider] = cloneRegistryModels(models)
 	}
-	h.executorStaticModels = make(map[string]map[string][]*registryModelInfo, len(executorStaticModels))
-	for pluginID, byProvider := range executorStaticModels {
+	h.executorStaticModels = make(map[string]map[string][]*registryModelInfo, len(plan.executorStaticModels))
+	for pluginID, byProvider := range plan.executorStaticModels {
 		copied := make(map[string][]*registryModelInfo, len(byProvider))
 		for provider, models := range byProvider {
 			copied[provider] = cloneRegistryModels(models)
 		}
 		h.executorStaticModels[pluginID] = copied
 	}
+	h.executorIdentifiers = make(map[string]string, len(resolvedIdentifiers))
+	for pluginID, identifier := range resolvedIdentifiers {
+		if identifier != "" {
+			h.executorIdentifiers[pluginID] = identifier
+		}
+	}
+	h.executorOAuthProviders = make(map[string][]string, len(oauthProvsByPlugin))
+	for pluginID, providers := range oauthProvsByPlugin {
+		if len(providers) > 0 {
+			h.executorOAuthProviders[pluginID] = cloneStringSlice(providers)
+		}
+	}
 
 	staleProviders := make([]string, 0)
 	for provider := range h.executorProviders {
-		if _, okProvider := nextProviders[provider]; !okProvider {
+		if _, okProvider := plan.nextProviders[provider]; !okProvider {
 			staleProviders = append(staleProviders, provider)
 		}
 	}
-	h.executorProviders = nextProviders
+	h.executorProviders = plan.nextProviders
+	nextModelClients := plan.nextModelClients
 	if nextModelClients == nil {
 		nextModelClients = make(map[string]struct{})
 	}
@@ -279,7 +442,7 @@ func (h *Host) commitExecutorState(snap *Snapshot, manager executorManager, mode
 	h.executorModelClientIDs = nextModelClients
 	h.mu.Unlock()
 
-	for _, registration := range registrations {
+	for _, registration := range plan.executorRegistrations {
 		if registration.adapter == nil || registration.provider == "" {
 			continue
 		}
@@ -296,7 +459,7 @@ func (h *Host) commitExecutorState(snap *Snapshot, manager executorManager, mode
 	if modelRegistry == nil {
 		return
 	}
-	for _, registration := range modelClientRegistrations {
+	for _, registration := range plan.modelClientRegistrations {
 		modelRegistry.RegisterClient(registration.clientID, registration.provider, registration.models)
 	}
 	for _, clientID := range staleModelClients {
@@ -334,13 +497,20 @@ func (h *Host) snapshotModelRegistrationsLocked() []pluginModelRegistration {
 	if h == nil {
 		return nil
 	}
-	pluginIDs := make([]string, 0, len(h.modelRegistrations)+len(h.pluginModelRegistrations))
-	seenPlugins := make(map[string]struct{}, len(h.modelRegistrations)+len(h.pluginModelRegistrations))
-	for pluginID := range h.modelRegistrations {
+	return snapshotModelRegistrationsFromMaps(h.modelRegistrations, h.pluginModelRegistrations)
+}
+
+func snapshotModelRegistrationsFromMaps(
+	modelRegistrations map[string]pluginModelRegistration,
+	pluginModelRegistrations map[string][]pluginModelRegistration,
+) []pluginModelRegistration {
+	pluginIDs := make([]string, 0, len(modelRegistrations)+len(pluginModelRegistrations))
+	seenPlugins := make(map[string]struct{}, len(modelRegistrations)+len(pluginModelRegistrations))
+	for pluginID := range modelRegistrations {
 		seenPlugins[pluginID] = struct{}{}
 		pluginIDs = append(pluginIDs, pluginID)
 	}
-	for pluginID := range h.pluginModelRegistrations {
+	for pluginID := range pluginModelRegistrations {
 		if _, exists := seenPlugins[pluginID]; !exists {
 			seenPlugins[pluginID] = struct{}{}
 			pluginIDs = append(pluginIDs, pluginID)
@@ -350,7 +520,7 @@ func (h *Host) snapshotModelRegistrationsLocked() []pluginModelRegistration {
 
 	registrations := make([]pluginModelRegistration, 0, len(pluginIDs))
 	for _, pluginID := range pluginIDs {
-		registrations = append(registrations, h.pluginRegistrationsLocked(pluginID)...)
+		registrations = append(registrations, pluginRegistrationsFromMaps(pluginID, modelRegistrations, pluginModelRegistrations)...)
 	}
 	sort.SliceStable(registrations, func(i, j int) bool {
 		if registrations[i].priority == registrations[j].priority {
@@ -362,9 +532,17 @@ func (h *Host) snapshotModelRegistrationsLocked() []pluginModelRegistration {
 }
 
 func (h *Host) pluginRegistrationsLocked(pluginID string) []pluginModelRegistration {
-	regs := h.pluginModelRegistrations[pluginID]
+	return pluginRegistrationsFromMaps(pluginID, h.modelRegistrations, h.pluginModelRegistrations)
+}
+
+func pluginRegistrationsFromMaps(
+	pluginID string,
+	modelRegistrations map[string]pluginModelRegistration,
+	pluginModelRegistrations map[string][]pluginModelRegistration,
+) []pluginModelRegistration {
+	regs := pluginModelRegistrations[pluginID]
 	if len(regs) == 1 {
-		if single, ok := h.modelRegistrations[pluginID]; ok && (single.pluginID != "" || single.provider != "" || len(single.models) > 0) {
+		if single, ok := modelRegistrations[pluginID]; ok && (single.pluginID != "" || single.provider != "" || len(single.models) > 0) {
 			single.models = cloneRegistryModels(single.models)
 			return []pluginModelRegistration{single}
 		}
@@ -377,7 +555,7 @@ func (h *Host) pluginRegistrationsLocked(pluginID string) []pluginModelRegistrat
 		}
 		return out
 	}
-	if single, ok := h.modelRegistrations[pluginID]; ok && (single.pluginID != "" || single.provider != "" || len(single.models) > 0) {
+	if single, ok := modelRegistrations[pluginID]; ok && (single.pluginID != "" || single.provider != "" || len(single.models) > 0) {
 		single.models = cloneRegistryModels(single.models)
 		return []pluginModelRegistration{single}
 	}

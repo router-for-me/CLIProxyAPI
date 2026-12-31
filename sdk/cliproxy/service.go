@@ -129,6 +129,7 @@ type Service struct {
 	pluginModelRefreshCalls            map[string]*pluginModelRefreshCall
 	pluginModelRefreshActive           map[string]chan struct{}
 	pluginPendingStaticSync            map[string]map[string]struct{}
+	pluginPendingPeerStaticSync        map[string]map[string]struct{}
 	pluginPendingAuthCleanup           map[string]map[string]struct{}
 	pluginModelRefreshWaiterJoinedHook func(pluginID string)
 	pluginModelRefreshQueuedHook       func(pluginID string)

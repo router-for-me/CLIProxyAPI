@@ -110,6 +110,10 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
 <td width="180"><a href="https://crab-ai.net/r/CLIPROXYAPI"><img src="./assets/crab.jpeg" alt="Crab AI" width="150"></a></td>
 <td><a href="https://crab-ai.net/r/CLIPROXYAPI">Crab AI</a> 是一站式 AI 大模型 API 中转与订阅自动充值平台。一个 API Key 即可无缝接入 GPT、Claude、Gemini、DeepSeek 等热门模型，坚持真实模型、低价无套路、倍率公开透明；同时支持主流 AI 订阅自动充值，<strong>Plus 低至 115 元/月起</strong>，多种支付方式随充随用。<br>👉 专属链接：<a href="https://crab-ai.net/r/CLIPROXYAPI">新用户首充享 10% 专属优惠</a></td>
 </tr>
+<tr>
+<td width="180"><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR"><img src="./assets/vmcard.png" alt="VMcard" width="150"></a></td>
+<td><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR">VMcard · AI 代开专用虚拟卡</a> 面向AI订阅工作室及中转站站长，支持 ChatGPT Plus/Pro、Claude、Gemini、Cursor 等 AI 订阅及批量代开。提供多地区 Visa/Mastercard 卡段，支持 USDT 充值、批量开卡及 API 自动化管理，开卡仅需 $1/张，充值费率 1%，可凭业务流水联系<a href="https://t.me/Vmcardio_yuki">商务经理</a>申请专属费率。</td>
+</tr>
 </tbody>
 </table>
 

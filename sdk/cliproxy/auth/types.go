@@ -200,6 +200,9 @@ type Auth struct {
 	nonAuthCredentialLastError   *Error    `json:"-"`
 	nonAuthCredentialRebindUntil time.Time `json:"-"`
 	nonQuotaCooldownUntil        time.Time `json:"-"`
+	transientNotFoundUntil       time.Time `json:"-"`
+	nonTransientNotFoundUntil    time.Time `json:"-"`
+	nonTransientNotFoundError    *Error    `json:"-"`
 	forceCooldownSeeded          bool      `json:"-"`
 
 	recentRequests recentRequestRing `json:"-"`
@@ -493,6 +496,9 @@ type ModelState struct {
 	nonCapacityCooldownUntil        time.Time `json:"-"`
 	nonAuthNonQuotaCooldownUntil    time.Time `json:"-"`
 	nonAuthNonCapacityCooldownUntil time.Time `json:"-"`
+	transientNotFoundUntil          time.Time `json:"-"`
+	nonTransientNotFoundUntil       time.Time `json:"-"`
+	nonTransientNotFoundError       *Error    `json:"-"`
 	forceCooldownSeeded             bool      `json:"-"`
 	// credentialQuotaShadow holds this model's independent (own-failure)
 	// cooldown layer while the outer fields present the auth-level
@@ -607,6 +613,9 @@ func (a *Auth) Clone() *Auth {
 	}
 	if a.nonAuthCredentialLastError != nil {
 		copyAuth.nonAuthCredentialLastError = a.nonAuthCredentialLastError.Clone()
+	}
+	if a.nonTransientNotFoundError != nil {
+		copyAuth.nonTransientNotFoundError = a.nonTransientNotFoundError.Clone()
 	}
 	if a.Attributes != nil {
 		copyAuth.Attributes = make(map[string]string, len(a.Attributes))
@@ -958,6 +967,9 @@ func (m *ModelState) Clone() *ModelState {
 	if m.LastError != nil {
 		copyState.LastError = m.LastError.Clone()
 	}
+	if m.nonTransientNotFoundError != nil {
+		copyState.nonTransientNotFoundError = m.nonTransientNotFoundError.Clone()
+	}
 	if m.credentialQuotaShadow != nil {
 		copyState.credentialQuotaShadow = m.credentialQuotaShadow.cloneShallow()
 	}
@@ -975,6 +987,9 @@ func (m *ModelState) cloneShallow() *ModelState {
 	copyState.credentialQuotaShadow = nil
 	if m.LastError != nil {
 		copyState.LastError = m.LastError.Clone()
+	}
+	if m.nonTransientNotFoundError != nil {
+		copyState.nonTransientNotFoundError = m.nonTransientNotFoundError.Clone()
 	}
 	return &copyState
 }

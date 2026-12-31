@@ -442,6 +442,7 @@ func authDataWithDefaults(data pluginapi.AuthData, auth *coreauth.Auth) pluginap
 }
 
 type modelClientRegistration struct {
+	pluginID string
 	clientID string
 	provider string
 	models   []*registry.ModelInfo

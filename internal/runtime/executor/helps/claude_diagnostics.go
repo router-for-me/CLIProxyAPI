@@ -163,6 +163,9 @@ type claudeHistoryResponse struct {
 	requestID           string
 	commitMessageID     bool
 	responseContentHash string
+	responseDetailHash  string
+	sentPrevMessageID   string
+	sentPrevRequestID   string
 	promptID            string
 	promptIndex         int
 	turnIndex           int
@@ -536,41 +539,6 @@ func BeginClaudeContinuityForRequest(opts ClaudeContinuityBeginOptions) ClaudeCo
 	explicitValid := explicitPromptID != "" && IsValidClaudePromptID(explicitPromptID)
 	requestHash := strings.TrimSpace(opts.RequestHash)
 	if opts.MatchHistoryLineage {
-		if nodeIdx := findClaudeHistoryNodeIndex(entry.historyNodes, requestHash); nodeIdx >= 0 {
-			node := &entry.historyNodes[nodeIdx]
-			if !explicitValid || strings.EqualFold(explicitPromptID, node.promptID) {
-				promptID := node.promptID
-				if promptID == "" && explicitValid {
-					promptID = strings.ToLower(explicitPromptID)
-				}
-				promptIndex := node.promptIndex
-				turnIndex := node.turnIndex
-				if promptIndex < 1 {
-					promptIndex = 1
-				}
-				if turnIndex < 1 {
-					turnIndex = 1
-				}
-				claudeDiagnosticsState.nextAccess++
-				node.lastAccess = claudeDiagnosticsState.nextAccess
-				entry.lastAccess = claudeDiagnosticsState.nextAccess
-				entry.expiresAt = now.Add(claudeDiagnosticsTTL)
-				claudeDiagnosticsState.entries[key] = entry
-				return ClaudeContinuityBeginResult{
-					Key:                key,
-					Sequence:           sequence,
-					PreviousMessageID:  node.sentPrevMessageID,
-					PreviousRequestID:  node.sentPrevRequestID,
-					PromptID:           promptID,
-					PromptIndex:        promptIndex,
-					TurnIndex:          turnIndex,
-					HasPriorCommitted:  true,
-					IsReplay:           true,
-					ReplayBaseSequence: node.committedSequence,
-				}
-			}
-		}
-
 		parentReqHash := strings.TrimSpace(opts.ParentRequestHash)
 		parentAssistHash := strings.TrimSpace(opts.ParentAssistantHash)
 		var matchedResp claudeHistoryResponse
@@ -601,6 +569,62 @@ func BeginClaudeContinuityForRequest(opts ClaudeContinuityBeginOptions) ClaudeCo
 					} else {
 						ambiguousParent = true
 					}
+				}
+			}
+		}
+
+		if nodeIdx := findClaudeHistoryNodeIndex(entry.historyNodes, requestHash); nodeIdx >= 0 {
+			node := &entry.historyNodes[nodeIdx]
+			if !explicitValid || strings.EqualFold(explicitPromptID, node.promptID) {
+				promptID := node.promptID
+				if promptID == "" && explicitValid {
+					promptID = strings.ToLower(explicitPromptID)
+				}
+				promptIndex := node.promptIndex
+				turnIndex := node.turnIndex
+				if promptIndex < 1 {
+					promptIndex = 1
+				}
+				if turnIndex < 1 {
+					turnIndex = 1
+				}
+				prevMsgID := node.sentPrevMessageID
+				prevReqID := node.sentPrevRequestID
+				parentMismatch := false
+				if parentReqHash != "" {
+					if ambiguousParent || !hasMatchedParent {
+						parentMismatch = true
+					} else {
+						matchedPrevMsgID := ""
+						if matchedResp.commitMessageID {
+							matchedPrevMsgID = matchedResp.messageID
+						}
+						if (prevMsgID != "" && prevMsgID != matchedPrevMsgID) ||
+							(prevReqID != "" && prevReqID != matchedResp.requestID) {
+							parentMismatch = true
+						}
+					}
+				}
+				if parentMismatch {
+					prevMsgID = ""
+					prevReqID = ""
+				}
+				node.lastAccess = claudeDiagnosticsState.nextAccess
+				entry.lastAccess = claudeDiagnosticsState.nextAccess
+				entry.expiresAt = now.Add(claudeDiagnosticsTTL)
+				claudeDiagnosticsState.entries[key] = entry
+				return ClaudeContinuityBeginResult{
+					Key:                key,
+					Sequence:           sequence,
+					PreviousMessageID:  prevMsgID,
+					PreviousRequestID:  prevReqID,
+					PromptID:           promptID,
+					PromptIndex:        promptIndex,
+					TurnIndex:          turnIndex,
+					HasPriorCommitted:  true,
+					IsReplay:           true,
+					ReplayBaseSequence: node.committedSequence,
+					AmbiguousParent:    ambiguousParent,
 				}
 			}
 		}
@@ -945,6 +969,7 @@ type ClaudeContinuityCommitOptions struct {
 	CommitMessageID       bool
 	RequestHash           string
 	ResponseContentHash   string
+	ResponseDetailHash    string
 	MatchHistoryLineage   bool
 	SentPreviousMessageID string
 	SentPreviousRequestID string
@@ -1012,6 +1037,9 @@ func commitClaudeContinuityInternal(opts ClaudeContinuityCommitOptions) {
 	if opts.MatchHistoryLineage && trimmedReqHash != "" {
 		claudeDiagnosticsState.nextAccess++
 		respContentHash := strings.TrimSpace(opts.ResponseContentHash)
+		respDetailHash := strings.TrimSpace(opts.ResponseDetailHash)
+		sentPrevMsgID := strings.TrimSpace(opts.SentPreviousMessageID)
+		sentPrevReqID := strings.TrimSpace(opts.SentPreviousRequestID)
 		nodeIdx := findClaudeHistoryNodeIndex(entry.historyNodes, trimmedReqHash)
 		if nodeIdx < 0 {
 			entry.historyNodes = evictClaudeHistoryNodesLocked(entry.historyNodes)
@@ -1020,8 +1048,8 @@ func commitClaudeContinuityInternal(opts ClaudeContinuityCommitOptions) {
 				promptID:          validPromptID,
 				promptIndex:       promptIndex,
 				turnIndex:         turnIndex,
-				sentPrevMessageID: strings.TrimSpace(opts.SentPreviousMessageID),
-				sentPrevRequestID: strings.TrimSpace(opts.SentPreviousRequestID),
+				sentPrevMessageID: sentPrevMsgID,
+				sentPrevRequestID: sentPrevReqID,
 				committedSequence: opts.Sequence,
 				lastAccess:        claudeDiagnosticsState.nextAccess,
 			})
@@ -1036,8 +1064,11 @@ func commitClaudeContinuityInternal(opts ClaudeContinuityCommitOptions) {
 					node.promptIndex = promptIndex
 					node.turnIndex = turnIndex
 				}
-				node.sentPrevMessageID = strings.TrimSpace(opts.SentPreviousMessageID)
-				node.sentPrevRequestID = strings.TrimSpace(opts.SentPreviousRequestID)
+				node.sentPrevMessageID = sentPrevMsgID
+				node.sentPrevRequestID = sentPrevReqID
+			} else if opts.IsReplay && sentPrevMsgID == "" && sentPrevReqID == "" && opts.Sequence >= node.committedSequence {
+				node.sentPrevMessageID = ""
+				node.sentPrevRequestID = ""
 			}
 			if opts.Sequence > node.committedSequence {
 				node.committedSequence = opts.Sequence
@@ -1066,8 +1097,10 @@ func commitClaudeContinuityInternal(opts ClaudeContinuityCommitOptions) {
 		for i := range node.responses {
 			if node.responses[i].sequence == opts.Sequence {
 				keepHash := node.responses[i].responseContentHash
+				keepDetailHash := node.responses[i].responseDetailHash
 				if respContentHash != "" {
 					keepHash = respContentHash
+					keepDetailHash = respDetailHash
 				}
 				node.responses[i] = claudeHistoryResponse{
 					sequence:            opts.Sequence,
@@ -1075,12 +1108,41 @@ func commitClaudeContinuityInternal(opts ClaudeContinuityCommitOptions) {
 					requestID:           validRequestID,
 					commitMessageID:     opts.CommitMessageID,
 					responseContentHash: keepHash,
+					responseDetailHash:  keepDetailHash,
+					sentPrevMessageID:   sentPrevMsgID,
+					sentPrevRequestID:   sentPrevReqID,
 					promptID:            respPromptID,
 					promptIndex:         respPromptIndex,
 					turnIndex:           respTurnIndex,
 				}
 				updatedResp = true
 				break
+			}
+		}
+		if !updatedResp && respContentHash != "" && (sentPrevMsgID != "" || sentPrevReqID != "") {
+			for i := range node.responses {
+				if node.responses[i].responseContentHash == respContentHash &&
+					node.responses[i].responseDetailHash == respDetailHash &&
+					node.responses[i].sentPrevMessageID == sentPrevMsgID &&
+					node.responses[i].sentPrevRequestID == sentPrevReqID {
+					if opts.Sequence >= node.responses[i].sequence {
+						node.responses[i] = claudeHistoryResponse{
+							sequence:            opts.Sequence,
+							messageID:           messageID,
+							requestID:           validRequestID,
+							commitMessageID:     opts.CommitMessageID,
+							responseContentHash: respContentHash,
+							responseDetailHash:  respDetailHash,
+							sentPrevMessageID:   sentPrevMsgID,
+							sentPrevRequestID:   sentPrevReqID,
+							promptID:            respPromptID,
+							promptIndex:         respPromptIndex,
+							turnIndex:           respTurnIndex,
+						}
+					}
+					updatedResp = true
+					break
+				}
 			}
 		}
 		if !updatedResp {
@@ -1090,6 +1152,9 @@ func commitClaudeContinuityInternal(opts ClaudeContinuityCommitOptions) {
 				requestID:           validRequestID,
 				commitMessageID:     opts.CommitMessageID,
 				responseContentHash: respContentHash,
+				responseDetailHash:  respDetailHash,
+				sentPrevMessageID:   sentPrevMsgID,
+				sentPrevRequestID:   sentPrevReqID,
 				promptID:            respPromptID,
 				promptIndex:         respPromptIndex,
 				turnIndex:           respTurnIndex,

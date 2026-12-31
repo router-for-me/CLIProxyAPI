@@ -946,7 +946,7 @@ func TestCodexWebsocketsDuplex_ExpandRejectionEmitsPerTurnErrorAndKeepsConnectio
 func TestClaudeExecutor_CompactionOverridePreservesCompactIDs(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"msg_f7","type":"message","role":"assistant","model":"claude-haiku-4-5-20251001","content":[{"type":"text","text":"claude override summary"}],"usage":{"input_tokens":11,"output_tokens":4}}`))
+		_, _ = w.Write([]byte(`{"id":"msg_f7","type":"message","role":"assistant","model":"claude-haiku-4-5-20251001","content":[{"type":"text","text":"claude override summary"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":4}}`))
 	}))
 	defer server.Close()
 

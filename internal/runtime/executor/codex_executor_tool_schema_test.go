@@ -958,7 +958,7 @@ func TestOpenAICompatExecutor_NormalizesToolIntegerTypesForCodexUserAgent_NonCod
 		Payload: requestPayload,
 	}, cliproxyexecutor.Options{
 		SourceFormat: sdktranslator.FromString("openai"),
-		Headers:      http.Header{"User-Agent": []string{"codex-tui/0.154.0"}},
+		Headers:      http.Header{"User-Agent": []string{"codex-tui/0.180.0"}},
 		Stream:       false,
 	})
 	if errExec != nil {

@@ -11,8 +11,8 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 )
@@ -321,7 +321,7 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 
 	reqDomain := firstNonEmpty(strings.TrimSpace(c.Query("domain")), strings.TrimSpace(c.Query("channel")), oauthSessionDomainFromContext(c))
 	if provider != "" {
-		normalizedProvider, okProvider := normalizeOAuthProviderWithDomain(provider, reqDomain)
+		normalizedProvider, okProvider := sdkAuth.NormalizeOAuthProviderWithDomain(provider, reqDomain)
 		if !okProvider {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid domain"})
 			return
@@ -364,10 +364,24 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 				}
 			}
 		}
+		target, errTarget := sdkAuth.PrepareOAuthReauthorization(effectiveTargetAuth, sdkAuth.OAuthFileCompatibility)
+		if errTarget != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid target credential"})
+			return
+		}
+		portals := oauthTargetPortals(effectiveTargetAuth)
+		if host := h.pluginHostSnapshot(); host != nil {
+			for _, portal := range portals {
+				if host.HasAuthProvider(portal) {
+					target.Provider = portal
+					break
+				}
+			}
+		}
 		if provider == "" {
-			provider = h.resolveTargetOAuthProvider(effectiveTargetAuth)
+			provider = target.Provider
 			if reqDomain != "" {
-				normalizedProvider, okProvider := normalizeOAuthProviderWithDomain(provider, reqDomain)
+				normalizedProvider, okProvider := sdkAuth.NormalizeOAuthProviderWithDomain(provider, reqDomain)
 				if !okProvider {
 					c.JSON(http.StatusBadRequest, gin.H{"error": "provider does not match target credential"})
 					return
@@ -375,26 +389,14 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 				provider = normalizedProvider
 			}
 		}
-		if provider != "" && !h.oauthTargetAuthMatches(effectiveTargetAuth, provider) {
+		if provider != "" && !h.oauthTargetAuthMatches(target.Provider, portals, provider) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "provider does not match target credential"})
 			return
 		}
-		targetEmail, targetAccountID := authIdentityEmailAndAccountID(effectiveTargetAuth)
-		targetOrgID := authIdentityOrganizationID(effectiveTargetAuth)
-		targetProvider := h.resolveTargetOAuthProvider(effectiveTargetAuth)
-		if targetProvider == "" {
-			targetProvider = strings.TrimSpace(effectiveTargetAuth.Provider)
-		}
 		c.Set(oauthSessionTargetContextKey, oauthRecoveryTarget{
-			AuthID:           targetAuth.ID,
-			FileName:         targetFileName,
-			Path:             targetPath,
-			Provider:         targetProvider,
-			Email:            targetEmail,
-			AccountID:        targetAccountID,
-			OrganizationID:   targetOrgID,
-			VerifyAfterLogin: verifyAfterLogin,
-			VerifyModel:      verifyModel,
+			OAuthReauthorizationTarget: target,
+			VerifyAfterLogin:           verifyAfterLogin,
+			VerifyModel:                verifyModel,
 		})
 	}
 
@@ -430,104 +432,37 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 	}
 }
 
-func normalizeOAuthProviderWithDomain(provider, reqDomain string) (string, bool) {
-	provider = strings.TrimSpace(provider)
-	reqDomain = strings.TrimSpace(reqDomain)
-	if reqDomain == "" {
-		return provider, true
-	}
-	if strings.EqualFold(provider, "kimi") {
-		if kimi.IsKimiAIDomain(reqDomain) {
-			return "kimi-ai", true
+// Preserve the portal precedence used by existing multi-provider plugins.
+func oauthTargetPortals(a *coreauth.Auth) []string {
+	var portals []string
+	for _, key := range []string{"oauth_provider", "portal"} {
+		if portal := strings.TrimSpace(a.Attributes[key]); portal != "" {
+			portals = append(portals, portal)
 		}
-		if kimi.IsKimiComDomain(reqDomain) {
-			return "kimi", true
+		if portal := metadataStringValue(a.Metadata, key); portal != "" {
+			portals = append(portals, portal)
 		}
-		return "", false
 	}
-	if strings.EqualFold(provider, "kimi-ai") {
-		if kimi.IsKimiAIDomain(reqDomain) {
-			return "kimi-ai", true
-		}
-		return "", false
-	}
-	return provider, true
+	return portals
 }
 
-func (h *Handler) resolveTargetOAuthProvider(targetAuth *coreauth.Auth) string {
-	if targetAuth == nil {
-		return ""
-	}
-	if h != nil {
-		h.mu.Lock()
-		host := h.pluginHost
-		h.mu.Unlock()
-		if host != nil {
-			for _, key := range []string{"oauth_provider", "portal"} {
-				if targetAuth.Attributes != nil {
-					if candidate := strings.TrimSpace(targetAuth.Attributes[key]); candidate != "" && host.HasAuthProvider(candidate) {
-						return candidate
-					}
-				}
-				if targetAuth.Metadata != nil {
-					if raw, ok := targetAuth.Metadata[key].(string); ok {
-						if candidate := strings.TrimSpace(raw); candidate != "" && host.HasAuthProvider(candidate) {
-							return candidate
-						}
-					}
-				}
-			}
-		}
-	}
-	rawProvider := strings.TrimSpace(targetAuth.Provider)
-	switch strings.ToLower(rawProvider) {
-	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
-		if kimi.IsKimiAIAuth(targetAuth) {
-			return "kimi-ai"
-		}
-		return "kimi"
-	default:
-		return rawProvider
-	}
-}
-
-func (h *Handler) oauthTargetAuthMatches(targetAuth *coreauth.Auth, requestedProvider string) bool {
-	if targetAuth == nil {
-		return false
-	}
-	resolvedTargetProvider := h.resolveTargetOAuthProvider(targetAuth)
-	if h.oauthTargetProviderMatches(resolvedTargetProvider, requestedProvider) {
+func (h *Handler) oauthTargetAuthMatches(provider string, portals []string, requested string) bool {
+	if h.oauthTargetProviderMatches(provider, requested) {
 		return true
 	}
-	for _, key := range []string{"oauth_provider", "portal"} {
-		if targetAuth.Attributes != nil {
-			if candidate := strings.TrimSpace(targetAuth.Attributes[key]); candidate != "" && h.oauthTargetProviderMatches(candidate, requestedProvider) {
-				return true
-			}
-		}
-		if targetAuth.Metadata != nil {
-			if raw, ok := targetAuth.Metadata[key].(string); ok {
-				if candidate := strings.TrimSpace(raw); candidate != "" && h.oauthTargetProviderMatches(candidate, requestedProvider) {
-					return true
-				}
-			}
+	for _, portal := range portals {
+		if h.oauthTargetProviderMatches(portal, requested) {
+			return true
 		}
 	}
 	return false
 }
 
 func (h *Handler) oauthTargetProviderMatches(targetProvider, requestedProvider string) bool {
-	targetProvider = strings.TrimSpace(targetProvider)
-	requestedProvider = strings.TrimSpace(requestedProvider)
-	if strings.EqualFold(targetProvider, requestedProvider) {
+	if strings.EqualFold(strings.TrimSpace(targetProvider), strings.TrimSpace(requestedProvider)) {
 		return true
 	}
-	if h == nil {
-		return false
-	}
-	h.mu.Lock()
-	host := h.pluginHost
-	h.mu.Unlock()
+	host := h.pluginHostSnapshot()
 	return host != nil && host.SameAuthProvider(targetProvider, requestedProvider)
 }
 

@@ -285,7 +285,7 @@ func TestCodexResponsesIncludeIndividualValues_Issue7833(t *testing.T) {
 }
 
 func TestShouldPreserveFullCodexOpenAIInclude_Issue7833(t *testing.T) {
-	codexHeaders := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+	codexHeaders := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 	tests := []struct {
 		name    string
 		auth    *cliproxyauth.Auth

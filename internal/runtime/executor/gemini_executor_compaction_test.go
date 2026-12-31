@@ -11,15 +11,18 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -1073,5 +1076,228 @@ func TestGeminiExecutorCompactionPluginHooks(t *testing.T) {
 	}
 	if unsealed != "Plugin-managed Gemini summary." {
 		t.Fatalf("unsealed summary = %q, want %q", unsealed, "Plugin-managed Gemini summary.")
+	}
+}
+
+type geminiCompactionUsageCapture struct {
+	authID     string
+	sentinelID string
+	mu         sync.Mutex
+	records    []usage.Record
+	sentinelCh chan struct{}
+}
+
+func (c *geminiCompactionUsageCapture) HandleUsage(_ context.Context, record usage.Record) {
+	if record.AuthID == c.authID {
+		c.mu.Lock()
+		c.records = append(c.records, record)
+		c.mu.Unlock()
+		return
+	}
+	if record.AuthID == c.sentinelID {
+		select {
+		case c.sentinelCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (c *geminiCompactionUsageCapture) drain(t *testing.T) []usage.Record {
+	t.Helper()
+	usage.PublishRecord(context.Background(), usage.Record{AuthID: c.sentinelID})
+	select {
+	case <-c.sentinelCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for usage records to flush")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]usage.Record(nil), c.records...)
+}
+
+type geminiCompactionUsageNoop struct{}
+
+func (geminiCompactionUsageNoop) HandleUsage(context.Context, usage.Record) {}
+
+func TestGeminiExecutorCompactionSummaryUsageReporting(t *testing.T) {
+	type statusCoder interface {
+		StatusCode() int
+	}
+	type requestStopper interface {
+		IsRequestScoped() bool
+		IsRequestStop() bool
+	}
+
+	cases := []struct {
+		name          string
+		upstreamBody  string
+		wantErr       bool
+		wantInput     int64
+		wantOutput    int64
+		wantReasoning int64
+		wantTotal     int64
+	}{
+		{
+			name:         "max_tokens_summary",
+			upstreamBody: `{"candidates":[{"content":{"role":"model","parts":[{"text":"Partial summary"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}`,
+			wantErr:      true,
+			wantInput:    10,
+			wantOutput:   5,
+			wantTotal:    15,
+		},
+		{
+			name:         "function_call_stop",
+			upstreamBody: `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}`,
+			wantErr:      true,
+			wantInput:    10,
+			wantOutput:   5,
+			wantTotal:    15,
+		},
+		{
+			name:         "whitespace_only_stop",
+			upstreamBody: `{"candidates":[{"content":{"role":"model","parts":[{"text":"   \n  "}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}`,
+			wantErr:      true,
+			wantInput:    10,
+			wantOutput:   2,
+			wantTotal:    12,
+		},
+		{
+			name:          "thought_only_stop",
+			upstreamBody:  `{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"internal notes only"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":4,"totalTokenCount":14}}`,
+			wantErr:       true,
+			wantInput:     10,
+			wantReasoning: 4,
+			wantTotal:     14,
+		},
+		{
+			name:         "empty_parts_stop",
+			upstreamBody: `{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":0,"totalTokenCount":10}}`,
+			wantErr:      true,
+			wantInput:    10,
+			wantTotal:    10,
+		},
+		{
+			name:         "valid_summary_stop",
+			upstreamBody: `{"candidates":[{"content":{"role":"model","parts":[{"text":"Valid compaction summary."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":6,"totalTokenCount":16}}`,
+			wantErr:      false,
+			wantInput:    10,
+			wantOutput:   6,
+			wantTotal:    16,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, stream := range []bool{false, true} {
+			tcName := fmt.Sprintf("%s/stream=%t", tc.name, stream)
+			t.Run(tcName, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.upstreamBody)
+				}))
+				defer server.Close()
+
+				authID := "gemini-compaction-usage-" + tcName
+				capture := &geminiCompactionUsageCapture{
+					authID:     authID,
+					sentinelID: authID + "-sentinel",
+					sentinelCh: make(chan struct{}, 1),
+				}
+				usage.RegisterNamedPlugin(t.Name(), capture)
+				t.Cleanup(func() {
+					usage.RegisterNamedPlugin(t.Name(), geminiCompactionUsageNoop{})
+				})
+
+				payload := []byte(fmt.Sprintf(`{"model":"my-gemini-model","stream":%t,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Remember XYZ."}]},{"type":"compaction_trigger"}]}`, stream))
+				executor := NewGeminiExecutor(&config.Config{})
+				auth := &cliproxyauth.Auth{
+					ID:       authID,
+					Provider: "gemini",
+					Attributes: map[string]string{
+						"api_key":  "test-gemini-key",
+						"base_url": server.URL,
+					},
+				}
+
+				apiCap := logging.NewDeferredAPICapture()
+				ctx := logging.WithDeferredAPICapture(context.Background(), apiCap)
+
+				var errExec error
+				if stream {
+					var streamRes *cliproxyexecutor.StreamResult
+					streamRes, errExec = executor.ExecuteStream(ctx, auth, cliproxyexecutor.Request{
+						Model:   "my-gemini-model",
+						Payload: payload,
+					}, cliproxyexecutor.Options{
+						Stream:          true,
+						SourceFormat:    sdktranslator.FormatOpenAIResponse,
+						ResponseFormat:  sdktranslator.FormatOpenAIResponse,
+						OriginalRequest: payload,
+					})
+					if errExec == nil && streamRes != nil {
+						for chunk := range streamRes.Chunks {
+							if chunk.Err != nil {
+								errExec = chunk.Err
+							}
+						}
+					}
+				} else {
+					var resp cliproxyexecutor.Response
+					resp, errExec = executor.Execute(ctx, auth, cliproxyexecutor.Request{
+						Model:   "my-gemini-model",
+						Payload: payload,
+					}, cliproxyexecutor.Options{
+						SourceFormat:    sdktranslator.FormatOpenAIResponse,
+						ResponseFormat:  sdktranslator.FormatOpenAIResponse,
+						OriginalRequest: payload,
+					})
+					if !tc.wantErr && errExec == nil {
+						if gotType := ojson.GetBytesNoCopy(resp.Payload, "output.0.type").String(); gotType != "compaction" {
+							t.Fatalf("output.0.type = %q, want compaction; payload=%s", gotType, resp.Payload)
+						}
+					}
+				}
+
+				if tc.wantErr {
+					var sc statusCoder
+					if !errors.As(errExec, &sc) || sc.StatusCode() != http.StatusBadGateway {
+						t.Fatalf("error = %v, want status %d", errExec, http.StatusBadGateway)
+					}
+					var stopper requestStopper
+					if !errors.As(errExec, &stopper) || !stopper.IsRequestScoped() || !stopper.IsRequestStop() {
+						t.Fatalf("expected request-scoped and request-stop error, got %T (%v)", errExec, errExec)
+					}
+					if diags := apiCap.ResponseDiagnostics(); len(diags) != 1 {
+						t.Fatalf("ResponseDiagnostics count = %d, want 1", len(diags))
+					}
+				} else {
+					if errExec != nil {
+						t.Fatalf("unexpected error = %v", errExec)
+					}
+					if diags := apiCap.ResponseDiagnostics(); len(diags) != 0 {
+						t.Fatalf("ResponseDiagnostics count = %d, want 0", len(diags))
+					}
+				}
+
+				records := capture.drain(t)
+				if len(records) != 1 {
+					t.Fatalf("usage record count = %d, want 1; records=%+v", len(records), records)
+				}
+				rec := records[0]
+				if rec.Failed != tc.wantErr {
+					t.Fatalf("usage record Failed = %t, want %t; rec=%+v", rec.Failed, tc.wantErr, rec)
+				}
+				if tc.wantErr && (rec.Fail.StatusCode != http.StatusBadGateway || rec.Fail.Code != usage.FailureRequestScopedCode) {
+					t.Fatalf("usage failure = %+v, want status=%d code=%q", rec.Fail, http.StatusBadGateway, usage.FailureRequestScopedCode)
+				}
+				if rec.Detail.InputTokens != tc.wantInput ||
+					rec.Detail.OutputTokens != tc.wantOutput ||
+					rec.Detail.ReasoningTokens != tc.wantReasoning ||
+					rec.Detail.TotalTokens != tc.wantTotal {
+					t.Fatalf("usage detail = %+v, want input=%d output=%d reasoning=%d total=%d",
+						rec.Detail, tc.wantInput, tc.wantOutput, tc.wantReasoning, tc.wantTotal)
+				}
+			})
+		}
 	}
 }

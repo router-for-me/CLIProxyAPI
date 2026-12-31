@@ -19,6 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	internalregistry "github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	sdkhandlers "github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -1835,5 +1836,632 @@ func TestSDKPluginHostPluginStatus(t *testing.T) {
 	registered, fused := host.PluginStatus("missing-plugin")
 	if registered || fused {
 		t.Fatalf("PluginStatus(missing) = (%v, %v), want (false, false)", registered, fused)
+	}
+}
+
+func TestRefreshPluginModels_CrossPluginStaticPriorityReArbitration(t *testing.T) {
+	const (
+		lowID       = "a-low-static-9451"
+		highID      = "z-high-static-9451"
+		lowProv     = "low-static-prov-9451"
+		highProv    = "high-static-prov-9451"
+		sharedModel = "shared-model-9451"
+		lowOnly     = "low-only-model-9451"
+	)
+
+	svc, host, manager, handler, _ := newRefreshTestServiceAndHandler(t,
+		"plugins:\n  enabled: true\n  configs:\n    "+lowID+":\n      enabled: true\n    "+highID+":\n      enabled: true\n",
+	)
+
+	lowPlugin := &dynamicRefreshTestPlugin{provider: lowProv}
+	lowPlugin.setModels([]pluginapi.ModelInfo{{ID: sharedModel}}, nil)
+	highPlugin := &dynamicRefreshTestPlugin{provider: highProv}
+	highPlugin.setModels([]pluginapi.ModelInfo{{ID: sharedModel}}, nil)
+
+	host.RegisterPluginWithPriorityForTest(lowID, 10, pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelProvider:         lowPlugin,
+			Executor:              lowPlugin,
+			ExecutorModelScope:    pluginapi.ExecutorModelScopeStatic,
+			ExecutorInputFormats:  []string{"openai"},
+			ExecutorOutputFormats: []string{"openai"},
+		},
+	})
+	host.RegisterPluginWithPriorityForTest(highID, 20, pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelProvider:         highPlugin,
+			Executor:              highPlugin,
+			ExecutorModelScope:    pluginapi.ExecutorModelScopeStatic,
+			ExecutorInputFormats:  []string{"openai"},
+			ExecutorOutputFormats: []string{"openai"},
+		},
+	})
+
+	lowAuth, errLowAuth := manager.Register(t.Context(), &coreauth.Auth{
+		ID:       lowProv + "-cred-1",
+		Provider: lowProv,
+		Status:   coreauth.StatusActive,
+	})
+	if errLowAuth != nil {
+		t.Fatalf("register lowAuth: %v", errLowAuth)
+	}
+	highAuth, errHighAuth := manager.Register(t.Context(), &coreauth.Auth{
+		ID:       highProv + "-cred-1",
+		Provider: highProv,
+		Status:   coreauth.StatusActive,
+	})
+	if errHighAuth != nil {
+		t.Fatalf("register highAuth: %v", errHighAuth)
+	}
+
+	lowStaticClient := "plugin:" + lowID + ":" + lowProv + ":executor"
+	highStaticClient := "plugin:" + highID + ":" + highProv + ":executor"
+	reg := internalregistry.GetGlobalRegistry()
+	t.Cleanup(func() {
+		reg.UnregisterClient(lowAuth.ID)
+		reg.UnregisterClient(highAuth.ID)
+		reg.UnregisterClient(lowStaticClient)
+		reg.UnregisterClient(highStaticClient)
+	})
+
+	svc.syncPluginModelRuntime(t.Context())
+
+	// Startup: z-high owns shared-model and shadows a-low.
+	if got := sdkhandlers.RegisteredModelProviders(sharedModel, sharedModel); !slices.Equal(got, []string{highProv}) {
+		t.Fatalf("initial providers for %s = %v, want [%s]", sharedModel, got, highProv)
+	}
+	if _, okLowExec := manager.Executor(lowProv); okLowExec {
+		t.Fatal("low-priority static executor should be shadowed at startup")
+	}
+	if reg.ClientSupportsModel(lowAuth.ID, sharedModel) {
+		t.Fatal("lowAuth should not support shadowed model at startup")
+	}
+
+	// Scenario 1: z-high removes shared-model and refreshes via HTTP management endpoint.
+	// a-low must immediately reclaim shared-model without invoking a-low.
+	lowStaticCallsBefore := lowPlugin.staticCalls.Load()
+	highPlugin.setModels(nil, nil)
+	recDrop := doMgmtPost(handler, "/v8/management/plugins/"+highID+"/models/refresh", "")
+	if recDrop.Code != http.StatusOK {
+		t.Fatalf("POST refresh z-high drop status = %d, want 200; body = %s", recDrop.Code, recDrop.Body.String())
+	}
+	var dropResp struct {
+		Status           string `json:"status"`
+		PluginID         string `json:"plugin_id"`
+		RefreshedAuths   int    `json:"refreshed_auths"`
+		RegisteredModels int    `json:"registered_models"`
+	}
+	if errUnmarshal := json.Unmarshal(recDrop.Body.Bytes(), &dropResp); errUnmarshal != nil {
+		t.Fatalf("unmarshal dropResp: %v", errUnmarshal)
+	}
+	if dropResp.Status != "ok" || dropResp.PluginID != highID || dropResp.RefreshedAuths != 1 || dropResp.RegisteredModels != 0 {
+		t.Fatalf("unexpected dropResp (must not count peer auths/models): %+v", dropResp)
+	}
+	if lowPlugin.staticCalls.Load() != lowStaticCallsBefore {
+		t.Fatalf("refreshing z-high unexpectedly invoked a-low StaticModels")
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedModel, sharedModel); !slices.Equal(got, []string{lowProv}) {
+		t.Fatalf("after z-high drop, providers for %s = %v, want [%s]", sharedModel, got, lowProv)
+	}
+	if _, okLowExec := manager.Executor(lowProv); !okLowExec {
+		t.Fatal("low-priority static executor was not promoted after z-high dropped shared-model")
+	}
+	if !reg.ClientSupportsModel(lowStaticClient, sharedModel) || !reg.ClientSupportsModel(lowAuth.ID, sharedModel) {
+		t.Fatal("low-priority static client and credential did not reclaim shared-model")
+	}
+	if reg.ClientSupportsModel(highStaticClient, sharedModel) || reg.ClientSupportsModel(highAuth.ID, sharedModel) {
+		t.Fatal("high-priority static client or credential still held removed shared-model")
+	}
+	if selected, errPick := manager.SelectAuth(t.Context(), lowProv, sharedModel, cliproxyexecutor.Options{}); errPick != nil || selected == nil || selected.ID != lowAuth.ID {
+		t.Fatalf("SelectAuth(%s, %s) = (%v, %v), want %s", lowProv, sharedModel, selected, errPick, lowAuth.ID)
+	}
+
+	// Scenario 3 (full shadow): z-high re-adds shared-model and refreshes; a-low must be revoked.
+	lowStaticCallsBefore = lowPlugin.staticCalls.Load()
+	highPlugin.setModels([]pluginapi.ModelInfo{{ID: sharedModel}}, nil)
+	resReclaim, errReclaim := svc.RefreshPluginModels(t.Context(), highID)
+	if errReclaim != nil {
+		t.Fatalf("RefreshPluginModels(z-high reclaim): %v", errReclaim)
+	}
+	if resReclaim.RefreshedAuths != 1 || resReclaim.RegisteredModels != 1 {
+		t.Fatalf("unexpected resReclaim: %+v", resReclaim)
+	}
+	if lowPlugin.staticCalls.Load() != lowStaticCallsBefore {
+		t.Fatalf("refreshing z-high unexpectedly invoked a-low StaticModels during reclaim")
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedModel, sharedModel); !slices.Equal(got, []string{highProv}) {
+		t.Fatalf("after z-high reclaim, providers for %s = %v, want [%s]", sharedModel, got, highProv)
+	}
+	if _, okLowExec := manager.Executor(lowProv); okLowExec {
+		t.Fatal("stale low-priority executor remained registered after z-high reclaimed shared-model")
+	}
+	if reg.ClientSupportsModel(lowStaticClient, sharedModel) || reg.ClientSupportsModel(lowAuth.ID, sharedModel) {
+		t.Fatal("stale low-priority static client or credential remained registered after z-high reclaimed shared-model")
+	}
+
+	// Scenario 3 (partial overlap): a-low has [sharedModel, lowOnly] and serves both after z-high drops;
+	// then z-high re-adds sharedModel and refreshes, trimming only sharedModel from a-low while keeping lowOnly.
+	highPlugin.setModels(nil, nil)
+	if _, errDrop2 := svc.RefreshPluginModels(t.Context(), highID); errDrop2 != nil {
+		t.Fatalf("RefreshPluginModels(z-high drop2): %v", errDrop2)
+	}
+	lowPlugin.setModels([]pluginapi.ModelInfo{{ID: sharedModel}, {ID: lowOnly}}, nil)
+	resLow, errLow := svc.RefreshPluginModels(t.Context(), lowID)
+	if errLow != nil {
+		t.Fatalf("RefreshPluginModels(a-low partial): %v", errLow)
+	}
+	if resLow.RegisteredModels != 2 {
+		t.Fatalf("a-low RegisteredModels while z-high empty = %d, want 2", resLow.RegisteredModels)
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedModel, sharedModel); !slices.Equal(got, []string{lowProv}) {
+		t.Fatalf("providers for %s before partial reclaim = %v, want [%s]", sharedModel, got, lowProv)
+	}
+
+	// Cancel deterministically right after static commit when z-high re-adds sharedModel,
+	// then retry via RefreshPluginModels to verify pending peer static-append reconciliation
+	// still cleans up lowAuth cleanly. Calling refreshPluginModelsOnce directly avoids any
+	// goroutine scheduling race between caller context cancellation and singleflight forwarding.
+	highPlugin.setModels([]pluginapi.ModelInfo{{ID: sharedModel}}, nil)
+	cancelCtx, cancelAfterStatic := context.WithCancel(t.Context())
+	svc.pluginModelRefreshMu.Lock()
+	svc.pluginModelRefreshAfterStaticHook = func(id string) {
+		if id == highID {
+			cancelAfterStatic()
+		}
+	}
+	svc.pluginModelRefreshMu.Unlock()
+	_, errCanceledReclaim := svc.refreshPluginModelsOnce(cancelCtx, highID)
+	svc.pluginModelRefreshMu.Lock()
+	svc.pluginModelRefreshAfterStaticHook = nil
+	svc.pluginModelRefreshMu.Unlock()
+	if !errors.Is(errCanceledReclaim, context.Canceled) {
+		t.Fatalf("canceled reclaim err = %v, want context.Canceled", errCanceledReclaim)
+	}
+	if !reg.ClientSupportsModel(lowAuth.ID, sharedModel) {
+		t.Fatal("expected lowAuth to still hold stale shared-model before retry")
+	}
+
+	resPartialReclaim, errPartialReclaim := svc.RefreshPluginModels(t.Context(), highID)
+	if errPartialReclaim != nil {
+		t.Fatalf("RefreshPluginModels(z-high partial reclaim retry): %v", errPartialReclaim)
+	}
+	if resPartialReclaim.RefreshedAuths != 1 || resPartialReclaim.RegisteredModels != 1 {
+		t.Fatalf("unexpected resPartialReclaim: %+v", resPartialReclaim)
+	}
+	if _, okLowExec := manager.Executor(lowProv); !okLowExec {
+		t.Fatal("low-priority executor should remain registered for non-overlapping lowOnly")
+	}
+	if got := sdkhandlers.RegisteredModelProviders(lowOnly, lowOnly); !slices.Equal(got, []string{lowProv}) {
+		t.Fatalf("providers for %s = %v, want [%s]", lowOnly, got, lowProv)
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedModel, sharedModel); !slices.Equal(got, []string{highProv}) {
+		t.Fatalf("providers for %s = %v, want [%s]", sharedModel, got, highProv)
+	}
+	if reg.ClientSupportsModel(lowStaticClient, sharedModel) || reg.ClientSupportsModel(lowAuth.ID, sharedModel) {
+		t.Fatal("a-low static client or credential retained shadowed shared-model after partial reclaim")
+	}
+	if !reg.ClientSupportsModel(lowStaticClient, lowOnly) || !reg.ClientSupportsModel(lowAuth.ID, lowOnly) {
+		t.Fatal("a-low static client or credential lost non-overlapping lowOnly after partial reclaim")
+	}
+}
+
+func TestRefreshEnabledPluginModels_LexicographicallyEarlierLowerPriorityRecoversSharedModel(t *testing.T) {
+	const (
+		lowID       = "a-low-full-9451"
+		highID      = "z-high-full-9451"
+		lowProv     = "a-low-full-prov-9451"
+		highProv    = "z-high-full-prov-9451"
+		sharedModel = "shared-full-model-9451"
+	)
+
+	svc, host, manager, _, _ := newRefreshTestServiceAndHandler(t,
+		"plugins:\n  enabled: true\n  configs:\n    "+lowID+":\n      enabled: true\n    "+highID+":\n      enabled: true\n",
+	)
+
+	lowPlugin := &dynamicRefreshTestPlugin{provider: lowProv}
+	lowPlugin.setModels([]pluginapi.ModelInfo{{ID: sharedModel}}, nil)
+	highPlugin := &dynamicRefreshTestPlugin{provider: highProv}
+	highPlugin.setModels([]pluginapi.ModelInfo{{ID: sharedModel}}, nil)
+
+	host.RegisterPluginWithPriorityForTest(lowID, 10, pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelProvider:      lowPlugin,
+			Executor:           lowPlugin,
+			ExecutorModelScope: pluginapi.ExecutorModelScopeStatic,
+		},
+	})
+	host.RegisterPluginWithPriorityForTest(highID, 20, pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelProvider:      highPlugin,
+			Executor:           highPlugin,
+			ExecutorModelScope: pluginapi.ExecutorModelScopeStatic,
+		},
+	})
+
+	lowStaticClient := "plugin:" + lowID + ":" + lowProv + ":executor"
+	highStaticClient := "plugin:" + highID + ":" + highProv + ":executor"
+	reg := internalregistry.GetGlobalRegistry()
+	t.Cleanup(func() {
+		reg.UnregisterClient(lowStaticClient)
+		reg.UnregisterClient(highStaticClient)
+	})
+
+	svc.syncPluginModelRuntime(t.Context())
+	if got := sdkhandlers.RegisteredModelProviders(sharedModel, sharedModel); !slices.Equal(got, []string{highProv}) {
+		t.Fatalf("initial providers for %s = %v, want [%s]", sharedModel, got, highProv)
+	}
+
+	// Scenario 2: z-high removes shared-model; full RefreshEnabledPluginModels must refresh
+	// in priority order and recover shared-model under a-low even though "a-low" < "z-high".
+	highPlugin.setModels(nil, nil)
+	results, errAll := svc.RefreshEnabledPluginModels(t.Context())
+	if errAll != nil {
+		t.Fatalf("RefreshEnabledPluginModels(drop): %v", errAll)
+	}
+	if len(results) != 2 {
+		t.Fatalf("len(results) = %d, want 2: %+v", len(results), results)
+	}
+	if results[0].PluginID != highID || results[0].RegisteredModels != 0 {
+		t.Fatalf("results[0] = %+v, want {PluginID:%s RegisteredModels:0}", results[0], highID)
+	}
+	if results[1].PluginID != lowID || results[1].RegisteredModels != 1 {
+		t.Fatalf("results[1] = %+v, want {PluginID:%s RegisteredModels:1}", results[1], lowID)
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedModel, sharedModel); !slices.Equal(got, []string{lowProv}) {
+		t.Fatalf("after full refresh drop, providers for %s = %v, want [%s]", sharedModel, got, lowProv)
+	}
+	if _, okLowExec := manager.Executor(lowProv); !okLowExec {
+		t.Fatal("low-priority executor was not registered after full refresh")
+	}
+
+	// Full refresh when z-high re-adds shared-model revokes a-low and reports accurate counts.
+	highPlugin.setModels([]pluginapi.ModelInfo{{ID: sharedModel}}, nil)
+	resultsReAdd, errReAdd := svc.RefreshEnabledPluginModels(t.Context())
+	if errReAdd != nil {
+		t.Fatalf("RefreshEnabledPluginModels(re-add): %v", errReAdd)
+	}
+	if len(resultsReAdd) != 2 ||
+		resultsReAdd[0].PluginID != highID || resultsReAdd[0].RegisteredModels != 1 ||
+		resultsReAdd[1].PluginID != lowID || resultsReAdd[1].RegisteredModels != 0 {
+		t.Fatalf("unexpected resultsReAdd: %+v", resultsReAdd)
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedModel, sharedModel); !slices.Equal(got, []string{highProv}) {
+		t.Fatalf("after full refresh re-add, providers for %s = %v, want [%s]", sharedModel, got, highProv)
+	}
+	if _, okLowExec := manager.Executor(lowProv); okLowExec {
+		t.Fatal("low-priority executor was not unregistered after full refresh re-add")
+	}
+
+	// Even manual reverse-order single-plugin refreshes (a-low then z-high) recover shared-model.
+	highPlugin.setModels(nil, nil)
+	if _, errLowFirst := svc.RefreshPluginModels(t.Context(), lowID); errLowFirst != nil {
+		t.Fatalf("RefreshPluginModels(a-low first): %v", errLowFirst)
+	}
+	if _, errHighSecond := svc.RefreshPluginModels(t.Context(), highID); errHighSecond != nil {
+		t.Fatalf("RefreshPluginModels(z-high second): %v", errHighSecond)
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedModel, sharedModel); !slices.Equal(got, []string{lowProv}) {
+		t.Fatalf("after manual reverse-order refresh, providers for %s = %v, want [%s]", sharedModel, got, lowProv)
+	}
+}
+
+func TestRefreshPluginModels_ConcurrentOverlappingStaticRefreshMaintainsPriority(t *testing.T) {
+	const (
+		lowID       = "a-low-race-9451"
+		highID      = "z-high-race-9451"
+		lowProv     = "a-low-race-prov-9451"
+		highProv    = "z-high-race-prov-9451"
+		sharedModel = "shared-race-model-9451"
+	)
+
+	svc, host, manager, _, _ := newRefreshTestServiceAndHandler(t,
+		"plugins:\n  enabled: true\n  configs:\n    "+lowID+":\n      enabled: true\n    "+highID+":\n      enabled: true\n",
+	)
+
+	lowPlugin := &dynamicRefreshTestPlugin{provider: lowProv}
+	lowPlugin.setModels([]pluginapi.ModelInfo{{ID: sharedModel}}, nil)
+	highPlugin := &dynamicRefreshTestPlugin{provider: highProv}
+	highPlugin.setModels([]pluginapi.ModelInfo{{ID: sharedModel}}, nil)
+
+	host.RegisterPluginWithPriorityForTest(lowID, 10, pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelProvider:      lowPlugin,
+			Executor:           lowPlugin,
+			ExecutorModelScope: pluginapi.ExecutorModelScopeStatic,
+		},
+	})
+	host.RegisterPluginWithPriorityForTest(highID, 20, pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelProvider:      highPlugin,
+			Executor:           highPlugin,
+			ExecutorModelScope: pluginapi.ExecutorModelScopeStatic,
+		},
+	})
+
+	lowStaticClient := "plugin:" + lowID + ":" + lowProv + ":executor"
+	highStaticClient := "plugin:" + highID + ":" + highProv + ":executor"
+	reg := internalregistry.GetGlobalRegistry()
+	t.Cleanup(func() {
+		reg.UnregisterClient(lowStaticClient)
+		reg.UnregisterClient(highStaticClient)
+	})
+
+	svc.syncPluginModelRuntime(t.Context())
+
+	// Concurrently refresh both plugins while z-high drops shared-model.
+	highPlugin.setModels(nil, nil)
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, errCall := svc.RefreshPluginModels(t.Context(), lowID)
+		errCh <- errCall
+	}()
+	go func() {
+		defer wg.Done()
+		_, errCall := svc.RefreshPluginModels(t.Context(), highID)
+		errCh <- errCall
+	}()
+	wg.Wait()
+	close(errCh)
+	for errCall := range errCh {
+		if errCall != nil {
+			t.Fatalf("concurrent RefreshPluginModels error: %v", errCall)
+		}
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedModel, sharedModel); !slices.Equal(got, []string{lowProv}) {
+		t.Fatalf("after concurrent drop, providers for %s = %v, want [%s]", sharedModel, got, lowProv)
+	}
+	if _, okLowExec := manager.Executor(lowProv); !okLowExec {
+		t.Fatal("low-priority executor missing after concurrent drop")
+	}
+}
+
+func TestRefreshPluginModels_NativeProviderCredentialReArbitratesCompetingStaticPlugin(t *testing.T) {
+	const (
+		nativeProv       = "claude"
+		staticExtID      = "native-static-ext-9451"
+		catalogExtID     = "native-catalog-ext-9451"
+		fallbackID       = "fallback-static-9451"
+		fallbackProv     = "fallback-static-prov-9451"
+		sharedStaticMod  = "native-ext-shared-static-9451"
+		sharedCatalogMod = "native-ext-shared-catalog-9451"
+	)
+
+	svc, host, manager, _, _ := newRefreshTestServiceAndHandler(t,
+		"plugins:\n  enabled: true\n  configs:\n    "+staticExtID+":\n      enabled: true\n    "+catalogExtID+":\n      enabled: true\n    "+fallbackID+":\n      enabled: true\n",
+	)
+
+	staticExt := &dynamicRefreshTestPlugin{provider: nativeProv}
+	staticExt.setModels([]pluginapi.ModelInfo{{ID: sharedStaticMod}}, nil)
+	catalogExt := &dynamicCatalogOnlyRegistrar{
+		provider: nativeProv,
+		models:   []pluginapi.ModelInfo{{ID: sharedCatalogMod}},
+	}
+	fallbackPlugin := &dynamicRefreshTestPlugin{provider: fallbackProv}
+	fallbackPlugin.setModels([]pluginapi.ModelInfo{
+		{ID: sharedStaticMod},
+		{ID: sharedCatalogMod},
+	}, nil)
+
+	host.RegisterPluginWithPriorityForTest(staticExtID, 30, pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelProvider:      staticExt,
+			Executor:           staticExt,
+			ExecutorModelScope: pluginapi.ExecutorModelScopeStatic,
+		},
+	})
+	host.RegisterPluginWithPriorityForTest(catalogExtID, 25, pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelRegistrar: catalogExt,
+		},
+	})
+	host.RegisterPluginWithPriorityForTest(fallbackID, 10, pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelProvider:      fallbackPlugin,
+			Executor:           fallbackPlugin,
+			ExecutorModelScope: pluginapi.ExecutorModelScopeStatic,
+		},
+	})
+
+	nativeAuth, errNative := manager.Register(t.Context(), &coreauth.Auth{
+		ID:       "claude-native-auth-9451",
+		Provider: nativeProv,
+		Status:   coreauth.StatusActive,
+	})
+	if errNative != nil {
+		t.Fatalf("register nativeAuth: %v", errNative)
+	}
+	fallbackAuth, errFallback := manager.Register(t.Context(), &coreauth.Auth{
+		ID:       fallbackProv + "-cred-1",
+		Provider: fallbackProv,
+		Status:   coreauth.StatusActive,
+	})
+	if errFallback != nil {
+		t.Fatalf("register fallbackAuth: %v", errFallback)
+	}
+
+	fallbackStaticClient := "plugin:" + fallbackID + ":" + fallbackProv + ":executor"
+	reg := internalregistry.GetGlobalRegistry()
+	t.Cleanup(func() {
+		reg.UnregisterClient(nativeAuth.ID)
+		reg.UnregisterClient(fallbackAuth.ID)
+		reg.UnregisterClient(fallbackStaticClient)
+	})
+
+	// First sync populates nativeAuth with the appended models from staticExt/catalogExt;
+	// second sync establishes the steady state where RegisterExecutors observes those
+	// native credential models in the registry and shadows fallbackPlugin.
+	svc.syncPluginModelRuntime(t.Context())
+	svc.syncPluginModelRuntime(t.Context())
+
+	// Startup: nativeAuth publishes both appended models, shadowing fallbackPlugin.
+	if got := sdkhandlers.RegisteredModelProviders(sharedStaticMod, sharedStaticMod); !slices.Equal(got, []string{nativeProv}) {
+		t.Fatalf("initial providers for %s = %v, want [%s]", sharedStaticMod, got, nativeProv)
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedCatalogMod, sharedCatalogMod); !slices.Equal(got, []string{nativeProv}) {
+		t.Fatalf("initial providers for %s = %v, want [%s]", sharedCatalogMod, got, nativeProv)
+	}
+	if _, okFallbackExec := manager.Executor(fallbackProv); okFallbackExec {
+		t.Fatal("fallback executor should be shadowed at startup")
+	}
+	if reg.ClientSupportsModel(fallbackAuth.ID, sharedStaticMod) || reg.ClientSupportsModel(fallbackAuth.ID, sharedCatalogMod) {
+		t.Fatal("fallbackAuth should not support models shadowed by native credentials at startup")
+	}
+
+	// 1. Static-executor plugin attached to native provider removes sharedStaticMod.
+	// After nativeAuth drops sharedStaticMod, post-auth re-arbitration must immediately promote fallback.
+	fallbackCallsBefore := fallbackPlugin.staticCalls.Load()
+	staticExt.setModels(nil, nil)
+	resDropStatic, errDropStatic := svc.RefreshPluginModels(t.Context(), staticExtID)
+	if errDropStatic != nil {
+		t.Fatalf("RefreshPluginModels(staticExt drop): %v", errDropStatic)
+	}
+	if resDropStatic.RefreshedAuths != 1 || resDropStatic.RegisteredModels != 0 {
+		t.Fatalf("unexpected resDropStatic (must not count peer auths): %+v", resDropStatic)
+	}
+	if fallbackPlugin.staticCalls.Load() != fallbackCallsBefore {
+		t.Fatal("refreshing staticExt unexpectedly invoked fallbackPlugin StaticModels")
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedStaticMod, sharedStaticMod); !slices.Equal(got, []string{fallbackProv}) {
+		t.Fatalf("after staticExt drop, providers for %s = %v, want [%s]", sharedStaticMod, got, fallbackProv)
+	}
+	if _, okFallbackExec := manager.Executor(fallbackProv); !okFallbackExec {
+		t.Fatal("fallback executor was not promoted after native credential dropped sharedStaticMod")
+	}
+	if !reg.ClientSupportsModel(fallbackStaticClient, sharedStaticMod) || !reg.ClientSupportsModel(fallbackAuth.ID, sharedStaticMod) {
+		t.Fatal("fallback static client and credential did not reclaim sharedStaticMod")
+	}
+
+	// 2. Catalog-only plugin attached to native provider removes sharedCatalogMod.
+	// After nativeAuth drops sharedCatalogMod, fallback must reclaim sharedCatalogMod too.
+	catalogExt.setModels(nil)
+	if _, errDropCat := svc.RefreshPluginModels(t.Context(), catalogExtID); errDropCat != nil {
+		t.Fatalf("RefreshPluginModels(catalogExt drop): %v", errDropCat)
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedCatalogMod, sharedCatalogMod); !slices.Equal(got, []string{fallbackProv}) {
+		t.Fatalf("after catalogExt drop, providers for %s = %v, want [%s]", sharedCatalogMod, got, fallbackProv)
+	}
+	if !reg.ClientSupportsModel(fallbackStaticClient, sharedCatalogMod) || !reg.ClientSupportsModel(fallbackAuth.ID, sharedCatalogMod) {
+		t.Fatal("fallback static client and credential did not reclaim sharedCatalogMod")
+	}
+
+	// 3. Static-executor plugin attached to native provider re-adds sharedStaticMod.
+	// After nativeAuth republishes sharedStaticMod, fallback must yield sharedStaticMod while keeping sharedCatalogMod.
+	staticExt.setModels([]pluginapi.ModelInfo{{ID: sharedStaticMod}}, nil)
+	if _, errReAddStatic := svc.RefreshPluginModels(t.Context(), staticExtID); errReAddStatic != nil {
+		t.Fatalf("RefreshPluginModels(staticExt re-add): %v", errReAddStatic)
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedStaticMod, sharedStaticMod); !slices.Equal(got, []string{nativeProv}) {
+		t.Fatalf("after staticExt re-add, providers for %s = %v, want [%s]", sharedStaticMod, got, nativeProv)
+	}
+	if reg.ClientSupportsModel(fallbackStaticClient, sharedStaticMod) || reg.ClientSupportsModel(fallbackAuth.ID, sharedStaticMod) {
+		t.Fatal("fallback static client or credential retained sharedStaticMod after native credential reclaimed it")
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedCatalogMod, sharedCatalogMod); !slices.Equal(got, []string{fallbackProv}) {
+		t.Fatalf("sharedCatalogMod should remain on fallbackProv, got %v", got)
+	}
+
+	// 4. Catalog-only plugin re-adds sharedCatalogMod.
+	// After nativeAuth republishes sharedCatalogMod, fallback has no remaining models and must be unregistered.
+	catalogExt.setModels([]pluginapi.ModelInfo{{ID: sharedCatalogMod}})
+	if _, errReAddCat := svc.RefreshPluginModels(t.Context(), catalogExtID); errReAddCat != nil {
+		t.Fatalf("RefreshPluginModels(catalogExt re-add): %v", errReAddCat)
+	}
+	if got := sdkhandlers.RegisteredModelProviders(sharedCatalogMod, sharedCatalogMod); !slices.Equal(got, []string{nativeProv}) {
+		t.Fatalf("after catalogExt re-add, providers for %s = %v, want [%s]", sharedCatalogMod, got, nativeProv)
+	}
+	if _, okFallbackExec := manager.Executor(fallbackProv); okFallbackExec {
+		t.Fatal("fallback executor should be unregistered after native credentials reclaim all shared models")
+	}
+	if reg.ClientSupportsModel(fallbackStaticClient, sharedCatalogMod) || reg.ClientSupportsModel(fallbackAuth.ID, sharedCatalogMod) {
+		t.Fatal("fallback static client or credential retained sharedCatalogMod after native credential reclaimed it")
+	}
+}
+
+func TestRefreshPluginModels_MigrateFromNativeToPrefixedNonNativeCountsAllModels(t *testing.T) {
+	const (
+		nativeProv = "claude"
+		customProv = "migrated-custom-prov-9451"
+		pluginID   = "native-to-custom-migrator-9451"
+		sharedMod  = "migrated-shared-model-9451"
+	)
+
+	svc, host, manager, _, _ := newRefreshTestServiceAndHandler(t,
+		"plugins:\n  enabled: true\n  configs:\n    "+pluginID+":\n      enabled: true\n",
+	)
+
+	migrator := &dynamicRefreshTestPlugin{provider: nativeProv}
+	migrator.setModels([]pluginapi.ModelInfo{{ID: sharedMod}}, nil)
+	host.RegisterPluginWithPriorityForTest(pluginID, 20, pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelProvider:      migrator,
+			Executor:           migrator,
+			ExecutorModelScope: pluginapi.ExecutorModelScopeStatic,
+		},
+	})
+
+	nativeAuth, errNative := manager.Register(t.Context(), &coreauth.Auth{
+		ID:       "claude-migrate-auth-9451",
+		Provider: nativeProv,
+		Status:   coreauth.StatusActive,
+	})
+	if errNative != nil {
+		t.Fatalf("register nativeAuth: %v", errNative)
+	}
+	customStaticClient := "plugin:" + pluginID + ":" + customProv + ":executor"
+	reg := internalregistry.GetGlobalRegistry()
+	t.Cleanup(func() {
+		reg.UnregisterClient(nativeAuth.ID)
+		reg.UnregisterClient(customStaticClient)
+	})
+
+	svc.syncPluginModelRuntime(t.Context())
+	if !reg.ClientSupportsModel(nativeAuth.ID, sharedMod) {
+		t.Fatalf("expected nativeAuth to publish %s before migration", sharedMod)
+	}
+
+	// Register the custom provider credential after initial sync so syncPluginModelRuntime
+	// does not pre-bind a fallback native OpenAI-compat executor for customProv.
+	customAuth, errCustom := manager.Register(t.Context(), &coreauth.Auth{
+		ID:       "custom-migrate-auth-9451",
+		Provider: customProv,
+		Prefix:   "team",
+		Status:   coreauth.StatusActive,
+	})
+	if errCustom != nil {
+		t.Fatalf("register customAuth: %v", errCustom)
+	}
+	t.Cleanup(func() {
+		reg.UnregisterClient(customAuth.ID)
+	})
+
+	// Migrate the plugin's static model from native provider "claude" to non-native customProv
+	// with a prefixed credential. Phase 1 sees stale nativeAuth holding sharedMod, Phase 2 drops
+	// sharedMod from nativeAuth, and post-auth re-arbitration promotes customProv and updates
+	// both StaticClientIDs and StaticAppendModelIDs so both sharedMod and team/sharedMod count.
+	migrator.setProvider(customProv)
+	resMigrate, errMigrate := svc.RefreshPluginModels(t.Context(), pluginID)
+	if errMigrate != nil {
+		t.Fatalf("RefreshPluginModels(migrate): %v", errMigrate)
+	}
+	if resMigrate.RefreshedAuths != 2 {
+		t.Fatalf("RefreshedAuths = %d, want 2 (nativeAuth cleanup + customAuth sync)", resMigrate.RefreshedAuths)
+	}
+	if resMigrate.RegisteredModels != 2 {
+		t.Fatalf("RegisteredModels = %d, want 2 (%s and team/%s)", resMigrate.RegisteredModels, sharedMod, sharedMod)
+	}
+	if reg.ClientSupportsModel(nativeAuth.ID, sharedMod) {
+		t.Fatalf("nativeAuth still supports %s after migration", sharedMod)
+	}
+	if _, okCustomExec := manager.Executor(customProv); !okCustomExec {
+		t.Fatalf("custom executor %s was not registered after migration", customProv)
+	}
+	if !reg.ClientSupportsModel(customStaticClient, sharedMod) {
+		t.Fatalf("custom static client %s missing migrated model %s; models=%#v", customStaticClient, sharedMod, reg.GetModelsForClient(customStaticClient))
+	}
+	if !reg.ClientSupportsModel(customAuth.ID, "team/"+sharedMod) {
+		t.Fatalf("prefixed credential %s missing migrated model team/%s; models=%#v", customAuth.ID, sharedMod, reg.GetModelsForClient(customAuth.ID))
 	}
 }

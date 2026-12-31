@@ -1479,9 +1479,9 @@ func TestCodexExecutorCodexClientIgnoresUseSIWC(t *testing.T) {
 	codexUserAgents := []string{
 		"codex-desktop/0.159.0 (Mac OS 26.5.2; arm64)",
 		"Codex Desktop/26.803.41515",
-		"codex-rs/0.154.0 (Mac OS 26.5.2; arm64)",
-		"codex_cli_rs/0.154.0 (Mac OS 26.5.2; arm64)",
-		"codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)",
+		"codex-rs/0.180.0 (Mac OS 26.5.2; arm64)",
+		"codex_cli_rs/0.180.0 (Mac OS 26.5.2; arm64)",
+		"codex-tui/0.180.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.180.0)",
 		"codex_exec/0.153.2 (Mac OS 26.6.2; arm64)",
 		"@agentclientprotocol/codex-acp/0.166.0 (Mac OS 27.2.0; arm64) unknown (@agentclientprotocol/codex-acp; 2.6.0)",
 		"codex_vscode/0.180.0-alpha.5.1",

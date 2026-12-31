@@ -37,6 +37,7 @@ type PluginStaticModelRefresh struct {
 	AuthModelProviders         map[string]struct{}
 	PreviousAuthModelProviders map[string]struct{}
 	StaticAppendProviders      map[string]struct{}
+	PeerStaticAppendProviders  map[string]struct{}
 	StaticClientIDs            []string
 	StaticAppendModelIDs       map[string]struct{}
 }
@@ -68,8 +69,8 @@ func (h *Host) IsPluginFused(id string) bool {
 	return h.isPluginFused(strings.TrimSpace(id))
 }
 
-// EnabledPluginIDs returns the sorted IDs of active, non-fused plugins in the
-// current runtime snapshot.
+// EnabledPluginIDs returns the IDs of active, non-fused plugins in the current
+// runtime snapshot ordered by descending priority (breaking ties by ascending ID).
 func (h *Host) EnabledPluginIDs() []string {
 	if h == nil {
 		return nil
@@ -80,6 +81,7 @@ func (h *Host) EnabledPluginIDs() []string {
 	if len(records) == 0 {
 		return nil
 	}
+	sortRecords(records)
 	seen := make(map[string]struct{}, len(records))
 	ids := make([]string, 0, len(records))
 	for _, record := range records {
@@ -92,7 +94,6 @@ func (h *Host) EnabledPluginIDs() []string {
 		seen[record.id] = struct{}{}
 		ids = append(ids, record.id)
 	}
-	sort.Strings(ids)
 	return ids
 }
 
@@ -208,10 +209,12 @@ func (h *Host) collectPluginStaticModelRegistrations(ctx context.Context, record
 	return regsForPlugin, providersForPlugin, nil
 }
 
-// RefreshPluginStaticModels refreshes only the target plugin's static model
-// registrations and static executor model clients without invoking other plugins
-// or restarting any plugin process. When withExecutorLock is non-nil, executor
-// ownership checks and manager/registry commit operations run serialized inside it.
+// RefreshPluginStaticModels refreshes the target plugin's static model catalog
+// without invoking other plugins or restarting any plugin process, then
+// re-arbitrates cross-plugin static executor priority across cached catalogs to
+// preserve startup RegisterExecutors semantics. When withExecutorLock is non-nil,
+// executor ownership checks and manager/registry commit operations run serialized
+// inside it.
 func (h *Host) RefreshPluginStaticModels(
 	ctx context.Context,
 	pluginID string,
@@ -274,8 +277,10 @@ func (h *Host) RefreshPluginStaticModels(
 
 	allowsStatic := caps.Executor != nil && executorScopeAllowsStaticModels(caps)
 	var (
-		execProvider   string
-		okExecProvider bool
+		execProvider           string
+		okExecProvider         bool
+		hasFreshExecIdentifier bool
+		freshExecIdentifier    string
 	)
 	if caps.Executor != nil {
 		if allowsStatic && len(providersForPlugin) > 0 {
@@ -288,7 +293,9 @@ func (h *Host) RefreshPluginStaticModels(
 				return PluginStaticModelRefresh{}, ErrPluginFused
 			}
 			if okIdentifier {
-				execProvider = normalizeProviderID(identifier)
+				freshExecIdentifier = normalizeProviderID(identifier)
+				hasFreshExecIdentifier = true
+				execProvider = freshExecIdentifier
 				okExecProvider = execProvider != ""
 			}
 		}
@@ -304,13 +311,13 @@ func (h *Host) RefreshPluginStaticModels(
 
 	// Collect OAuth executor providers for this plugin outside locks so we know which
 	// providers must keep their executor even when static models are cleared.
-	oauthExecutorProviders := make(map[string]struct{})
-	if caps.Executor != nil && executorScopeAllowsOAuthModels(caps) {
-		for _, authProvider := range h.recordOAuthExecutorProviders(record) {
-			if authProvider != "" {
-				oauthExecutorProviders[authProvider] = struct{}{}
-			}
-		}
+	var (
+		hasFreshOAuthProviders bool
+		freshOAuthProviders    []string
+	)
+	if caps.Executor != nil && executorScopeAllowsOAuthModels(caps) && hasRecordAuthProvider(record) {
+		freshOAuthProviders = h.recordOAuthExecutorProviders(record)
+		hasFreshOAuthProviders = true
 		if h.isPluginFused(pluginID) {
 			return PluginStaticModelRefresh{}, ErrPluginFused
 		}
@@ -320,272 +327,33 @@ func (h *Host) RefreshPluginStaticModels(
 		return PluginStaticModelRefresh{}, errCtx
 	}
 
-	var (
-		commitErr           error
-		activeStaticClients []string
-		selectedStatic      []*registry.ModelInfo
-		newStaticAppendIDs  = make(map[string]struct{})
-		newStaticAppendProv = make(map[string]struct{})
+	commitOutcome, errCommit := h.commitArbitratedExecutorState(
+		ctx,
+		pluginCatalogRefreshPatch{
+			apply:                  true,
+			pluginID:               pluginID,
+			record:                 record,
+			oldProviders:           oldProviders,
+			regsForPlugin:          regsForPlugin,
+			providersForPlugin:     providersForPlugin,
+			okExecProvider:         okExecProvider,
+			execProvider:           execProvider,
+			hasFreshExecIdentifier: hasFreshExecIdentifier,
+			freshExecIdentifier:    freshExecIdentifier,
+			hasFreshOAuthProviders: hasFreshOAuthProviders,
+			freshOAuthProviders:    freshOAuthProviders,
+		},
+		manager,
+		modelRegistry,
+		withExecutorLock,
 	)
-	runCommit := func() {
-		if errCtx := ctx.Err(); errCtx != nil {
-			commitErr = errCtx
-			return
-		}
-
-		var (
-			newExecutorAdapter     *executorRegistration
-			newStaticClient        *modelClientRegistration
-			staleStaticClients     []string
-			staleExecutorProviders []string
-		)
-
-		h.mu.Lock()
-		trackedExecutorProviders := make([]string, 0, len(h.executorProviders))
-		for provider := range h.executorProviders {
-			if provider != "" {
-				trackedExecutorProviders = append(trackedExecutorProviders, provider)
-			}
-		}
-		h.mu.Unlock()
-
-		candidateStaleProviders := make(map[string]struct{}, len(oldProviders)+len(trackedExecutorProviders))
-		for provider := range oldProviders {
-			candidateStaleProviders[provider] = struct{}{}
-		}
-		for _, provider := range trackedExecutorProviders {
-			candidateStaleProviders[provider] = struct{}{}
-		}
-
-		affectedProviders := make(map[string]struct{}, len(candidateStaleProviders)+len(providersForPlugin)+1)
-		for provider := range candidateStaleProviders {
-			affectedProviders[provider] = struct{}{}
-		}
-		for _, provider := range providersForPlugin {
-			if provider != "" {
-				affectedProviders[provider] = struct{}{}
-			}
-		}
-		if execProvider != "" {
-			affectedProviders[execProvider] = struct{}{}
-		}
-
-		nativeProviders := make(map[string]bool, len(affectedProviders))
-		providerOwners := make(map[string]string, len(affectedProviders))
-		if manager != nil {
-			for provider := range affectedProviders {
-				isNative, ownerID := h.executorOwner(manager, provider)
-				nativeProviders[provider] = isNative
-				if ownerID != "" {
-					providerOwners[provider] = ownerID
-				}
-			}
-		}
-
-		if allowsStatic && okExecProvider && manager != nil {
-			if !nativeProviders[execProvider] && !h.executorOwnedByHigherPriorityPlugin(record, providerOwners[execProvider]) {
-				if len(regsForPlugin) > 0 {
-					selectedStatic = h.selectStaticModelsForPlugin(record, execProvider, regsForPlugin[0].models, manager, modelRegistry, providerOwners)
-					if len(selectedStatic) > 0 {
-						adapterReg := newExecutorAdapterRegistration(h, record, execProvider, caps.Executor)
-						newExecutorAdapter = &adapterReg
-						clientID := pluginExecutorModelClientID(record.id, execProvider)
-						newStaticClient = &modelClientRegistration{
-							clientID: clientID,
-							provider: execProvider,
-							models:   cloneRegistryModels(selectedStatic),
-						}
-					}
-				} else {
-					// Match RegisterExecutors: a static-scoped executor with an empty
-					// catalog still registers its executor adapter by Identifier().
-					adapterReg := newExecutorAdapterRegistration(h, record, execProvider, caps.Executor)
-					newExecutorAdapter = &adapterReg
-				}
-			}
-		}
-
-		// Determine stale executor providers previously owned by this plugin that it no longer serves.
-		if allowsStatic && manager != nil {
-			for oldProv := range candidateStaleProviders {
-				if providerOwners[oldProv] != pluginID {
-					continue
-				}
-				if newExecutorAdapter != nil && newExecutorAdapter.provider == oldProv {
-					continue
-				}
-				if _, keepOAuth := oauthExecutorProviders[oldProv]; keepOAuth {
-					continue
-				}
-				if executorScopeAllowsOAuthModels(caps) && okExecProvider && oldProv == execProvider {
-					continue
-				}
-				staleExecutorProviders = append(staleExecutorProviders, oldProv)
-			}
-		}
-
-		h.mu.Lock()
-		if errCtx := ctx.Err(); errCtx != nil {
-			h.mu.Unlock()
-			commitErr = errCtx
-			return
-		}
-		if h.isPluginFusedLocked(pluginID) {
-			h.mu.Unlock()
-			commitErr = ErrPluginFused
-			return
-		}
-		if !h.recordCurrentLocked(record) {
-			h.mu.Unlock()
-			commitErr = ErrPluginNotFound
-			return
-		}
-
-		if len(regsForPlugin) > 0 {
-			if h.modelRegistrations == nil {
-				h.modelRegistrations = make(map[string]pluginModelRegistration)
-			}
-			if h.pluginModelRegistrations == nil {
-				h.pluginModelRegistrations = make(map[string][]pluginModelRegistration)
-			}
-			if h.modelProviders == nil {
-				h.modelProviders = make(map[string]string)
-			}
-			if h.modelProviderSets == nil {
-				h.modelProviderSets = make(map[string][]string)
-			}
-			h.modelRegistrations[pluginID] = regsForPlugin[0]
-			h.pluginModelRegistrations[pluginID] = regsForPlugin
-			h.modelProviders[pluginID] = providersForPlugin[0]
-			h.modelProviderSets[pluginID] = providersForPlugin
-		} else {
-			delete(h.modelRegistrations, pluginID)
-			delete(h.pluginModelRegistrations, pluginID)
-			delete(h.modelProviders, pluginID)
-			delete(h.modelProviderSets, pluginID)
-		}
-
-		if allowsStatic && manager != nil {
-			if newStaticClient != nil {
-				if h.executorStaticModels == nil {
-					h.executorStaticModels = make(map[string]map[string][]*registryModelInfo)
-				}
-				h.executorStaticModels[pluginID] = map[string][]*registryModelInfo{
-					newStaticClient.provider: cloneRegistryModels(newStaticClient.models),
-				}
-				if h.executorProviders == nil {
-					h.executorProviders = make(map[string]struct{})
-				}
-				h.executorProviders[newStaticClient.provider] = struct{}{}
-				if h.executorModelClientIDs == nil {
-					h.executorModelClientIDs = make(map[string]struct{})
-				}
-				h.executorModelClientIDs[newStaticClient.clientID] = struct{}{}
-				activeStaticClients = append(activeStaticClients, newStaticClient.clientID)
-			} else {
-				delete(h.executorStaticModels, pluginID)
-				if newExecutorAdapter != nil {
-					if h.executorProviders == nil {
-						h.executorProviders = make(map[string]struct{})
-					}
-					h.executorProviders[newExecutorAdapter.provider] = struct{}{}
-				}
-			}
-
-			for _, staleProv := range staleExecutorProviders {
-				delete(h.executorProviders, staleProv)
-			}
-
-			clientPrefix := "plugin:" + pluginID + ":"
-			for clientID := range h.executorModelClientIDs {
-				if !strings.HasPrefix(clientID, clientPrefix) || !strings.HasSuffix(clientID, ":executor") {
-					continue
-				}
-				if newStaticClient != nil && clientID == newStaticClient.clientID {
-					continue
-				}
-				delete(h.executorModelClientIDs, clientID)
-				staleStaticClients = append(staleStaticClients, clientID)
-			}
-		} else {
-			clientPrefix := "plugin:" + pluginID + ":"
-			for clientID := range h.executorModelClientIDs {
-				if strings.HasPrefix(clientID, clientPrefix) && strings.HasSuffix(clientID, ":executor") {
-					activeStaticClients = append(activeStaticClients, clientID)
-				}
-			}
-		}
-
-		h.rebuildAffectedProviderModelsLocked(affectedProviders, nativeProviders)
-		newStaticAppendProv = h.pluginStaticAppendProvidersLocked(pluginID)
-		for _, reg := range h.pluginRegistrationsLocked(pluginID) {
-			if !reg.hasExecutor {
-				for _, m := range reg.models {
-					if m != nil && strings.TrimSpace(m.ID) != "" {
-						newStaticAppendIDs[strings.TrimSpace(m.ID)] = struct{}{}
-					}
-				}
-				continue
-			}
-			if reg.allowsStaticClient {
-				var appended []*registryModelInfo
-				if nativeProviders[reg.provider] {
-					appended = reg.models
-				} else {
-					appended = h.executorStaticModels[pluginID][reg.provider]
-				}
-				for _, m := range appended {
-					if m != nil && strings.TrimSpace(m.ID) != "" {
-						newStaticAppendIDs[strings.TrimSpace(m.ID)] = struct{}{}
-					}
-				}
-				continue
-			}
-			if !reg.hasModelProvider {
-				for _, m := range reg.models {
-					if m != nil && strings.TrimSpace(m.ID) != "" {
-						newStaticAppendIDs[strings.TrimSpace(m.ID)] = struct{}{}
-					}
-				}
-			}
-		}
-		h.mu.Unlock()
-
-		if newExecutorAdapter != nil && manager != nil {
-			isNative, ownerID := h.executorOwner(manager, newExecutorAdapter.provider)
-			if !isNative && !h.executorOwnedByHigherPriorityPlugin(record, ownerID) {
-				manager.RegisterExecutor(newExecutorAdapter.adapter)
-			}
-		}
-		if manager != nil {
-			sort.Strings(staleExecutorProviders)
-			for _, staleProv := range staleExecutorProviders {
-				isNative, ownerID := h.executorOwner(manager, staleProv)
-				if !isNative && ownerID == pluginID {
-					manager.UnregisterExecutor(staleProv)
-				}
-			}
-		}
-		if modelRegistry != nil {
-			if newStaticClient != nil {
-				modelRegistry.RegisterClient(newStaticClient.clientID, newStaticClient.provider, newStaticClient.models)
-			}
-			sort.Strings(staleStaticClients)
-			for _, clientID := range staleStaticClients {
-				modelRegistry.UnregisterClient(clientID)
-			}
-		}
-		sort.Strings(activeStaticClients)
+	if errCommit != nil {
+		return PluginStaticModelRefresh{}, errCommit
 	}
-
-	if withExecutorLock != nil {
-		withExecutorLock(runCommit)
-	} else {
-		runCommit()
-	}
-	if commitErr != nil {
-		return PluginStaticModelRefresh{}, commitErr
-	}
+	activeStaticClients := commitOutcome.activeStaticClients
+	newStaticAppendIDs := commitOutcome.newStaticAppendIDs
+	newStaticAppendProv := commitOutcome.newStaticAppendProv
+	changedStaticAppendProvSet := commitOutcome.changedStaticAppendProvSet
 
 	authModelProviders := make(map[string]struct{})
 	if caps.ModelProvider != nil && executorScopeAllowsOAuthModels(caps) {
@@ -620,15 +388,744 @@ func (h *Host) RefreshPluginStaticModels(
 		}
 	}
 
+	peerStaticAppendProviders := make(map[string]struct{})
+	for provider := range changedStaticAppendProvSet {
+		if _, isOwn := staticAppendProviders[provider]; isOwn {
+			continue
+		}
+		if _, isAuthModel := authModelProviders[provider]; isAuthModel {
+			continue
+		}
+		peerStaticAppendProviders[provider] = struct{}{}
+	}
+
 	return PluginStaticModelRefresh{
 		PluginID:                   pluginID,
 		HasModelProvider:           caps.ModelProvider != nil,
 		AuthModelProviders:         authModelProviders,
 		PreviousAuthModelProviders: previousAuthModelProviders,
 		StaticAppendProviders:      staticAppendProviders,
+		PeerStaticAppendProviders:  peerStaticAppendProviders,
 		StaticClientIDs:            activeStaticClients,
 		StaticAppendModelIDs:       newStaticAppendIDs,
 	}, nil
+}
+
+type pluginCatalogRefreshPatch struct {
+	apply                  bool
+	pluginID               string
+	record                 capabilityRecord
+	oldProviders           map[string]struct{}
+	regsForPlugin          []pluginModelRegistration
+	providersForPlugin     []string
+	okExecProvider         bool
+	execProvider           string
+	hasFreshExecIdentifier bool
+	freshExecIdentifier    string
+	hasFreshOAuthProviders bool
+	freshOAuthProviders    []string
+}
+
+type arbitratedCommitOutcome struct {
+	activeStaticClients        []string
+	newStaticAppendIDs         map[string]struct{}
+	newStaticAppendProv        map[string]struct{}
+	changedStaticAppendProvSet map[string]struct{}
+}
+
+// ProviderHasNativeExecutor reports whether provider currently has a non-host
+// (native) executor registered in manager.
+func (h *Host) ProviderHasNativeExecutor(manager executorManager, provider string) bool {
+	if h == nil || manager == nil {
+		return false
+	}
+	provider = normalizeProviderID(provider)
+	if provider == "" {
+		return false
+	}
+	return h.providerHasNativeExecutor(manager, provider)
+}
+
+// StaticExecutorReArbitration describes the updated static executor state for an
+// optional target pluginID and any providers whose static-append models changed.
+type StaticExecutorReArbitration struct {
+	StaticClientIDs              []string
+	StaticAppendProviders        map[string]struct{}
+	StaticAppendModelIDs         map[string]struct{}
+	ChangedStaticAppendProviders map[string]struct{}
+}
+
+// ReArbitrateStaticExecutors re-evaluates global static executor priority across
+// cached plugin catalogs and current native model registrations without invoking
+// any plugin methods.
+func (h *Host) ReArbitrateStaticExecutors(
+	ctx context.Context,
+	pluginID string,
+	manager executorManager,
+	modelRegistry modelProviderRegistry,
+	withExecutorLock func(func()),
+) (StaticExecutorReArbitration, error) {
+	if h == nil || manager == nil {
+		return StaticExecutorReArbitration{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if errCtx := ctx.Err(); errCtx != nil {
+		return StaticExecutorReArbitration{}, errCtx
+	}
+	outcome, errCommit := h.commitArbitratedExecutorState(
+		ctx,
+		pluginCatalogRefreshPatch{pluginID: strings.TrimSpace(pluginID)},
+		manager,
+		modelRegistry,
+		withExecutorLock,
+	)
+	if errCommit != nil {
+		return StaticExecutorReArbitration{}, errCommit
+	}
+	return StaticExecutorReArbitration{
+		StaticClientIDs:              outcome.activeStaticClients,
+		StaticAppendProviders:        outcome.newStaticAppendProv,
+		StaticAppendModelIDs:         outcome.newStaticAppendIDs,
+		ChangedStaticAppendProviders: outcome.changedStaticAppendProvSet,
+	}, nil
+}
+
+func (h *Host) commitArbitratedExecutorState(
+	ctx context.Context,
+	patch pluginCatalogRefreshPatch,
+	manager executorManager,
+	modelRegistry modelProviderRegistry,
+	withExecutorLock func(func()),
+) (arbitratedCommitOutcome, error) {
+	outcome := arbitratedCommitOutcome{
+		newStaticAppendIDs:         make(map[string]struct{}),
+		newStaticAppendProv:        make(map[string]struct{}),
+		changedStaticAppendProvSet: make(map[string]struct{}),
+	}
+	var commitErr error
+	runCommit := func() {
+		if errCtx := ctx.Err(); errCtx != nil {
+			commitErr = errCtx
+			return
+		}
+
+		if manager == nil {
+			if !patch.apply {
+				return
+			}
+			affectedProviders := make(map[string]struct{}, len(patch.oldProviders)+len(patch.providersForPlugin)+1)
+			for provider := range patch.oldProviders {
+				affectedProviders[provider] = struct{}{}
+			}
+			for _, provider := range patch.providersForPlugin {
+				if provider != "" {
+					affectedProviders[provider] = struct{}{}
+				}
+			}
+			if patch.execProvider != "" {
+				affectedProviders[patch.execProvider] = struct{}{}
+			}
+
+			h.mu.Lock()
+			if errCtx := ctx.Err(); errCtx != nil {
+				h.mu.Unlock()
+				commitErr = errCtx
+				return
+			}
+			if h.isPluginFusedLocked(patch.pluginID) {
+				h.mu.Unlock()
+				commitErr = ErrPluginFused
+				return
+			}
+			if !h.recordCurrentLocked(patch.record) {
+				h.mu.Unlock()
+				commitErr = ErrPluginNotFound
+				return
+			}
+			h.applyRefreshedPluginCatalogLocked(
+				patch.pluginID,
+				patch.regsForPlugin,
+				patch.providersForPlugin,
+				patch.hasFreshExecIdentifier,
+				patch.freshExecIdentifier,
+				patch.hasFreshOAuthProviders,
+				patch.freshOAuthProviders,
+			)
+			clientPrefix := "plugin:" + patch.pluginID + ":"
+			for clientID := range h.executorModelClientIDs {
+				if strings.HasPrefix(clientID, clientPrefix) && strings.HasSuffix(clientID, ":executor") {
+					outcome.activeStaticClients = append(outcome.activeStaticClients, clientID)
+				}
+			}
+			h.rebuildAffectedProviderModelsLocked(affectedProviders, nil)
+			outcome.newStaticAppendProv = h.pluginStaticAppendProvidersLocked(patch.pluginID)
+			outcome.newStaticAppendIDs = h.pluginStaticAppendModelIDsLocked(patch.pluginID, nil)
+			h.mu.Unlock()
+			sort.Strings(outcome.activeStaticClients)
+			return
+		}
+
+		var (
+			finalPlan               executorArbitrationPlan
+			finalStaleProviders     []string
+			finalStaleModelClients  []string
+			finalPrevModelClients   map[string]struct{}
+			finalPrevExecStaticMods map[string]map[string][]*registryModelInfo
+		)
+
+		for {
+			h.mu.Lock()
+			if errCtx := ctx.Err(); errCtx != nil {
+				h.mu.Unlock()
+				commitErr = errCtx
+				return
+			}
+			if patch.apply {
+				if h.isPluginFusedLocked(patch.pluginID) {
+					h.mu.Unlock()
+					commitErr = ErrPluginFused
+					return
+				}
+				if !h.recordCurrentLocked(patch.record) {
+					h.mu.Unlock()
+					commitErr = ErrPluginNotFound
+					return
+				}
+			}
+
+			commitSnap := h.Snapshot()
+			records := h.activeRecordsFromSnapshotLocked(commitSnap)
+			sortRecords(records)
+
+			workingModelRegs := make(map[string]pluginModelRegistration, len(h.modelRegistrations)+1)
+			for pid, reg := range h.modelRegistrations {
+				reg.models = cloneRegistryModels(reg.models)
+				workingModelRegs[pid] = reg
+			}
+			workingPluginModelRegs := make(map[string][]pluginModelRegistration, len(h.pluginModelRegistrations)+1)
+			for pid, regs := range h.pluginModelRegistrations {
+				copied := make([]pluginModelRegistration, len(regs))
+				for i, reg := range regs {
+					reg.models = cloneRegistryModels(reg.models)
+					copied[i] = reg
+				}
+				workingPluginModelRegs[pid] = copied
+			}
+			workingModelProviders := make(map[string]string, len(h.modelProviders)+1)
+			for pid, prov := range h.modelProviders {
+				workingModelProviders[pid] = normalizeProviderID(prov)
+			}
+			workingExecIdentifiers := make(map[string]string, len(h.executorIdentifiers)+1)
+			for pid, ident := range h.executorIdentifiers {
+				workingExecIdentifiers[pid] = normalizeProviderID(ident)
+			}
+			workingOAuthProviders := make(map[string][]string, len(h.executorOAuthProviders)+1)
+			for pid, provs := range h.executorOAuthProviders {
+				workingOAuthProviders[pid] = cloneStringSlice(provs)
+			}
+
+			if patch.apply {
+				if len(patch.regsForPlugin) > 0 {
+					firstReg := patch.regsForPlugin[0]
+					firstReg.models = cloneRegistryModels(firstReg.models)
+					workingModelRegs[patch.pluginID] = firstReg
+					copiedRegs := make([]pluginModelRegistration, len(patch.regsForPlugin))
+					for i, reg := range patch.regsForPlugin {
+						reg.models = cloneRegistryModels(reg.models)
+						copiedRegs[i] = reg
+					}
+					workingPluginModelRegs[patch.pluginID] = copiedRegs
+					workingModelProviders[patch.pluginID] = normalizeProviderID(patch.providersForPlugin[0])
+				} else {
+					delete(workingModelRegs, patch.pluginID)
+					delete(workingPluginModelRegs, patch.pluginID)
+					delete(workingModelProviders, patch.pluginID)
+				}
+				if patch.hasFreshExecIdentifier {
+					if patch.freshExecIdentifier != "" {
+						workingExecIdentifiers[patch.pluginID] = patch.freshExecIdentifier
+					} else {
+						delete(workingExecIdentifiers, patch.pluginID)
+					}
+				}
+				if patch.hasFreshOAuthProviders {
+					if len(patch.freshOAuthProviders) > 0 {
+						workingOAuthProviders[patch.pluginID] = cloneStringSlice(patch.freshOAuthProviders)
+					} else {
+						delete(workingOAuthProviders, patch.pluginID)
+					}
+				}
+			}
+
+			fused := make(map[string]bool, len(records))
+			for _, candidate := range records {
+				fused[candidate.id] = h.isPluginFusedLocked(candidate.id)
+			}
+
+			trackedExecutorProviders := make([]string, 0, len(h.executorProviders))
+			for provider := range h.executorProviders {
+				if provider != "" {
+					trackedExecutorProviders = append(trackedExecutorProviders, provider)
+				}
+			}
+			h.mu.Unlock()
+
+			// Fallback scan for any peer executor whose provider identifier was not
+			// cached (e.g., direct test invocation without prior RegisterExecutors).
+			needsFallbackScan := false
+			for _, candidate := range records {
+				if (patch.apply && candidate.id == patch.pluginID) || candidate.plugin.Capabilities.Executor == nil || fused[candidate.id] {
+					continue
+				}
+				candAllowsStatic := executorScopeAllowsStaticModels(candidate.plugin.Capabilities)
+				modelProv := workingModelProviders[candidate.id]
+				if modelProv == "" {
+					modelProv = normalizeProviderID(workingModelRegs[candidate.id].provider)
+				}
+				identProv := workingExecIdentifiers[candidate.id]
+				if (modelProv == "" && identProv == "") || (!candAllowsStatic && len(workingOAuthProviders[candidate.id]) == 0) {
+					needsFallbackScan = true
+					break
+				}
+			}
+			var existingProvidersByPlugin map[string][]string
+			if needsFallbackScan && len(trackedExecutorProviders) > 0 {
+				sort.Strings(trackedExecutorProviders)
+				existingProvidersByPlugin = make(map[string][]string)
+				for _, prov := range trackedExecutorProviders {
+					isNative, ownerID := h.executorOwner(manager, prov)
+					if !isNative && ownerID != "" {
+						existingProvidersByPlugin[ownerID] = append(existingProvidersByPlugin[ownerID], prov)
+					}
+				}
+			}
+
+			primaryRegByPlugin := make(map[string]pluginModelRegistration, len(records))
+			allRegsByPlugin := make(map[string][]pluginModelRegistration, len(records))
+			execProviderByPlugin := make(map[string]string, len(records))
+			oauthProvsByPlugin := make(map[string][]string, len(records))
+			for _, candidate := range records {
+				primaryRegByPlugin[candidate.id] = workingModelRegs[candidate.id]
+				allRegsByPlugin[candidate.id] = pluginRegistrationsFromMaps(candidate.id, workingModelRegs, workingPluginModelRegs)
+				if candidate.plugin.Capabilities.Executor == nil || fused[candidate.id] {
+					continue
+				}
+				candAllowsStatic := executorScopeAllowsStaticModels(candidate.plugin.Capabilities)
+				if patch.apply && candidate.id == patch.pluginID {
+					if patch.okExecProvider {
+						execProviderByPlugin[candidate.id] = patch.execProvider
+					}
+					if len(workingOAuthProviders[candidate.id]) > 0 {
+						oauthProvsByPlugin[candidate.id] = workingOAuthProviders[candidate.id]
+					}
+					continue
+				}
+				modelProv := workingModelProviders[candidate.id]
+				if modelProv == "" {
+					modelProv = normalizeProviderID(workingModelRegs[candidate.id].provider)
+				}
+				identProv := workingExecIdentifiers[candidate.id]
+				var resolved string
+				if candAllowsStatic {
+					resolved = modelProv
+					if resolved == "" {
+						resolved = identProv
+					}
+				} else {
+					resolved = identProv
+					if resolved == "" {
+						resolved = modelProv
+					}
+				}
+				if resolved == "" && len(existingProvidersByPlugin[candidate.id]) > 0 {
+					resolved = existingProvidersByPlugin[candidate.id][0]
+				}
+				if resolved != "" {
+					execProviderByPlugin[candidate.id] = resolved
+				}
+				if len(workingOAuthProviders[candidate.id]) > 0 {
+					oauthProvsByPlugin[candidate.id] = workingOAuthProviders[candidate.id]
+				} else if !candAllowsStatic && len(existingProvidersByPlugin[candidate.id]) > 0 {
+					oauthProvsByPlugin[candidate.id] = existingProvidersByPlugin[candidate.id]
+				}
+			}
+
+			allRegistrations := snapshotModelRegistrationsFromMaps(workingModelRegs, workingPluginModelRegs)
+			plan := h.planExecutorState(executorArbitrationInput{
+				records:              records,
+				fused:                fused,
+				registrations:        allRegistrations,
+				primaryRegByPlugin:   primaryRegByPlugin,
+				allRegsByPlugin:      allRegsByPlugin,
+				execProviderByPlugin: execProviderByPlugin,
+				oauthProvsByPlugin:   oauthProvsByPlugin,
+			}, manager, modelRegistry)
+
+			h.mu.Lock()
+			if errCtx := ctx.Err(); errCtx != nil {
+				h.mu.Unlock()
+				commitErr = errCtx
+				return
+			}
+			if patch.apply {
+				if h.isPluginFusedLocked(patch.pluginID) {
+					h.mu.Unlock()
+					commitErr = ErrPluginFused
+					return
+				}
+				if !h.recordCurrentLocked(patch.record) {
+					h.mu.Unlock()
+					commitErr = ErrPluginNotFound
+					return
+				}
+			}
+			fusedChanged := false
+			for _, candidate := range records {
+				if h.isPluginFusedLocked(candidate.id) != fused[candidate.id] {
+					fusedChanged = true
+					break
+				}
+			}
+			if h.Snapshot() != commitSnap || fusedChanged {
+				h.mu.Unlock()
+				continue
+			}
+
+			prevStaticAppend := h.staticAppendProviderModels
+			finalPrevModelClients = make(map[string]struct{}, len(h.executorModelClientIDs))
+			for clientID := range h.executorModelClientIDs {
+				finalPrevModelClients[clientID] = struct{}{}
+			}
+			finalPrevExecStaticMods = h.executorStaticModels
+
+			if patch.apply {
+				h.applyRefreshedPluginCatalogLocked(
+					patch.pluginID,
+					patch.regsForPlugin,
+					patch.providersForPlugin,
+					patch.hasFreshExecIdentifier,
+					patch.freshExecIdentifier,
+					patch.hasFreshOAuthProviders,
+					patch.freshOAuthProviders,
+				)
+			}
+
+			h.providerModels = make(map[string][]*registryModelInfo, len(plan.providerModels))
+			for provider, models := range plan.providerModels {
+				h.providerModels[provider] = cloneRegistryModels(models)
+			}
+			h.staticAppendProviderModels = make(map[string][]*registryModelInfo, len(plan.staticAppendProviderModels))
+			for provider, models := range plan.staticAppendProviderModels {
+				h.staticAppendProviderModels[provider] = cloneRegistryModels(models)
+			}
+			h.executorStaticModels = make(map[string]map[string][]*registryModelInfo, len(plan.executorStaticModels))
+			for pid, byProvider := range plan.executorStaticModels {
+				copied := make(map[string][]*registryModelInfo, len(byProvider))
+				for provider, models := range byProvider {
+					copied[provider] = cloneRegistryModels(models)
+				}
+				h.executorStaticModels[pid] = copied
+			}
+
+			finalStaleProviders = make([]string, 0)
+			for provider := range h.executorProviders {
+				if _, okProvider := plan.nextProviders[provider]; !okProvider {
+					finalStaleProviders = append(finalStaleProviders, provider)
+				}
+			}
+			h.executorProviders = plan.nextProviders
+
+			nextModelClients := plan.nextModelClients
+			if nextModelClients == nil {
+				nextModelClients = make(map[string]struct{})
+			}
+			finalStaleModelClients = make([]string, 0)
+			for clientID := range h.executorModelClientIDs {
+				if _, okClient := nextModelClients[clientID]; !okClient {
+					finalStaleModelClients = append(finalStaleModelClients, clientID)
+				}
+			}
+			h.executorModelClientIDs = nextModelClients
+
+			if patch.pluginID != "" {
+				outcome.activeStaticClients = outcome.activeStaticClients[:0]
+				clientPrefix := "plugin:" + patch.pluginID + ":"
+				for clientID := range h.executorModelClientIDs {
+					if strings.HasPrefix(clientID, clientPrefix) && strings.HasSuffix(clientID, ":executor") {
+						outcome.activeStaticClients = append(outcome.activeStaticClients, clientID)
+					}
+				}
+				outcome.newStaticAppendProv = h.pluginStaticAppendProvidersLocked(patch.pluginID)
+				outcome.newStaticAppendIDs = h.pluginStaticAppendModelIDsLocked(patch.pluginID, plan.nativeProviders)
+			}
+
+			outcome.changedStaticAppendProvSet = make(map[string]struct{})
+			for provider, prevModels := range prevStaticAppend {
+				if !registryModelIDsEqual(prevModels, h.staticAppendProviderModels[provider]) {
+					outcome.changedStaticAppendProvSet[provider] = struct{}{}
+				}
+			}
+			for provider, nextModels := range h.staticAppendProviderModels {
+				if _, already := outcome.changedStaticAppendProvSet[provider]; already {
+					continue
+				}
+				if !registryModelIDsEqual(prevStaticAppend[provider], nextModels) {
+					outcome.changedStaticAppendProvSet[provider] = struct{}{}
+				}
+			}
+
+			finalPlan = plan
+			h.mu.Unlock()
+			break
+		}
+
+		// Apply executor and registry updates in zero-gap order:
+		// 1. Register newly promoted or transferred executors.
+		// 2a. Publish newly promoted or expanded static model clients (and union
+		//     sets for clients that both add and remove models) before shrinking any
+		//     existing client so shared models never drop to zero providers.
+		// 2b. Commit final shrunk static model clients.
+		// 3. Unregister stale static model clients.
+		// 4. Unregister stale plugin executors.
+		for _, reg := range finalPlan.executorRegistrations {
+			if reg.adapter == nil || reg.provider == "" {
+				continue
+			}
+			existing, okExisting := manager.Executor(reg.provider)
+			if okExisting && existing != nil {
+				if !h.ownsExecutor(existing) {
+					continue
+				}
+				if h.executorAdapterMatches(existing, reg.adapter) {
+					continue
+				}
+			}
+			manager.RegisterExecutor(reg.adapter)
+		}
+		if modelRegistry != nil {
+			var shrinkRegistrations []modelClientRegistration
+			for _, reg := range finalPlan.modelClientRegistrations {
+				_, hadClient := finalPrevModelClients[reg.clientID]
+				prevModels := finalPrevExecStaticMods[reg.pluginID][reg.provider]
+				if (!patch.apply || reg.pluginID != patch.pluginID) && hadClient && registryModelIDsEqual(prevModels, reg.models) {
+					continue
+				}
+				hasAdded, hasRemoved := diffRegistryModelIDs(prevModels, reg.models)
+				if !hasRemoved {
+					modelRegistry.RegisterClient(reg.clientID, reg.provider, reg.models)
+					continue
+				}
+				if hasAdded {
+					modelRegistry.RegisterClient(reg.clientID, reg.provider, mergeRegistryModels(reg.models, prevModels))
+				}
+				shrinkRegistrations = append(shrinkRegistrations, reg)
+			}
+			for _, reg := range shrinkRegistrations {
+				modelRegistry.RegisterClient(reg.clientID, reg.provider, reg.models)
+			}
+			sort.Strings(finalStaleModelClients)
+			for _, clientID := range finalStaleModelClients {
+				modelRegistry.UnregisterClient(clientID)
+			}
+		}
+		sort.Strings(finalStaleProviders)
+		for _, staleProv := range finalStaleProviders {
+			existing, okExisting := manager.Executor(staleProv)
+			if okExisting && h.ownsExecutor(existing) {
+				manager.UnregisterExecutor(staleProv)
+			}
+		}
+		sort.Strings(outcome.activeStaticClients)
+	}
+
+	if withExecutorLock != nil {
+		withExecutorLock(runCommit)
+	} else {
+		runCommit()
+	}
+	if commitErr != nil {
+		return arbitratedCommitOutcome{}, commitErr
+	}
+	return outcome, nil
+}
+
+func diffRegistryModelIDs(prevModels, nextModels []*registryModelInfo) (hasAdded bool, hasRemoved bool) {
+	prevSet := make(map[string]struct{}, len(prevModels))
+	for _, m := range prevModels {
+		if m != nil {
+			if id := strings.TrimSpace(m.ID); id != "" {
+				prevSet[id] = struct{}{}
+			}
+		}
+	}
+	nextSet := make(map[string]struct{}, len(nextModels))
+	for _, m := range nextModels {
+		if m != nil {
+			if id := strings.TrimSpace(m.ID); id != "" {
+				nextSet[id] = struct{}{}
+				if _, existed := prevSet[id]; !existed {
+					hasAdded = true
+				}
+			}
+		}
+	}
+	for id := range prevSet {
+		if _, exists := nextSet[id]; !exists {
+			hasRemoved = true
+			break
+		}
+	}
+	return hasAdded, hasRemoved
+}
+
+func mergeRegistryModels(primary, fallback []*registryModelInfo) []*registryModelInfo {
+	merged := make([]*registryModelInfo, 0, len(primary)+len(fallback))
+	seen := make(map[string]struct{}, len(primary)+len(fallback))
+	appendUnique := func(models []*registryModelInfo) {
+		for _, m := range models {
+			if m == nil {
+				continue
+			}
+			id := strings.TrimSpace(m.ID)
+			if id == "" {
+				continue
+			}
+			if _, exists := seen[id]; exists {
+				continue
+			}
+			seen[id] = struct{}{}
+			merged = append(merged, cloneRegistryModels([]*registryModelInfo{m})...)
+		}
+	}
+	appendUnique(primary)
+	appendUnique(fallback)
+	return merged
+}
+
+func (h *Host) applyRefreshedPluginCatalogLocked(
+	pluginID string,
+	regsForPlugin []pluginModelRegistration,
+	providersForPlugin []string,
+	hasFreshExecIdentifier bool,
+	freshExecIdentifier string,
+	hasFreshOAuthProviders bool,
+	freshOAuthProviders []string,
+) {
+	if len(regsForPlugin) > 0 {
+		if h.modelRegistrations == nil {
+			h.modelRegistrations = make(map[string]pluginModelRegistration)
+		}
+		if h.pluginModelRegistrations == nil {
+			h.pluginModelRegistrations = make(map[string][]pluginModelRegistration)
+		}
+		if h.modelProviders == nil {
+			h.modelProviders = make(map[string]string)
+		}
+		if h.modelProviderSets == nil {
+			h.modelProviderSets = make(map[string][]string)
+		}
+		h.modelRegistrations[pluginID] = regsForPlugin[0]
+		h.pluginModelRegistrations[pluginID] = regsForPlugin
+		h.modelProviders[pluginID] = providersForPlugin[0]
+		h.modelProviderSets[pluginID] = providersForPlugin
+	} else {
+		delete(h.modelRegistrations, pluginID)
+		delete(h.pluginModelRegistrations, pluginID)
+		delete(h.modelProviders, pluginID)
+		delete(h.modelProviderSets, pluginID)
+	}
+	if hasFreshExecIdentifier {
+		if freshExecIdentifier != "" {
+			if h.executorIdentifiers == nil {
+				h.executorIdentifiers = make(map[string]string)
+			}
+			h.executorIdentifiers[pluginID] = freshExecIdentifier
+		} else {
+			delete(h.executorIdentifiers, pluginID)
+		}
+	}
+	if hasFreshOAuthProviders {
+		if len(freshOAuthProviders) > 0 {
+			if h.executorOAuthProviders == nil {
+				h.executorOAuthProviders = make(map[string][]string)
+			}
+			h.executorOAuthProviders[pluginID] = cloneStringSlice(freshOAuthProviders)
+		} else {
+			delete(h.executorOAuthProviders, pluginID)
+		}
+	}
+}
+
+func (h *Host) pluginStaticAppendModelIDsLocked(pluginID string, nativeProviders map[string]bool) map[string]struct{} {
+	out := make(map[string]struct{})
+	for _, reg := range h.pluginRegistrationsLocked(pluginID) {
+		if !reg.hasExecutor {
+			for _, m := range reg.models {
+				if m != nil && strings.TrimSpace(m.ID) != "" {
+					out[strings.TrimSpace(m.ID)] = struct{}{}
+				}
+			}
+			continue
+		}
+		if reg.allowsStaticClient {
+			var appended []*registryModelInfo
+			if nativeProviders[reg.provider] {
+				appended = reg.models
+			} else {
+				appended = h.executorStaticModels[pluginID][reg.provider]
+			}
+			for _, m := range appended {
+				if m != nil && strings.TrimSpace(m.ID) != "" {
+					out[strings.TrimSpace(m.ID)] = struct{}{}
+				}
+			}
+			continue
+		}
+		if !reg.hasModelProvider {
+			for _, m := range reg.models {
+				if m != nil && strings.TrimSpace(m.ID) != "" {
+					out[strings.TrimSpace(m.ID)] = struct{}{}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (h *Host) executorAdapterMatches(existing any, target *executorAdapter) bool {
+	if h == nil || target == nil {
+		return false
+	}
+	adapter, okAdapter := existing.(*executorAdapter)
+	if !okAdapter || adapter == nil {
+		return false
+	}
+	return adapter.host == h &&
+		adapter.pluginID == target.pluginID &&
+		adapter.provider == target.provider &&
+		adapter.path == target.path &&
+		adapter.version == target.version
+}
+
+func registryModelIDsEqual(a, b []*registryModelInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		var idA, idB string
+		if a[i] != nil {
+			idA = strings.TrimSpace(a[i].ID)
+		}
+		if b[i] != nil {
+			idB = strings.TrimSpace(b[i].ID)
+		}
+		if idA != idB {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Host) executorOwner(manager executorManager, provider string) (isNative bool, ownerPluginID string) {
@@ -644,30 +1141,6 @@ func (h *Host) executorOwner(manager executorManager, provider string) (isNative
 		return true, ""
 	}
 	return false, adapter.pluginID
-}
-
-func (h *Host) executorOwnedByHigherPriorityPlugin(record capabilityRecord, ownerPluginID string) bool {
-	if h == nil || ownerPluginID == "" || ownerPluginID == record.id {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.isPluginFusedLocked(ownerPluginID) {
-		return false
-	}
-	for _, candidate := range h.activeRecordsFromSnapshotLocked(h.Snapshot()) {
-		if candidate.id != ownerPluginID {
-			continue
-		}
-		if candidate.priority > record.priority {
-			return true
-		}
-		if candidate.priority == record.priority && candidate.id < record.id {
-			return true
-		}
-		return false
-	}
-	return false
 }
 
 func (h *Host) pluginRegisteredProvidersLocked(pluginID string) map[string]struct{} {
@@ -714,99 +1187,6 @@ func (h *Host) pluginStaticAppendProvidersLocked(pluginID string) map[string]str
 		}
 	}
 	return providers
-}
-
-func (h *Host) selectStaticModelsForPlugin(
-	record capabilityRecord,
-	provider string,
-	models []*registry.ModelInfo,
-	manager executorManager,
-	modelRegistry modelProviderRegistry,
-	providerOwners map[string]string,
-) []*registry.ModelInfo {
-	if len(models) == 0 {
-		return nil
-	}
-	if h.executorOwnedByHigherPriorityPlugin(record, providerOwners[provider]) {
-		return nil
-	}
-	h.mu.Lock()
-	allRegs := h.snapshotModelRegistrationsLocked()
-	staticByPlugin := make(map[string]map[string][]*registryModelInfo, len(h.executorStaticModels))
-	for pid, byProvider := range h.executorStaticModels {
-		if pid == record.id {
-			continue
-		}
-		copied := make(map[string][]*registryModelInfo, len(byProvider))
-		for p, ms := range byProvider {
-			copied[p] = cloneRegistryModels(ms)
-		}
-		staticByPlugin[pid] = copied
-	}
-	h.mu.Unlock()
-
-	claimedModels := make(map[string]struct{})
-	claimedProviders := make(map[string]string)
-	for _, reg := range allRegs {
-		if !reg.hasExecutor && h.providerHasNativeExecutor(manager, reg.provider) {
-			for _, model := range reg.models {
-				if model != nil {
-					if modelID := strings.TrimSpace(model.ID); modelID != "" {
-						claimedModels[modelID] = struct{}{}
-					}
-				}
-			}
-		}
-	}
-	for _, reg := range allRegs {
-		if reg.pluginID == record.id || !reg.hasExecutor || !reg.allowsStaticClient {
-			continue
-		}
-		if reg.priority < record.priority || (reg.priority == record.priority && reg.pluginID > record.id) {
-			continue
-		}
-		if h.providerHasNativeExecutor(manager, reg.provider) {
-			continue
-		}
-		regModels := reg.models
-		if activeStatic := staticByPlugin[reg.pluginID][reg.provider]; len(activeStatic) > 0 {
-			regModels = activeStatic
-		}
-		if len(regModels) == 0 {
-			continue
-		}
-		claimedProviders[reg.provider] = reg.pluginID
-		for _, model := range regModels {
-			if model != nil {
-				if modelID := strings.TrimSpace(model.ID); modelID != "" {
-					claimedModels[modelID] = struct{}{}
-				}
-			}
-		}
-	}
-
-	if owner := claimedProviders[provider]; owner != "" && owner != record.id {
-		return nil
-	}
-	selected := make([]*registry.ModelInfo, 0, len(models))
-	for _, model := range models {
-		if model == nil {
-			continue
-		}
-		modelID := strings.TrimSpace(model.ID)
-		if modelID == "" {
-			continue
-		}
-		if _, claimed := claimedModels[modelID]; claimed {
-			continue
-		}
-		if h.modelHasNativeExecutor(manager, modelRegistry, modelID) {
-			continue
-		}
-		claimedModels[modelID] = struct{}{}
-		selected = append(selected, cloneRegistryModels([]*registry.ModelInfo{model})...)
-	}
-	return selected
 }
 
 func (h *Host) rebuildAffectedProviderModelsLocked(affectedProviders map[string]struct{}, nativeProviders map[string]bool) {

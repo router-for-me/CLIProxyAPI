@@ -1,6 +1,8 @@
 package antigravity
 
 import (
+	"bytes"
+	"net/http"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -186,4 +188,203 @@ func SummarizeGoogleRPCErrorInfo(body []byte) GoogleRPCErrorInfoSummary {
 		out.ScopeInsufficient, out.LocationNotEligible, out.DetectedLocation = false, false, ""
 	}
 	return out
+}
+
+func isAntigravityTransientNotFoundMessage(msg string) bool {
+	trimmed := strings.TrimSpace(msg)
+	trimmed = strings.TrimSuffix(trimmed, ".")
+	return strings.EqualFold(trimmed, "Requested entity was not found")
+}
+
+func hasDisqualifyingNotFoundDetails(details ojson.Result) bool {
+	if !details.IsArray() {
+		return false
+	}
+	for _, detail := range details.Array() {
+		if !detail.IsObject() {
+			continue
+		}
+		if reasonNode := detail.Get("reason"); reasonNode.Type == ojson.String && strings.TrimSpace(reasonNode.Str) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDisqualifyingNotFoundSubErrors(errorsNode ojson.Result) bool {
+	if !errorsNode.IsArray() {
+		return false
+	}
+	for _, entry := range errorsNode.Array() {
+		if !entry.IsObject() {
+			continue
+		}
+		if reasonNode := entry.Get("reason"); reasonNode.Type == ojson.String {
+			reason := strings.TrimSpace(reasonNode.Str)
+			if reason != "" && !strings.EqualFold(reason, "notFound") {
+				return true
+			}
+		}
+		if msgNode := entry.Get("message"); msgNode.Type == ojson.String {
+			msg := strings.TrimSpace(msgNode.Str)
+			if msg != "" && !isAntigravityTransientNotFoundMessage(msg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasNonEmptyJSONField(node ojson.Result) bool {
+	if !node.Exists() || node.Type == ojson.Null {
+		return false
+	}
+	if node.Type == ojson.String {
+		return strings.TrimSpace(node.Str) != ""
+	}
+	return true
+}
+
+func inspectAntigravityNotFoundRPCEnvelope(body []byte) (hasValidNotFoundCode bool, rejected bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return false, true
+	}
+	var (
+		foundErrorObj bool
+		validCode     bool
+	)
+	checkErrorNode := func(errNode ojson.Result) bool {
+		if !errNode.Exists() || !errNode.IsObject() || !HasNonEmptyGoogleRPCErrorFields(errNode) {
+			return false
+		}
+		if hasDisqualifyingNotFoundDetails(errNode.Get("details")) {
+			return true
+		}
+		if hasDisqualifyingNotFoundSubErrors(errNode.Get("errors")) {
+			return true
+		}
+		if hasNonEmptyJSONField(errNode.Get("type")) {
+			return true
+		}
+		if msgNode := errNode.Get("message"); msgNode.Type == ojson.String {
+			msg := strings.TrimSpace(msgNode.Str)
+			if msg != "" && !isAntigravityTransientNotFoundMessage(msg) {
+				return true
+			}
+		}
+		if statusNode := errNode.Get("status"); statusNode.Exists() && statusNode.Type != ojson.Null {
+			switch statusNode.Type {
+			case ojson.String:
+				st := strings.TrimSpace(statusNode.Str)
+				if st != "" && !strings.EqualFold(st, "NOT_FOUND") {
+					return true
+				}
+			default:
+				return true
+			}
+		}
+		foundErrorObj = true
+		codeNode := errNode.Get("code")
+		if !codeNode.Exists() || codeNode.Type == ojson.Null {
+			return false
+		}
+		if n, okNum := ParseExactJSONInt64(codeNode); okNum {
+			if n == 5 || n == http.StatusNotFound {
+				validCode = true
+				return false
+			}
+			return true
+		}
+		if codeNode.Type == ojson.String {
+			cs := strings.ToUpper(strings.TrimSpace(codeNode.Str))
+			if cs == "" {
+				return false
+			}
+			if cs == "NOT_FOUND" {
+				validCode = true
+				return false
+			}
+			return true
+		}
+		return true
+	}
+	checkObj := func(obj ojson.Result) bool {
+		if !obj.IsObject() {
+			return false
+		}
+		if hasNonEmptyJSONField(obj.Get("type")) {
+			return true
+		}
+		if hasDisqualifyingNotFoundDetails(obj.Get("details")) {
+			return true
+		}
+		if checkErrorNode(obj.Get("error")) {
+			return true
+		}
+		if respNode := obj.Get("response"); respNode.Exists() && respNode.IsObject() {
+			if hasNonEmptyJSONField(respNode.Get("type")) {
+				return true
+			}
+			if hasDisqualifyingNotFoundDetails(respNode.Get("details")) {
+				return true
+			}
+			if checkErrorNode(respNode.Get("error")) {
+				return true
+			}
+		}
+		return false
+	}
+	root := ojson.ParseBytes(trimmed)
+	if root.IsArray() {
+		for _, item := range root.Array() {
+			if checkObj(item) {
+				return false, true
+			}
+		}
+		return validCode, !foundErrorObj
+	}
+	if checkObj(root) {
+		return false, true
+	}
+	return validCode, !foundErrorObj
+}
+
+// IsAntigravityTransientNotFoundError reports whether an upstream error
+// represents Google Cloud Code / ESF's generic transient 404 NOT_FOUND
+// ("Requested entity was not found.") without typed ErrorInfo, explicit
+// error.type metadata, or denial details. Explicit model-not-found messages,
+// policy/denial details, and non-404 status codes return false.
+func IsAntigravityTransientNotFoundError(statusCode int, body []byte) bool {
+	if statusCode != 0 && statusCode != http.StatusNotFound {
+		return false
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return false
+	}
+	rpc, okRPC := ParseGoogleInBandRPCError(trimmed)
+	if !okRPC {
+		return false
+	}
+	if rpc.HasErrorInfo || rpc.HasStrictDenial || rpc.HasUntypedDenial {
+		return false
+	}
+	if !isAntigravityTransientNotFoundMessage(rpc.Message) {
+		return false
+	}
+	if rpc.Code != 0 && rpc.Code != 5 && rpc.Code != http.StatusNotFound {
+		return false
+	}
+	if rpc.Status != "" && !strings.EqualFold(rpc.Status, "NOT_FOUND") {
+		return false
+	}
+	validCode, rejected := inspectAntigravityNotFoundRPCEnvelope(trimmed)
+	if rejected {
+		return false
+	}
+	if statusCode == 0 {
+		return validCode || rpc.Code == 5 || rpc.Code == http.StatusNotFound || strings.EqualFold(rpc.Status, "NOT_FOUND")
+	}
+	return true
 }
