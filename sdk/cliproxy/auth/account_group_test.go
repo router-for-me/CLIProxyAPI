@@ -8729,8 +8729,12 @@ func TestAccountGroupFileSnapshotPreservesNonQuotaRecordedSeq(t *testing.T) {
 				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account quota"},
 			})
 
-			if errReload := manager.Load(ctx); errReload != nil {
-				t.Fatalf("reload Load: %v", errReload)
+			for _, login := range []*Auth{a, b} {
+				snapshot := login.Clone()
+				snapshot.BindFileSnapshot(login.ID+".json", []byte(login.ID))
+				if _, errReload := manager.Update(WithSkipPersist(ctx), snapshot); errReload != nil {
+					t.Fatalf("file snapshot reload: %v", errReload)
+				}
 			}
 			bReload := mustAccountGroupAuth(t, manager, b.ID)
 			if bReload.nonQuotaCooldownRecordedSeq != seq503 || bReload.quotaRecordedSeq != seq429 {
