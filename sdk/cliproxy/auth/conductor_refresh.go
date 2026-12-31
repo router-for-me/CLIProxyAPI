@@ -1458,6 +1458,12 @@ func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUn
 			}
 		}
 	}
+	auth.quotaRecordedSeq = 0
+	if independentForce.After(now) || retryUntil.After(now) {
+		auth.cooldownRecordedSeq = auth.nonQuotaCooldownRecordedSeq
+	} else {
+		auth.cooldownRecordedSeq = 0
+	}
 }
 
 // isDevinQuotaExhaustionMessage reports whether text is Devin's explicit
@@ -1783,6 +1789,9 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 				if existing.quotaRecordedSeq > auth.quotaRecordedSeq {
 					auth.quotaRecordedSeq = existing.quotaRecordedSeq
 				}
+				if existing.nonQuotaCooldownRecordedSeq > auth.nonQuotaCooldownRecordedSeq {
+					auth.nonQuotaCooldownRecordedSeq = existing.nonQuotaCooldownRecordedSeq
+				}
 				auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 				if existing.availabilityRecoveredSeq > auth.availabilityRecoveredSeq {
 					auth.availabilityRecoveredSeq = existing.availabilityRecoveredSeq
@@ -1818,6 +1827,9 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 		}
 		if existing.quotaRecordedSeq > auth.quotaRecordedSeq {
 			auth.quotaRecordedSeq = existing.quotaRecordedSeq
+		}
+		if existing.nonQuotaCooldownRecordedSeq > auth.nonQuotaCooldownRecordedSeq {
+			auth.nonQuotaCooldownRecordedSeq = existing.nonQuotaCooldownRecordedSeq
 		}
 		auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 		if existing.availabilityRecoveredSeq > auth.availabilityRecoveredSeq {
@@ -1885,6 +1897,7 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 	auth.NextRetryAfter = time.Time{}
 	auth.cooldownRecordedSeq = 0
 	auth.quotaRecordedSeq = 0
+	auth.nonQuotaCooldownRecordedSeq = 0
 	if !preserveNonAuth {
 		auth.forceCooldownUntil = time.Time{}
 		auth.quotaForceCooldownUntil = time.Time{}

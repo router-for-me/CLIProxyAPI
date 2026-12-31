@@ -6206,3 +6206,175 @@ func TestSchedulingMetadataPreservesClaudeAccountGroupFields(t *testing.T) {
 		t.Fatalf("projected RoundRobinSelector.Pick counts = %v, want {%s:2 %s:2 %s:0}", rrCounts, projPrimary.ID, projB.ID, projStandby.ID)
 	}
 }
+
+func TestAccountGroupCopiedQuotaDoesNotAdvanceNonQuotaExpiryFence(t *testing.T) {
+	retryShort := 2 * time.Second
+	retryLong := 5 * time.Minute
+
+	t.Run("model-scoped 503 preserves expiry watermark across copied 429 release", func(t *testing.T) {
+		model := "claude-nonquota-fence-model-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		modelKey := canonicalModelKey(model)
+
+		seq503 := manager.NextExecutionSeq()
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: seq503,
+			Success:      false,
+			RetryAfter:   &retryShort,
+			Error:        &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "temporary 503"},
+		})
+
+		pinnedReqSeq := manager.NextExecutionSeq()
+		seq429 := manager.NextExecutionSeq()
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aPrimary,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: seq429,
+			Success:      false,
+			RetryAfter:   &retryLong,
+			Error:        &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model quota"},
+		})
+
+		verifySeq := manager.NextExecutionSeq()
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aPrimary,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      verifySeq,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		afterRelease := mustAccountGroupAuth(t, manager, pool.aStandby)
+		stAfter := existingModelState(afterRelease, modelKey)
+		if stAfter == nil || !stAfter.Unavailable || stAfter.Quota.Exceeded ||
+			stAfter.cooldownRecordedSeq != seq503 || stAfter.quotaRecordedSeq != 0 || stAfter.nonQuotaCooldownRecordedSeq != seq503 {
+			t.Fatalf("standby model state after copied quota release = %+v, want unavailable non-quota seq=%d quotaSeq=0", stAfter, seq503)
+		}
+
+		expired := time.Now().Add(-time.Second)
+		manager.mu.Lock()
+		stB := existingModelState(manager.auths[pool.aStandby], modelKey)
+		stB.NextRetryAfter = expired
+		stB.nonQuotaCooldownUntil = expired
+		stB.nonCapacityCooldownUntil = expired
+		stB.nonAuthNonQuotaCooldownUntil = expired
+		stB.nonAuthNonCapacityCooldownUntil = expired
+		bClone := manager.auths[pool.aStandby].Clone()
+		manager.mu.Unlock()
+
+		pre503Err := Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        modelKey,
+			ExecutionSeq: seq503,
+			Success:      false,
+			Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "pre-503 forbidden"},
+		}
+		if !isStaleExecutionForAvailability(bClone, existingModelState(bClone, modelKey), pre503Err, time.Now(), CredentialResultPolicy{}) {
+			t.Fatalf("pre-503 failure (seq=%d) was not discarded as stale after 503 expiry", seq503)
+		}
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: pinnedReqSeq,
+			Success:      false,
+			RetryAfter:   &retryLong,
+			Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "token forbidden"},
+		})
+
+		finalB := mustAccountGroupAuth(t, manager, pool.aStandby)
+		stFinal := existingModelState(finalB, modelKey)
+		if stFinal == nil || !stFinal.Unavailable || stFinal.LastError == nil || stFinal.LastError.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("pending post-503 403 was dropped: %+v", stFinal)
+		}
+	})
+
+	t.Run("credential-scoped 503 preserves expiry watermark across copied 429 release", func(t *testing.T) {
+		model := "claude-nonquota-fence-cred-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		seq503 := manager.NextExecutionSeq()
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			ExecutionSeq: seq503,
+			Success:      false,
+			RetryAfter:   &retryShort,
+			Error:        &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "auth 503"},
+		})
+
+		pinnedReqSeq := manager.NextExecutionSeq()
+		seq429 := manager.NextExecutionSeq()
+		manager.MarkResult(context.Background(), Result{
+			AuthID:          pool.aPrimary,
+			Provider:        "claude",
+			Model:           model,
+			CredentialScope: true,
+			ExecutionSeq:    seq429,
+			Success:         false,
+			RetryAfter:      &retryLong,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account quota"},
+		})
+
+		verifySeq := manager.NextExecutionSeq()
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aPrimary,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      verifySeq,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		afterRelease := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if !afterRelease.Unavailable || afterRelease.Quota.Exceeded ||
+			afterRelease.cooldownRecordedSeq != seq503 || afterRelease.quotaRecordedSeq != 0 || afterRelease.nonQuotaCooldownRecordedSeq != seq503 {
+			t.Fatalf("standby auth state after copied credential quota release = (unavail=%v quota=%+v cooldownSeq=%d quotaSeq=%d nonQuotaSeq=%d), want seq=%d",
+				afterRelease.Unavailable, afterRelease.Quota, afterRelease.cooldownRecordedSeq, afterRelease.quotaRecordedSeq, afterRelease.nonQuotaCooldownRecordedSeq, seq503)
+		}
+
+		expired := time.Now().Add(-time.Second)
+		manager.mu.Lock()
+		b := manager.auths[pool.aStandby]
+		b.NextRetryAfter = expired
+		b.credentialRetryAfter = expired
+		b.nonAuthCredentialRetryAfter = expired
+		b.nonQuotaCooldownUntil = expired
+		bClone := b.Clone()
+		manager.mu.Unlock()
+
+		pre503Err := Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			ExecutionSeq: seq503,
+			Success:      false,
+			Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "pre-503 forbidden"},
+		}
+		if !isStaleExecutionForAvailability(bClone, nil, pre503Err, time.Now(), CredentialResultPolicy{}) {
+			t.Fatalf("pre-503 auth failure (seq=%d) was not discarded as stale after 503 expiry", seq503)
+		}
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			ExecutionSeq: pinnedReqSeq,
+			Success:      false,
+			RetryAfter:   &retryLong,
+			Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "token forbidden"},
+		})
+
+		finalB := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if !finalB.Unavailable || finalB.LastError == nil || finalB.LastError.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("pending post-503 auth 403 was dropped: unavail=%v lastErr=%+v", finalB.Unavailable, finalB.LastError)
+		}
+	})
+}

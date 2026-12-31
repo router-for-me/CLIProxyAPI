@@ -176,6 +176,8 @@ type Auth struct {
 	cooldownRecordedSeq uint64 `json:"-"`
 	// quotaRecordedSeq is the monotonic execution sequence watermark captured when a credential-scoped quota cooldown was recorded on this credential; non-quota failures do not advance it.
 	quotaRecordedSeq uint64 `json:"-"`
+	// nonQuotaCooldownRecordedSeq is the execution sequence watermark captured when the latest independent non-quota auth-level cooldown was recorded; copying or releasing a shared quota must not advance it.
+	nonQuotaCooldownRecordedSeq uint64 `json:"-"`
 	// availabilityRecoveredSeq is the monotonic execution sequence watermark captured when auth-level availability recovered (re-enable, cooldown
 	// clear, grant/auth recovery, or recovery success). Late failures stamped
 	// at or below it predated recovery and must not re-disable the credential.
@@ -464,6 +466,8 @@ type ModelState struct {
 	cooldownRecordedSeq uint64 `json:"-"`
 	// quotaRecordedSeq is the monotonic execution sequence watermark captured when a model-scoped quota cooldown was recorded on this model; non-quota failures do not advance it.
 	quotaRecordedSeq uint64 `json:"-"`
+	// nonQuotaCooldownRecordedSeq is the execution sequence watermark captured when the latest independent non-quota model cooldown was recorded; copying or releasing a shared quota must not advance it.
+	nonQuotaCooldownRecordedSeq uint64 `json:"-"`
 	// availabilityRecoveredSeq is the monotonic execution sequence watermark captured when this model's availability recovered. Late failures stamped
 	// at or below it predated recovery and must not re-cool this model.
 	availabilityRecoveredSeq uint64 `json:"-"`

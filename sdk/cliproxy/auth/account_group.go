@@ -1155,6 +1155,10 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 	if !observedAt.IsZero() && !sibling.QuotaResetAt.IsZero() && !observedAt.After(sibling.QuotaResetAt) {
 		return false
 	}
+	if sibling.nonQuotaCooldownRecordedSeq == 0 && sibling.cooldownRecordedSeq > 0 && sibling.quotaRecordedSeq == 0 &&
+		(sibling.nonQuotaCooldownUntil.After(now) || sibling.credentialRetryAfter.After(now) || effectiveAuthForceUntil(sibling).After(now)) {
+		sibling.nonQuotaCooldownRecordedSeq = sibling.cooldownRecordedSeq
+	}
 	if prevActive && !cooldown.NextRecoverAt.After(prevRecoverAt) {
 		if seq > sibling.cooldownRecordedSeq {
 			sibling.cooldownRecordedSeq = seq
@@ -1218,6 +1222,13 @@ func preserveModelNonQuotaBeforeQuotaOverlay(state *ModelState, now time.Time) {
 		return
 	}
 	hasActiveChallenge := state.Quota.Reason == "cloudflare challenge" && state.Quota.NextRecoverAt.After(now)
+	hasIndependentNonQuota := state.nonQuotaCooldownUntil.After(now) ||
+		(state.forceCooldownUntil.After(now) && !state.forceCooldownUntil.Equal(state.quotaForceCooldownUntil)) ||
+		(state.NonQuota != nil && state.NonQuota.Challenge.NextRecoverAt.After(now)) ||
+		hasActiveChallenge
+	if hasIndependentNonQuota && state.nonQuotaCooldownRecordedSeq == 0 && state.cooldownRecordedSeq > 0 && state.quotaRecordedSeq == 0 {
+		state.nonQuotaCooldownRecordedSeq = state.cooldownRecordedSeq
+	}
 	if hasActiveChallenge {
 		if state.Quota.NextRecoverAt.After(state.nonQuotaCooldownUntil) {
 			state.nonQuotaCooldownUntil = state.Quota.NextRecoverAt
@@ -1257,6 +1268,8 @@ func restoreModelNonQuotaAfterQuotaRelease(state *ModelState, now time.Time) boo
 	state.Unavailable = true
 	state.Status = StatusError
 	state.AccountEventAt = laterTime(state.AccountEventAt, now)
+	state.cooldownRecordedSeq = state.nonQuotaCooldownRecordedSeq
+	state.quotaRecordedSeq = 0
 	if state.NonQuota != nil && (state.LastError == nil || isQuotaCooldownResultError(state.LastError)) {
 		if state.NonQuota.Error != nil {
 			state.LastError = cloneError(state.NonQuota.Error)
