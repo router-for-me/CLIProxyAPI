@@ -3624,8 +3624,9 @@ func TestManagerMarkResultForwardsVerificationTimestampsToSiblingReleases(t *tes
 				afterStandby := mustAccountGroupAuth(t, manager, pool.aStandby)
 				minRecover := time.Now().UTC().Add(2*time.Hour + 30*time.Minute)
 				if tc.credentialScope {
-					if primary.Quota.Exceeded || !primary.QuotaResetAt.Equal(t2) {
-						t.Fatalf("primary quota=%+v QuotaResetAt=%v, want cleared with reset at %v", primary.Quota, primary.QuotaResetAt, t2)
+					// The verification started before the standby's 429, so the shared quota still blocks the primary.
+					if !primary.Quota.Exceeded || !primary.Quota.NextRecoverAt.After(minRecover) || !primary.QuotaResetAt.IsZero() {
+						t.Fatalf("primary quota=%+v QuotaResetAt=%v, want the newer shared quota without a reset fence", primary.Quota, primary.QuotaResetAt)
 					}
 					if !afterStandby.Quota.Exceeded || !afterStandby.Quota.NextRecoverAt.After(minRecover) {
 						t.Fatalf("standby lost newer credential quota: %+v", afterStandby.Quota)
@@ -3635,8 +3636,8 @@ func TestManagerMarkResultForwardsVerificationTimestampsToSiblingReleases(t *tes
 					}
 				} else {
 					stPrimary := existingModelState(primary, model)
-					if stPrimary == nil || stPrimary.Quota.Exceeded || !stPrimary.QuotaResetFenceAt.Equal(t2) {
-						t.Fatalf("primary model state = %+v, want cleared with QuotaResetFenceAt=%v", stPrimary, t2)
+					if stPrimary == nil || !stPrimary.Quota.Exceeded || !stPrimary.Quota.NextRecoverAt.After(minRecover) || !stPrimary.QuotaResetFenceAt.IsZero() {
+						t.Fatalf("primary model state = %+v, want the newer shared quota without a reset fence", stPrimary)
 					}
 					stStandby := existingModelState(afterStandby, model)
 					if stStandby == nil || !stStandby.Quota.Exceeded || !stStandby.Quota.NextRecoverAt.After(minRecover) {
