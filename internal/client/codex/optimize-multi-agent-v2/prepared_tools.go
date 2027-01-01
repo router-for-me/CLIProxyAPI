@@ -18,6 +18,11 @@ type preparedCodexToolDefinition struct {
 	prepared any
 }
 
+type preparedCodexToolDefinitions struct {
+	changed   []preparedCodexToolDefinition
+	unchanged []preparedCodexToolDefinition
+}
+
 func preparedCodexToolsContext(ctx context.Context) *gin.Context {
 	if ctx == nil {
 		return nil
@@ -30,7 +35,7 @@ func clearPreparedCodexToolDefinitions(ctx context.Context) {
 	if c := preparedCodexToolsContext(ctx); c != nil {
 		// A WebSocket Gin context is reused across turns. Never reuse a prior
 		// turn's definitions when its successor omits tools or disables preparation.
-		c.Set(originalCodexToolDefinitionsContextKey, []preparedCodexToolDefinition(nil))
+		c.Set(originalCodexToolDefinitionsContextKey, preparedCodexToolDefinitions{})
 	}
 }
 
@@ -74,15 +79,22 @@ func rememberPreparedCodexToolDefinitions(doc *ojson.Doc, ctx context.Context, o
 	if c == nil {
 		return
 	}
-	changed := originals[:0]
+	var definitions preparedCodexToolDefinitions
 	for _, original := range originals {
 		prepared := doc.Get(original.path).Raw
-		if prepared == original.original || json.Unmarshal([]byte(prepared), &original.prepared) != nil {
+		if json.Unmarshal([]byte(prepared), &original.prepared) != nil {
 			continue
 		}
-		changed = append(changed, original)
+		if prepared == original.original {
+			// Unchanged declarations can become indistinguishable from prepared
+			// ones after an interceptor removes or shifts a tool.
+			original.original = ""
+			definitions.unchanged = append(definitions.unchanged, original)
+		} else {
+			definitions.changed = append(definitions.changed, original)
+		}
 	}
-	c.Set(originalCodexToolDefinitionsContextKey, changed)
+	c.Set(originalCodexToolDefinitionsContextKey, definitions)
 }
 
 // HasPreparedCodexMultiAgentV2Tools avoids parsing payloads when the boundary did
@@ -93,8 +105,8 @@ func HasPreparedCodexMultiAgentV2Tools(ctx context.Context) bool {
 		return false
 	}
 	value, _ := c.Get(originalCodexToolDefinitionsContextKey)
-	originals, _ := value.([]preparedCodexToolDefinition)
-	return len(originals) != 0
+	definitions, _ := value.(preparedCodexToolDefinitions)
+	return len(definitions.changed) != 0
 }
 
 // RestorePreparedCodexMultiAgentV2ToolsDoc restores declarations changed by the
@@ -108,8 +120,8 @@ func RestorePreparedCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Contex
 		return false
 	}
 	value, _ := c.Get(originalCodexToolDefinitionsContextKey)
-	originals, _ := value.([]preparedCodexToolDefinition)
-	if len(originals) == 0 {
+	definitions, _ := value.(preparedCodexToolDefinitions)
+	if len(definitions.changed) == 0 {
 		return false
 	}
 	currentTools := make(map[string]any)
@@ -124,11 +136,28 @@ func RestorePreparedCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Contex
 		currentTools[path] = current
 	}
 	changed := false
-	for _, original := range originals {
+	for _, original := range definitions.changed {
+		hasUnchangedMatch, unchangedPositionsIntact := false, true
+		for _, unchanged := range definitions.unchanged {
+			if !reflect.DeepEqual(unchanged.prepared, original.prepared) {
+				continue
+			}
+			hasUnchangedMatch = true
+			if current, exists := currentTools[unchanged.path]; !exists || !reflect.DeepEqual(current, unchanged.prepared) {
+				unchangedPositionsIntact = false
+				break
+			}
+		}
+		if !unchangedPositionsIntact {
+			// A shifted unchanged copy can occupy the changed tool's old path.
+			continue
+		}
 		path := ""
 		if current, exists := currentTools[original.path]; exists && reflect.DeepEqual(current, original.prepared) {
 			path = original.path
-		} else {
+		} else if !hasUnchangedMatch {
+			// Value equality alone cannot distinguish an unchanged declaration
+			// from a removed original, even if only one candidate survives.
 			for candidate, current := range currentTools {
 				if !reflect.DeepEqual(current, original.prepared) {
 					continue

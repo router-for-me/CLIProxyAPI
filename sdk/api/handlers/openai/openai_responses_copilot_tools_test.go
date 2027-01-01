@@ -167,3 +167,77 @@ func TestResponsesCopilotPreservesNativeCollaborationTools(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesCopilotPreservesNativeCollaborationToolsAcrossWebsocketTurns(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	capturedBodies := make(chan []byte, 5)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured, errRead := io.ReadAll(r.Body)
+		if errRead != nil {
+			t.Errorf("read upstream request: %v", errRead)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		capturedBodies <- captured
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_copilot_replay\",\"status\":\"completed\",\"output\":[]}}\n\n")
+	})
+	cfg := &config.Config{}
+	cfg.Client.Codex.OptimizeMultiAgentV2 = true
+	handler := newCopilotNativeToolsTestHandler(t, cfg, upstream)
+	router := gin.New()
+	router.GET("/v1/responses", handler.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+	conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", http.Header{"User-Agent": {"Codex Desktop/0.180.0-alpha.5.1"}})
+	if errDial != nil {
+		t.Fatal(errDial)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	const initial = `{"type":"response.create","model":"copilot/gpt-6.1-sol","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"followup_task","parameters":{"properties":{"message":{"type":"string","encrypted":true}}}}]}]}]}`
+	for _, turn := range []struct {
+		name, payload string
+		hasTools      bool
+	}{
+		{"initial", initial, true},
+		{"inherited create", `{"type":"response.create","previous_response_id":"resp_copilot_replay","input":[{"role":"user","content":"continue"}]}`, true},
+		{"inherited append", `{"type":"response.append","previous_response_id":"resp_copilot_replay","input":[{"role":"user","content":"continue again"}]}`, true},
+		{"replacement without tools", `{"type":"response.create","input":[{"type":"message","role":"assistant","content":"replacement transcript"}]}`, false},
+		{"fresh declarations", initial, true},
+	} {
+		t.Run(turn.name, func(t *testing.T) {
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(turn.payload)); errWrite != nil {
+				t.Fatal(errWrite)
+			}
+			for {
+				_, frame, errRead := conn.ReadMessage()
+				if errRead != nil {
+					t.Fatal(errRead)
+				}
+				if event := ojson.GetBytesNoCopy(frame, "type").String(); event == "response.completed" {
+					break
+				} else if event == "error" {
+					t.Fatalf("WebSocket turn rejected: %s", frame)
+				}
+			}
+			select {
+			case captured := <-capturedBodies:
+				var tool ojson.Result
+				for _, item := range ojson.GetBytesNoCopy(captured, "input").Array() {
+					if item.Get("type").String() == "additional_tools" {
+						tool = item.Get("tools.0.tools.0")
+					}
+				}
+				if tool.Exists() != turn.hasTools {
+					t.Fatalf("inherited tools = %t, want %t: %s", tool.Exists(), turn.hasTools, captured)
+				}
+				if turn.hasTools && tool.Get("parameters.properties.message.encrypted").Type != ojson.True {
+					t.Fatalf("replayed native schema lost its original encryption marker: %s", captured)
+				}
+			default:
+				t.Fatal("turn did not reach the Copilot executor")
+			}
+		})
+	}
+}

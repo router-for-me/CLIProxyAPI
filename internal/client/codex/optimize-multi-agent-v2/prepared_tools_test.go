@@ -105,3 +105,36 @@ func TestPreparedToolsDoNotLeakAcrossWebSocketTurns(t *testing.T) {
 		})
 	}
 }
+
+func TestPreparedToolsDoNotSubstituteUnchangedDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name, changedPath, unchangedPath, removePath, remainingPath string
+	}{
+		{"removed top-level tool", "tools.0", "input.0.tools.0", "tools", "input.0.tools.0.tools.0"},
+		{"shifted input item", "input.0.tools.0", "input.1.tools.0", "input.0", "input.0.tools.0.tools.0"},
+		{"shifted namespace", "tools.0", "tools.1", "tools.0", "tools.0.tools.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, headers := newPreparedToolsTestContext()
+			doc := ojson.NewDocString(`{}`)
+			const namespace = `{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"followup_task","parameters":{"properties":{"message":{"type":"string","encrypted":true}}}}]}`
+			_ = doc.SetRaw(tc.changedPath, namespace)
+			_ = doc.SetRaw(tc.unchangedPath, namespace)
+			for _, path := range []string{"input.0", "input.1"} {
+				if doc.Get(path).Exists() {
+					_ = doc.Set(path+".type", "additional_tools")
+				}
+			}
+			_ = doc.Delete(tc.unchangedPath + ".tools.0.parameters.properties.message.encrypted")
+			PrepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, true, false)
+			_ = doc.Delete(tc.removePath)
+			before := doc.String()
+			if RestorePreparedCodexMultiAgentV2ToolsDoc(doc, ctx) || doc.String() != before {
+				t.Fatal("restoration substituted an unchanged declaration for a removed original")
+			}
+			if !doc.Get(tc.remainingPath).Exists() {
+				t.Fatal("unchanged declaration is missing from the regression fixture")
+			}
+		})
+	}
+}
