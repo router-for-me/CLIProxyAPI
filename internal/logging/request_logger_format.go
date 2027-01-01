@@ -105,6 +105,17 @@ func (l *FileRequestLogger) writeNonStreamingLogInput(
 	return writeResponseSection(w, input.StatusCode, true, input.ResponseHeaders, bytes.NewReader(response), decompressErr, true, diagnostics)
 }
 
+// sortedHeaderKeys returns header keys in a stable order so logs rendered from
+// independently copied maps (streaming vs buffered) stay byte-identical.
+func sortedHeaderKeys(headers map[string][]string) []string {
+	keys := make([]string, 0, len(headers))
+	for key := range headers {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func writeRequestInfoWithBody(
 	w io.Writer,
 	url, method string,
