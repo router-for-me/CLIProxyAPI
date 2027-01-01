@@ -174,7 +174,7 @@ func normalizeQuotaResetTime(resetTime string, serverTimeOffsetMs int64) string 
 
 func quotaFetchAuthStillCurrent(fetched, current *coreauth.Auth) bool {
 	// Account and endpoint edits do not advance CredentialVersion, so both are checked.
-	return coreauth.QuotaSnapshotIdentityUnchanged(fetched, current) && fetched.CredentialVersion == current.CredentialVersion
+	return coreauth.QuotaSnapshotIdentityMatches(fetched, current) && fetched.CredentialVersion == current.CredentialVersion
 }
 
 // ResetCredentialQuota resets quota or usage for a credential.

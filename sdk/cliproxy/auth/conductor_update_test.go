@@ -41,23 +41,23 @@ func TestManager_UpdatePreservesQuotaSnapshotForSameAccount(t *testing.T) {
 	}
 }
 
-func TestQuotaSnapshotIdentityRequiresClaudeAccountAndOrganization(t *testing.T) {
+func TestQuotaSnapshotIdentityRejectsOtherOrganizationAndUnknownRotation(t *testing.T) {
 	base := &Auth{Provider: "claude", Metadata: map[string]any{
 		"account_uuid": "account-a", "organization_uuid": "organization-a",
 	}}
 	if !QuotaSnapshotIdentityMatches(base, base.Clone()) {
 		t.Fatal("matching Claude account and organization identity should preserve snapshots")
 	}
-	missing := &Auth{Provider: "claude", Metadata: map[string]any{
-		"account_id": "same", "base_url": "",
-	}}
-	if QuotaSnapshotIdentityMatches(missing, missing.Clone()) {
-		t.Fatal("missing Claude native identity must not preserve snapshots")
-	}
 	changed := base.Clone()
 	changed.Metadata["organization_uuid"] = "organization-b"
 	if QuotaSnapshotIdentityMatches(base, changed) {
 		t.Fatal("changed Claude organization must not preserve snapshots")
+	}
+	anonymous := &Auth{Provider: "workbuddy", Metadata: map[string]any{"access_token": "old"}}
+	rotated := anonymous.Clone()
+	rotated.Metadata["access_token"] = "new"
+	if QuotaSnapshotIdentityMatches(anonymous, rotated) {
+		t.Fatal("a rotated secret without a recorded account must not preserve snapshots")
 	}
 }
 
@@ -79,6 +79,26 @@ func TestManager_UpdatePreservesQuotaSnapshotForConfigBackedIdentityChange(t *te
 	}
 	if !updated.QuotaSnapshotAt.Equal(observed) || len(updated.QuotaBuckets) != 1 {
 		t.Fatalf("config update lost quota snapshot: (%v, %+v)", updated.QuotaSnapshotAt, updated.QuotaBuckets)
+	}
+}
+
+func TestManager_UpdatePreservesQuotaSnapshotForAttributeAccount(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	observed := time.Now().UTC()
+	if _, errRegister := m.Register(context.Background(), &Auth{
+		ID: "attribute-quota-auth", Provider: "workbuddy", Attributes: map[string]string{"account_id": "same"},
+		QuotaBuckets: []pluginapi.QuotaBucket{{Window: "daily"}}, QuotaSnapshotAt: observed,
+	}); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	updated, errUpdate := m.Update(context.Background(), &Auth{
+		ID: "attribute-quota-auth", Provider: "workbuddy", Attributes: map[string]string{"account_id": "same", "priority": "10"},
+	})
+	if errUpdate != nil {
+		t.Fatalf("update auth: %v", errUpdate)
+	}
+	if !updated.QuotaSnapshotAt.Equal(observed) || len(updated.QuotaBuckets) != 1 {
+		t.Fatalf("attribute account update lost quota snapshot: (%v, %+v)", updated.QuotaSnapshotAt, updated.QuotaBuckets)
 	}
 }
 

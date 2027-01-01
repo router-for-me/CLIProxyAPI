@@ -619,10 +619,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.CreatedAt = existing.CreatedAt
 	}
 	auth.Success = existing.Success
-	if !quotaSnapshotIdentityMatches(existing, auth) && quotaSnapshotFieldsEqual(existing, auth) {
+	if !QuotaSnapshotIdentityMatches(existing, auth) && quotaSnapshotFieldsEqual(existing, auth) {
 		auth.QuotaBuckets = nil
 		auth.QuotaSnapshotAt = time.Time{}
-	} else if auth.QuotaSnapshotAt.IsZero() && len(auth.QuotaBuckets) == 0 && quotaSnapshotIdentityMatches(existing, auth) {
+	} else if auth.QuotaSnapshotAt.IsZero() && len(auth.QuotaBuckets) == 0 && QuotaSnapshotIdentityMatches(existing, auth) {
 		auth.QuotaBuckets = existing.Clone().QuotaBuckets
 		auth.QuotaSnapshotAt = existing.QuotaSnapshotAt
 	}
@@ -1097,36 +1097,11 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	return auth.Clone(), true, baseSuperseded, cooldownStateChanged, nil
 }
 
-// QuotaSnapshotIdentityUnchanged reports whether two representations of a
-// credential point at the same provider, endpoint and account. Fields absent
-// from both are considered unchanged.
-func QuotaSnapshotIdentityUnchanged(existing, updated *Auth) bool {
-	if existing == nil || updated == nil || !strings.EqualFold(existing.Provider, updated.Provider) {
-		return false
-	}
-	for _, key := range []string{"base_url", "account_id", "account_uuid", "organization_uuid", AttributeConfiguredAccountID} {
-		if authMetadataString(existing, key) != authMetadataString(updated, key) || authAttribute(existing, key) != authAttribute(updated, key) {
-			return false
-		}
-	}
-	return true
-}
-
 // QuotaSnapshotIdentityMatches reports whether cached quota data can safely
-// move between two representations of the same credential identity.
+// move between two representations of a credential. It follows the same account
+// rule as passive quota observations.
 func QuotaSnapshotIdentityMatches(existing, updated *Auth) bool {
-	if !QuotaSnapshotIdentityUnchanged(existing, updated) {
-		return false
-	}
-	provider := strings.ToLower(strings.TrimSpace(existing.Provider))
-	if provider == "claude" || provider == "anthropic" {
-		return authMetadataString(existing, "account_uuid") != "" && authMetadataString(existing, "organization_uuid") != ""
-	}
-	return authMetadataString(existing, "account_id") != ""
-}
-
-func quotaSnapshotIdentityMatches(existing, updated *Auth) bool {
-	return QuotaSnapshotIdentityMatches(existing, updated)
+	return sameQuotaObservationAccount(existing, updated)
 }
 
 func quotaSnapshotFieldsEqual(existing, updated *Auth) bool {

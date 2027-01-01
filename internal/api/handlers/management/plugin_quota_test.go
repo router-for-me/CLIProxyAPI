@@ -366,23 +366,18 @@ func TestQuotaFetchAuthStillCurrentRejectsReplacement(t *testing.T) {
 		t.Fatal("quota result from another Claude organization must be rejected")
 	}
 
-	account := &coreauth.Auth{
-		Provider:          "workbuddy",
-		CredentialVersion: 2,
-		Metadata:          map[string]any{"account_id": "old", "base_url": "https://old.example"},
-		Attributes:        map[string]string{"base_url": "https://old.example"},
-	}
-	for name, change := range map[string]func(*coreauth.Auth){
-		"account":            func(a *coreauth.Auth) { a.Metadata["account_id"] = "new" },
-		"metadata base URL":  func(a *coreauth.Auth) { a.Metadata["base_url"] = "https://new.example" },
-		"attribute base URL": func(a *coreauth.Auth) { a.Attributes["base_url"] = "https://new.example" },
-		"attribute account":  func(a *coreauth.Auth) { a.Attributes["account_id"] = "new" },
-		"configured account": func(a *coreauth.Auth) { a.Attributes[coreauth.AttributeConfiguredAccountID] = "new" },
-	} {
-		changed := account.Clone()
-		change(changed)
-		if quotaFetchAuthStillCurrent(account, changed) {
-			t.Fatalf("quota result must be rejected after a same-version %s change", name)
+	for _, key := range []string{"account_id", "base_url"} {
+		for source, build := range map[string]func(string) *coreauth.Auth{
+			"metadata": func(value string) *coreauth.Auth {
+				return &coreauth.Auth{Provider: "workbuddy", CredentialVersion: 2, Metadata: map[string]any{key: value}}
+			},
+			"attribute": func(value string) *coreauth.Auth {
+				return &coreauth.Auth{Provider: "workbuddy", CredentialVersion: 2, Attributes: map[string]string{key: value}}
+			},
+		} {
+			if quotaFetchAuthStillCurrent(build("old"), build("new")) {
+				t.Fatalf("quota result must be rejected after a same-version %s %s change", source, key)
+			}
 		}
 	}
 
