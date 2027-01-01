@@ -526,4 +526,34 @@ func TestAntigravityVariantCooldownSelection(t *testing.T) {
 			t.Fatal("credential-wide lockout must still classify as quota/auth-blocked")
 		}
 	})
+
+	t.Run("post_auth_interceptor_allows_expired_token_refresh", func(t *testing.T) {
+		now := time.Now()
+		auth := setupVariantCooldownTestAuth(t, "ag-expired-refresh")
+		auth.Metadata["access_token"] = "expired-access"
+		auth.Metadata["refresh_token"] = "refresh-grant"
+		auth.Metadata["expired"] = now.Add(-time.Minute).UTC().Format(time.RFC3339)
+		auth.ModelStates = map[string]*ModelState{
+			"gemini-4-neon-medium": {Status: StatusActive},
+		}
+		opts := cliproxyexecutor.Options{
+			SourceFormat: translator.FormatGemini,
+			RequestAfterAuthInterceptor: func(context.Context, cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+				return cliproxyexecutor.RequestAfterAuthInterceptResponse{}
+			},
+		}
+		payload := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+		if errBlocked := antigravityPostInterceptTargetBlockedError(t.Context(), auth, "gemini-4-neon-medium", "gemini-4-neon-medium", payload, opts, nil, now); errBlocked != nil {
+			t.Fatalf("expired refreshable token rejected before refresh: %v", errBlocked)
+		}
+
+		auth.ModelStates["gemini-4-neon-medium"] = &ModelState{
+			Status:         StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: now.Add(12 * time.Hour),
+		}
+		if errBlocked := antigravityPostInterceptTargetBlockedError(t.Context(), auth, "gemini-4-neon-medium", "gemini-4-neon-medium", payload, opts, nil, now); errBlocked == nil {
+			t.Fatal("model cooldown was allowed after interceptor")
+		}
+	})
 }

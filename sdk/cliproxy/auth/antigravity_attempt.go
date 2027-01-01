@@ -491,7 +491,19 @@ func isAuthBlockedForAntigravitySelectionModel(
 	cfg *internalconfig.Config,
 	now time.Time,
 ) (bool, blockReason, time.Time, string) {
-	blocked, reason, next := isAuthBlockedForModelForRequest(ctx, auth, checkModel, now, opts.Headers)
+	return isAuthBlockedForAntigravitySelectionModelWithExpiry(ctx, auth, routeModel, checkModel, opts, cfg, now, false)
+}
+
+func isAuthBlockedForAntigravitySelectionModelWithExpiry(
+	ctx context.Context,
+	auth *Auth,
+	routeModel, checkModel string,
+	opts cliproxyexecutor.Options,
+	cfg *internalconfig.Config,
+	now time.Time,
+	ignoreTokenExpiry bool,
+) (bool, blockReason, time.Time, string) {
+	blocked, reason, next := isAuthBlockedForModelWithOptions(ctx, auth, checkModel, now, ignoreTokenExpiry, opts.Headers)
 	if !blocked || auth == nil || len(auth.ModelStates) == 0 || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		return blocked, reason, next, checkModel
 	}
@@ -499,7 +511,7 @@ func isAuthBlockedForAntigravitySelectionModel(
 	if requestedTarget == "" {
 		return blocked, reason, next, checkModel
 	}
-	targetBlocked, targetReason, targetNext := isAuthBlockedForModelForRequest(ctx, auth, requestedTarget, now, opts.Headers)
+	targetBlocked, targetReason, targetNext := isAuthBlockedForModelWithOptions(ctx, auth, requestedTarget, now, ignoreTokenExpiry, opts.Headers)
 	return targetBlocked, targetReason, targetNext, requestedTarget
 }
 
@@ -548,7 +560,7 @@ func antigravityPostInterceptTargetBlockedError(
 		}
 		return RejectAntigravityTarget(newModelCooldownError(effectiveModel, "antigravity", resetIn))
 	}
-	blocked, _, next, effectiveModel := isAuthBlockedForAntigravitySelectionModel(ctx, auth, routeModel, checkModel, checkOpts, cfg, now)
+	blocked, _, next, effectiveModel := isAuthBlockedForAntigravitySelectionModelWithExpiry(ctx, auth, routeModel, checkModel, checkOpts, cfg, now, true)
 	if !blocked {
 		return nil
 	}
