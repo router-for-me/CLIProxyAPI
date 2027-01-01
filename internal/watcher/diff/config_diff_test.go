@@ -1065,3 +1065,32 @@ func TestBuildConfigChangeDetails_MetaConnectionPool(t *testing.T) {
 	expectContains(t, changes, `meta.connection-pool.idle-conn-timeout: "90s" -> "120s"`)
 	expectContains(t, changes, "meta.connection-pool.max-idle-conns-per-host: 2 -> 4")
 }
+
+func TestBuildConfigChangeDetails_GroupNameRenames(t *testing.T) {
+	oldCfg := &config.Config{
+		GeminiKey: []config.GeminiKey{
+			{APIKey: "g1", Name: "pool-a", BaseURL: "http://g"},
+		},
+		InteractionsKey: []config.GeminiKey{
+			{APIKey: "i1", Name: "interactions-a", BaseURL: "http://i"},
+		},
+	}
+	newCfg := &config.Config{
+		GeminiKey: []config.GeminiKey{
+			{APIKey: "g1", Name: "pool-b", BaseURL: "http://g"},
+		},
+		InteractionsKey: []config.GeminiKey{
+			{APIKey: "i1", Name: "interactions-b", BaseURL: "http://i"},
+		},
+	}
+
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "gemini[0].name: pool-a -> pool-b")
+	expectContains(t, changes, "interactions[0].name: interactions-a -> interactions-b")
+}
+
+func TestBuildConfigChangeDetails_ProviderAttemptCap(t *testing.T) {
+	oldCfg := &config.Config{MaxRetryCredentialsPerProvider: 0}
+	newCfg := &config.Config{MaxRetryCredentialsPerProvider: 2}
+	expectContains(t, BuildConfigChangeDetails(oldCfg, newCfg), "max-retry-credentials-per-provider: 0 -> 2")
+}

@@ -26,6 +26,8 @@ const (
 	AttributeConfiguredAccountID         = "configured_account_id"
 	AttributeHTTPToWebsockets            = "http_to_websockets"
 	AttributePath                        = "path"
+	AttributeProviderKey                 = "provider_key"
+	AttributeProviderName                = "provider_name"
 	AttributeRuntimeOnly                 = "runtime_only"
 	AttributeSource                      = "source"
 	AttributeSourceBackend               = "source_backend"
