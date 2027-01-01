@@ -157,3 +157,44 @@ func TestDeadLoginsDoNotMakeRecoverablePoolTerminal(t *testing.T) {
 		}
 	}
 }
+
+// An API key has no login that can die: invalid_grant from an inference request only pauses it.
+func TestAPIKeyBackoffIsNotADeadLogin(t *testing.T) {
+	now := time.Now()
+	blockedUntil := now.Add(30 * time.Minute)
+	lastError := &Error{Message: "invalid_grant", HTTPStatus: http.StatusBadRequest}
+	apiKey := &Auth{
+		ID: "dl-api-key", Provider: "claude", Status: StatusError, Unavailable: true, NextRetryAfter: blockedUntil,
+		Attributes: map[string]string{AttributeAPIKey: "test-key"}, LastError: lastError,
+		ModelStates: map[string]*ModelState{deadLoginTestModel: {
+			Status: StatusError, Unavailable: true, NextRetryAfter: blockedUntil, LastError: lastError,
+		}},
+	}
+	for path, err := range deadLoginPaths(t, []*Auth{coolingClaudeAuth("dl-long-2", now.Add(3*time.Hour)), apiKey}) {
+		var cooldown *modelCooldownError
+		if err == nil || errors.As(err, &cooldown) {
+			t.Errorf("%s: the API key usable in 30 minutes must not be hidden behind the long cooldown, got %v", path, err)
+		}
+	}
+}
+
+// A dead login can still carry an earlier backoff, which says nothing about when the pool recovers.
+func TestDeadLoginBackoffIsNotTheCooldownReset(t *testing.T) {
+	now := time.Now()
+	dead := retryingLoginClaudeAuth("dl-backoff")
+	dead.Metadata = map[string]any{"refresh_token": "rejected"}
+	dead.NextRetryAfter = now.Add(time.Minute)
+	dead.ModelStates = map[string]*ModelState{deadLoginTestModel: {
+		Status: StatusError, Unavailable: true, NextRetryAfter: dead.NextRetryAfter,
+	}}
+	for path, err := range deadLoginPaths(t, []*Auth{dead, coolingClaudeAuth("dl-cooling-2", now.Add(20*time.Minute))}) {
+		var cooldown *modelCooldownError
+		if !errors.As(err, &cooldown) {
+			t.Errorf("%s: want model cooldown, got %T %v", path, err, err)
+			continue
+		}
+		if cooldown.resetIn < 19*time.Minute || cooldown.resetIn > 20*time.Minute {
+			t.Errorf("%s: resetIn = %v, want the cooling credential's reset (~20m)", path, cooldown.resetIn)
+		}
+	}
+}

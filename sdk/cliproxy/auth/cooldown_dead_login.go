@@ -8,33 +8,40 @@ import "time"
 
 // hasDeadLogin covers both the terminal unauthorized state and the earlier phase in which a refresh
 // token rejected with invalid_grant is still being retried. A credential that keeps a valid access
-// token is not dead: it serves again once its current block ends.
+// token is not dead: it serves again once its current block ends. Nor is an API key, for which
+// invalid_grant comes from an inference request and only causes a backoff.
 func hasDeadLogin(auth *Auth, now time.Time) bool {
 	if hasUnauthorizedAuthFailure(auth) {
 		return true
 	}
 	return auth != nil && auth.Unavailable && auth.Status == StatusError && isInvalidGrantResultError(auth.LastError) &&
-		!auth.HasValidAccessToken(now)
+		!isAPIKeyAuth(auth) && !auth.HasValidAccessToken(now)
 }
 
 // withoutDeadLogins drops dead logins that are not cooling down themselves, but only when all
 // remaining candidates are. Otherwise the pool is not just cooling down, and the caller must
-// describe it with every candidate included.
-func withoutDeadLogins(auths []*Auth, cooldownCount int, now time.Time, cooling func(*Auth) bool) []*Auth {
+// describe it with every candidate included. It returns the earliest reset of the candidates it
+// keeps, because a dropped one may carry an earlier backoff.
+func withoutDeadLogins(auths []*Auth, cooldownCount int, earliest, now time.Time, block func(*Auth) (blockReason, time.Time)) ([]*Auth, time.Time) {
 	if cooldownCount == 0 || cooldownCount == len(auths) {
-		return auths
+		return auths, earliest
 	}
 	kept := make([]*Auth, 0, cooldownCount)
+	var keptEarliest time.Time
 	for _, candidate := range auths {
-		if hasDeadLogin(candidate, now) && !cooling(candidate) {
+		reason, next := block(candidate)
+		if reason != blockReasonCooldown && hasDeadLogin(candidate, now) {
 			continue
 		}
 		kept = append(kept, candidate)
+		if next.After(now) && (keptEarliest.IsZero() || next.Before(keptEarliest)) {
+			keptEarliest = next
+		}
 	}
 	if len(kept) != cooldownCount {
-		return auths
+		return auths, earliest
 	}
-	return kept
+	return kept, keptEarliest
 }
 
 // withoutDeadLoginEntries narrows predicate the same way for the scheduler entries of shards.

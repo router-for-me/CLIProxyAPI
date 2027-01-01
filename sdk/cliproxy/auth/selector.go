@@ -936,9 +936,9 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 
 	availableByPriority, cooldownCount, earliest := collectAvailableByPriorityForRequest(ctx, auths, model, now, clientHeaders...)
 	if len(availableByPriority) == 0 {
-		auths = withoutDeadLogins(auths, cooldownCount, now, func(candidate *Auth) bool {
-			_, reason, _ := isAuthBlockedForModelForRequest(ctx, candidate, model, now, clientHeaders...)
-			return reason == blockReasonCooldown
+		auths, earliest = withoutDeadLogins(auths, cooldownCount, earliest, now, func(candidate *Auth) (blockReason, time.Time) {
+			_, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, model, now, clientHeaders...)
+			return reason, next
 		})
 		if cooldownCount == len(auths) && !earliest.IsZero() {
 			providerForError := provider
