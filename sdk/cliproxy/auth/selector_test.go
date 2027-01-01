@@ -111,23 +111,38 @@ func TestResetFirstSelectorDisablesSchedulerFastPath(t *testing.T) {
 
 func TestResetFirstMixedSingleProviderPreservesCodexWebsocketPreference(t *testing.T) {
 	for _, provider := range []string{"codex", "xai"} {
-		t.Run(provider, func(t *testing.T) {
-			manager := NewManager(nil, &ResetFirstSelector{}, nil)
-			manager.RegisterExecutor(schedulerTestExecutor{provider: provider})
-			now := time.Now().UTC()
-			for _, candidate := range []*Auth{
-				{ID: provider + "-http", Provider: provider, Attributes: map[string]string{"websockets": "false"}, QuotaBuckets: []pluginapi.QuotaBucket{{ResetTime: now.Add(time.Hour).Format(time.RFC3339)}}, QuotaSnapshotAt: now},
-				{ID: provider + "-ws", Provider: provider, Attributes: map[string]string{"websockets": "true"}, QuotaBuckets: []pluginapi.QuotaBucket{{ResetTime: now.Add(2 * time.Hour).Format(time.RFC3339)}}, QuotaSnapshotAt: now},
-			} {
-				if _, errRegister := manager.Register(context.Background(), candidate); errRegister != nil {
-					t.Fatal(errRegister)
-				}
+		for name, affinity := range map[string]bool{"bare": false, "session affinity": true} {
+			for _, snapshots := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/%s/snapshots=%t", provider, name, snapshots), func(t *testing.T) {
+					var selector Selector = &ResetFirstSelector{}
+					if affinity {
+						wrapper := NewSessionAffinitySelector(selector)
+						t.Cleanup(wrapper.Stop)
+						selector = wrapper
+					}
+					manager := NewManager(nil, selector, nil)
+					manager.RegisterExecutor(schedulerTestExecutor{provider: provider})
+					now := time.Now().UTC()
+					for _, candidate := range []*Auth{
+						{ID: provider + "-http", Provider: provider, Attributes: map[string]string{"websockets": "false"}, QuotaBuckets: []pluginapi.QuotaBucket{{ResetTime: now.Add(time.Hour).Format(time.RFC3339)}}, QuotaSnapshotAt: now},
+						{ID: provider + "-ws", Provider: provider, Attributes: map[string]string{"websockets": "true"}, QuotaBuckets: []pluginapi.QuotaBucket{{ResetTime: now.Add(2 * time.Hour).Format(time.RFC3339)}}, QuotaSnapshotAt: now},
+					} {
+						if !snapshots {
+							candidate.QuotaBuckets = nil
+						}
+						if _, errRegister := manager.Register(context.Background(), candidate); errRegister != nil {
+							t.Fatal(errRegister)
+						}
+					}
+					for range 2 {
+						selected, _, providerKey, errPick := manager.pickNextMixedLegacy(cliproxyexecutor.WithDownstreamWebsocket(context.Background()), []string{provider}, "", cliproxyexecutor.Options{}, nil)
+						if errPick != nil || selected == nil || selected.ID != provider+"-ws" || providerKey != provider {
+							t.Fatalf("mixed websocket selection = auth=%v provider=%q err=%v, want %s-ws/%s", selected, providerKey, errPick, provider, provider)
+						}
+					}
+				})
 			}
-			selected, _, providerKey, errPick := manager.pickNextMixedLegacy(cliproxyexecutor.WithDownstreamWebsocket(context.Background()), []string{provider}, "", cliproxyexecutor.Options{}, nil)
-			if errPick != nil || selected == nil || selected.ID != provider+"-ws" || providerKey != provider {
-				t.Fatalf("mixed websocket selection = auth=%v provider=%q err=%v, want %s-ws/%s", selected, providerKey, errPick, provider, provider)
-			}
-		})
+		}
 	}
 }
 

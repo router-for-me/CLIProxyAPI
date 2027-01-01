@@ -3227,12 +3227,6 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	if len(providerSet) == 0 {
 		return nil, nil, "", &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
-	selectorProvider := "mixed"
-	if len(providerSet) == 1 {
-		for providerKey := range providerSet {
-			selectorProvider = providerKey
-		}
-	}
 	pluginScheduler := m.snapshotPluginSchedulerRef()
 	schedulerPlan := NewPluginSchedulerPlan(pluginScheduler)
 	schedulerAcross := schedulerPlan.AllPriorities
@@ -3441,7 +3435,14 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
-		if _, bareWeighted := selector.(*WeightedRoundRobinSelector); bareWeighted {
+		scopedSelector := selector
+		if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
+			scopedSelector = affinity.fallback
+		}
+		_, bareWeighted := selector.(*WeightedRoundRobinSelector)
+		// Reset-first reads the same transport hint, also behind session affinity.
+		_, resetFirst := scopedSelector.(*ResetFirstSelector)
+		if bareWeighted || resetFirst {
 			// Match the scheduler's single-provider transport preference after
 			// excluding providers without an executor.
 			singleProvider := ""
@@ -3459,11 +3460,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 				selectorCtx = context.WithValue(selectorCtx, weightedTransportProviderKey{}, singleProvider)
 			}
 		}
-		pickProvider := "mixed"
-		if _, resetFirst := selector.(*ResetFirstSelector); resetFirst {
-			pickProvider = selectorProvider
-		}
-		selected, errPick = selector.Pick(selectorCtx, pickProvider, selectionArgForSelector(selector, model), opts, selectorAuths)
+		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
 			if isAuthNotFoundError(errPick) && !isUnboundKeepaliveError(errPick) {
 				if errAvailable != nil {

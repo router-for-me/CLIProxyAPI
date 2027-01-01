@@ -325,6 +325,30 @@ func TestPluginSpecificQuotaEndpoints(t *testing.T) {
 	}
 }
 
+func TestRecordQuotaSnapshotIgnoresOlderFetch(t *testing.T) {
+	manager := coreauth.NewManager(nil, nil, nil)
+	auth, errRegister := manager.Register(context.Background(), &coreauth.Auth{ID: "ordered", Provider: "workbuddy"})
+	if errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	h := &Handler{authManager: manager}
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ginCtx.Request = httptest.NewRequest(http.MethodPost, "/v8/management/plugins/workbuddy-plugin/quota", nil)
+	record := func(window string, startedAt time.Time) {
+		groups := []pluginapi.QuotaGroup{{Buckets: []pluginapi.QuotaBucket{{Window: window}}}}
+		h.recordQuotaSnapshot(ginCtx, auth, groups, 0, startedAt)
+	}
+
+	started := time.Now()
+	record("newer", started.Add(time.Second))
+	record("older", started)
+
+	current, ok := manager.GetByID(auth.ID)
+	if !ok || len(current.QuotaBuckets) != 1 || current.QuotaBuckets[0].Window != "newer" {
+		t.Fatalf("older quota fetch replaced the newer snapshot: %+v", current)
+	}
+}
+
 func TestQuotaFetchAuthStillCurrentRejectsReplacement(t *testing.T) {
 	fetched := &coreauth.Auth{Provider: "workbuddy", CredentialVersion: 2, Metadata: map[string]any{"account_id": "old"}}
 	current := fetched.Clone()
@@ -352,6 +376,8 @@ func TestQuotaFetchAuthStillCurrentRejectsReplacement(t *testing.T) {
 		"account":            func(a *coreauth.Auth) { a.Metadata["account_id"] = "new" },
 		"metadata base URL":  func(a *coreauth.Auth) { a.Metadata["base_url"] = "https://new.example" },
 		"attribute base URL": func(a *coreauth.Auth) { a.Attributes["base_url"] = "https://new.example" },
+		"attribute account":  func(a *coreauth.Auth) { a.Attributes["account_id"] = "new" },
+		"configured account": func(a *coreauth.Auth) { a.Attributes[coreauth.AttributeConfiguredAccountID] = "new" },
 	} {
 		changed := account.Clone()
 		change(changed)

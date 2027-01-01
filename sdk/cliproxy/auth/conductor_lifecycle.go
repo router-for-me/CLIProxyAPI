@@ -1104,12 +1104,12 @@ func QuotaSnapshotIdentityUnchanged(existing, updated *Auth) bool {
 	if existing == nil || updated == nil || !strings.EqualFold(existing.Provider, updated.Provider) {
 		return false
 	}
-	for _, key := range []string{"base_url", "account_id", "account_uuid", "organization_uuid"} {
-		if authMetadataString(existing, key) != authMetadataString(updated, key) {
+	for _, key := range []string{"base_url", "account_id", "account_uuid", "organization_uuid", AttributeConfiguredAccountID} {
+		if authMetadataString(existing, key) != authMetadataString(updated, key) || authAttribute(existing, key) != authAttribute(updated, key) {
 			return false
 		}
 	}
-	return existing.Attributes["base_url"] == updated.Attributes["base_url"]
+	return true
 }
 
 // QuotaSnapshotIdentityMatches reports whether cached quota data can safely

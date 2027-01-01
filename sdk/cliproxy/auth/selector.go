@@ -109,7 +109,11 @@ func (s *ResetFirstSelector) Pick(ctx context.Context, provider, model string, o
 	if err != nil {
 		return nil, err
 	}
-	available = preferCodexWebsocketAuths(ctx, provider, available)
+	transportProvider := provider
+	if singleProvider, ok := ctx.Value(weightedTransportProviderKey{}).(string); ok {
+		transportProvider = singleProvider
+	}
+	available = preferCodexWebsocketAuths(ctx, transportProvider, available)
 	if len(available) < 2 {
 		return available[0], nil
 	}
@@ -118,7 +122,7 @@ func (s *ResetFirstSelector) Pick(ctx context.Context, provider, model string, o
 	for _, candidate := range available {
 		reset, ok := latestQuotaReset(candidate.QuotaBuckets, candidate.QuotaSnapshotAt, time.Now())
 		if !ok {
-			return s.roundRobin.Pick(ctx, provider, model, opts, auths)
+			return s.roundRobin.Pick(ctx, provider, model, opts, available)
 		}
 		if bestReset.IsZero() || reset.Before(bestReset) {
 			bestReset = reset

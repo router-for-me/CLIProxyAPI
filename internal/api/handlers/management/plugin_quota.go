@@ -133,13 +133,18 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 	c.JSON(http.StatusNotImplemented, gin.H{"error": "no quota provider available for credential"})
 }
 
-func (h *Handler) recordQuotaSnapshot(c *gin.Context, auth *coreauth.Auth, groups []pluginapi.QuotaGroup, serverTimeOffsetMs int64) {
+// recordQuotaSnapshot stamps the snapshot with the fetch start so that a slow,
+// older fetch cannot replace the result of a newer one.
+func (h *Handler) recordQuotaSnapshot(c *gin.Context, auth *coreauth.Auth, groups []pluginapi.QuotaGroup, serverTimeOffsetMs int64, fetchStartedAt time.Time) {
 	if h == nil || h.authManager == nil || auth == nil {
 		return
 	}
 	_, _, errUpdate := h.authManager.Modify(c.Request.Context(), auth.ID, auth.RegistrationEpoch, func(updated *coreauth.Auth) error {
 		if !quotaFetchAuthStillCurrent(auth, updated) {
 			return fmt.Errorf("credential %s was replaced while quota fetch was running", auth.Index)
+		}
+		if updated.QuotaSnapshotAt.After(fetchStartedAt) {
+			return fmt.Errorf("credential %s already has a newer quota snapshot", auth.Index)
 		}
 		updated.QuotaBuckets = nil
 		for _, group := range groups {
@@ -148,7 +153,7 @@ func (h *Handler) recordQuotaSnapshot(c *gin.Context, auth *coreauth.Auth, group
 				updated.QuotaBuckets = append(updated.QuotaBuckets, bucket)
 			}
 		}
-		updated.QuotaSnapshotAt = time.Now().UTC()
+		updated.QuotaSnapshotAt = fetchStartedAt.UTC()
 		return nil
 	})
 	if errUpdate != nil {
@@ -329,6 +334,7 @@ func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string
 		return
 	}
 
+	fetchStartedAt := time.Now()
 	quotaResp, handled, errFetch := host.FetchQuotaByPlugin(c.Request.Context(), pluginID, pluginapi.QuotaFetchRequest{
 		AuthIndex:  auth.Index,
 		AuthID:     auth.ID,
@@ -345,7 +351,7 @@ func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string
 		return
 	}
 	if len(recordSnapshot) > 0 && recordSnapshot[0] {
-		h.recordQuotaSnapshot(c, auth, quotaResp.Groups, quotaResp.ServerTimeOffsetMs)
+		h.recordQuotaSnapshot(c, auth, quotaResp.Groups, quotaResp.ServerTimeOffsetMs, fetchStartedAt)
 	}
 	c.JSON(http.StatusOK, quotaResp)
 }
