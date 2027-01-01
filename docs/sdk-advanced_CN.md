@@ -56,7 +56,7 @@ func (Executor) CountTokens(ctx context.Context, a *coreauth.Auth, req clipexec.
 
 // HttpRequest 注入凭据后发送原始 HTTP 请求，并优先使用按账户的 transport
 func (e Executor) HttpRequest(ctx context.Context, a *coreauth.Auth, req *http.Request) (*http.Response, error) {
-    httpReq := req.WithContext(ctx)
+    httpReq := req.Clone(ctx)
     if err := e.PrepareRequest(httpReq, a); err != nil { return nil, err }
     client := &http.Client{}
     if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok { client.Transport = rt }

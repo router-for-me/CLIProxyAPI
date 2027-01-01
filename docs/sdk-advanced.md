@@ -58,7 +58,7 @@ func (Executor) CountTokens(ctx context.Context, a *coreauth.Auth, req clipexec.
 
 // HttpRequest sends a raw HTTP request with the credentials injected, using the per‑auth transport if provided
 func (e Executor) HttpRequest(ctx context.Context, a *coreauth.Auth, req *http.Request) (*http.Response, error) {
-  httpReq := req.WithContext(ctx)
+  httpReq := req.Clone(ctx)
   if err := e.PrepareRequest(httpReq, a); err != nil { return nil, err }
   client := &http.Client{}
   if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok { client.Transport = rt }
