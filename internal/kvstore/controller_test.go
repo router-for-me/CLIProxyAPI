@@ -230,25 +230,49 @@ func TestControllerConfigureLocalReconfiguresOnOptionsChange(t *testing.T) {
 		t.Fatalf("CurrentKVClient(1) = %v, %v", c1, err1)
 	}
 	b1 := c1.(*BoltStore)
-	if b1.SyncMode() != config.KVStoreSyncModeSync || b1.TTLRefreshThreshold() != 0 {
-		t.Fatalf("b1 config = mode:%q threshold:%v", b1.SyncMode(), b1.TTLRefreshThreshold())
+	if b1.SyncMode() != config.KVStoreSyncModePeriodic ||
+		b1.SyncInterval() != config.DefaultKVStoreSyncInterval ||
+		b1.TTLRefreshThreshold() != config.DefaultKVStoreTTLRefreshThreshold {
+		t.Fatalf("b1 config = mode:%q interval:%v threshold:%v", b1.SyncMode(), b1.SyncInterval(), b1.TTLRefreshThreshold())
 	}
 
-	// Changing sync-interval while staying in sync mode reuses the same instance.
-	if errSame := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModeSync), WithSyncInterval(15*time.Second)); errSame != nil {
+	// Re-applying identical default periodic options reuses b1.
+	if errSame := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModePeriodic), WithSyncInterval(config.DefaultKVStoreSyncInterval), WithTTLRefreshThreshold(config.DefaultKVStoreTTLRefreshThreshold)); errSame != nil {
 		t.Fatalf("ConfigureLocal(same effective options) error = %v", errSame)
 	}
 	cSame, _, _ := CurrentKVClient()
 	if cSame != b1 {
+		t.Fatalf("expected same *BoltStore when effective periodic options match")
+	}
+
+	// Switching to explicit sync mode with threshold 0 on the same path closes old store and opens new store.
+	if errSync := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModeSync), WithTTLRefreshThreshold(0)); errSync != nil {
+		t.Fatalf("ConfigureLocal(sync) error = %v", errSync)
+	}
+	cSync, _, errSyncClient := CurrentKVClient()
+	if errSyncClient != nil || cSync == nil || cSync == b1 {
+		t.Fatalf("expected new *BoltStore after sync mode change, got %v (err=%v)", cSync, errSyncClient)
+	}
+	bSync := cSync.(*BoltStore)
+	if bSync.SyncMode() != config.KVStoreSyncModeSync || bSync.SyncInterval() != 0 || bSync.TTLRefreshThreshold() != 0 {
+		t.Fatalf("bSync config = mode:%q interval:%v threshold:%v", bSync.SyncMode(), bSync.SyncInterval(), bSync.TTLRefreshThreshold())
+	}
+
+	// Changing sync-interval while staying in sync mode reuses the same instance.
+	if errSyncSame := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModeSync), WithSyncInterval(15*time.Second), WithTTLRefreshThreshold(0)); errSyncSame != nil {
+		t.Fatalf("ConfigureLocal(sync different interval) error = %v", errSyncSame)
+	}
+	cSyncSame, _, _ := CurrentKVClient()
+	if cSyncSame != bSync {
 		t.Fatalf("expected same *BoltStore when sync-interval changed in sync mode")
 	}
 
-	// Switching to periodic mode on the same path closes old store and opens new store.
+	// Switching to periodic mode with custom interval on the same path opens a new store.
 	if errPeriodic := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModePeriodic), WithSyncInterval(3*time.Second), WithTTLRefreshThreshold(0.5)); errPeriodic != nil {
 		t.Fatalf("ConfigureLocal(periodic) error = %v", errPeriodic)
 	}
 	c2, _, err2 := CurrentKVClient()
-	if err2 != nil || c2 == nil || c2 == b1 {
+	if err2 != nil || c2 == nil || c2 == bSync {
 		t.Fatalf("expected new *BoltStore after mode change, got %v (err=%v)", c2, err2)
 	}
 	b2 := c2.(*BoltStore)

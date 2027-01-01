@@ -93,6 +93,9 @@ func renderConfigSave(data []byte, persistCfg *Config, migrating bool) ([]byte, 
 	if persistCfg != nil && persistCfg.Claude.OAuthIncludeCreateAPIKey == nil {
 		deleteYAMLPath(original.Content[0], "claude.oauth-include-create-api-key")
 	}
+	if persistCfg != nil && persistCfg.KVStore.TTLRefreshThreshold == nil {
+		deleteYAMLPath(original.Content[0], "kv-store.ttl-refresh-threshold")
+	}
 	if persistCfg != nil && !persistCfg.Claude.Cloak.CallerSystemAsReminder {
 		if node := yamlPath(original.Content[0], "claude.cloak.caller-system-as-reminder"); node != nil {
 			node.Kind = yaml.ScalarNode
@@ -523,6 +526,14 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		return false
 	}
 
+	// kv-store.ttl-refresh-threshold is pointer-backed: explicit 0 opts out of
+	// the default throttling threshold and must survive zero-value pruning.
+	if len(path) >= 2 && path[len(path)-2] == "kv-store" && path[len(path)-1] == "ttl-refresh-threshold" &&
+		node != nil && node.Kind == yaml.ScalarNode && (node.Tag == "!!int" || node.Tag == "!!float") &&
+		(node.Value == "0" || node.Value == "0.0") {
+		return false
+	}
+
 	// Pointer-backed booleans (such as cache-user-id, disable-cooling,
 	// oauth-include-create-api-key, openapi, interactions, and
 	// codex-api-key[].disable-codex-cloaking): explicit values are meaningful
@@ -535,6 +546,9 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 	// survive the zero-value check below, or the new key is never written.
 	if node != nil && node.Kind == yaml.MappingNode {
 		if pinIdx := findMapKeyIndex(node, "session-date-pin-days"); pinIdx >= 0 {
+			return false
+		}
+		if thrIdx := findMapKeyIndex(node, "ttl-refresh-threshold"); thrIdx >= 0 {
 			return false
 		}
 		for i := 0; i+1 < len(node.Content); i += 2 {
