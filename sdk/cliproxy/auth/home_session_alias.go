@@ -1085,6 +1085,23 @@ func homeLCPRouteGrant(auth *Auth) string {
 	return AntigravityAuthGrantFingerprint(auth)
 }
 
+// matchLCPRoute keeps a verified route alive for as long as the same
+// caller's prefix binding is active, including turns rejected by Home.
+// Reads must not mint a new grant or invalidate an in-flight release version.
+func (c *homeSessionAliasCache) matchLCPRoute(key, authID string, ttl time.Duration, now time.Time) (homeSessionAliasEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	route, ok := c.groupLocked(key, now)
+	if ok && isRealHomeBoundAuthID(authID) && route.authID == authID && route.lcpRouteVersion != 0 {
+		route.expiresAt = now.Add(ttl)
+		c.groups[key] = route
+		if element := c.evictionElements[key]; element != nil {
+			c.evictionOrder.MoveToBack(element)
+		}
+	}
+	return route, ok
+}
+
 // A default LCP namespace starts without a route. Once Home returns a
 // credential, only that verified provider/credential may use the session.
 func (c *homeSessionAliasCache) claimLCPRoute(key, provider, authID, grant string, ttl time.Duration, now time.Time) (uint64, bool) {
