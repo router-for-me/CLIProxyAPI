@@ -169,6 +169,7 @@ func (s *Service) syncPluginModelRuntime(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	s.clearAllPendingPluginModelCleanup()
 	s.coreManager.RefreshSchedulerAll()
 }
 

@@ -127,6 +127,7 @@ func RestoreClaudeWebSearchResultsContextDoc(ctx context.Context, doc *ojson.Doc
 	restored := 0
 	droppedCitations := 0
 	turnHasEmptyWebSearchResult := false
+	assistantOrdinal := 0
 	for i, message := range messages.Array() {
 		role := message.Get("role").String()
 		if role != "assistant" {
@@ -135,6 +136,8 @@ func RestoreClaudeWebSearchResultsContextDoc(ctx context.Context, doc *ojson.Doc
 			}
 			continue
 		}
+		currAssistantOrdinal := assistantOrdinal
+		assistantOrdinal++
 		blocks := message.Get("content").Array()
 		for j, block := range blocks {
 			if block.Get("type").String() != "web_search_tool_result" || !claudeWebSearchResultContentEmpty(block.Get("content")) {
@@ -145,6 +148,21 @@ func RestoreClaudeWebSearchResultsContextDoc(ctx context.Context, doc *ojson.Doc
 				if errGet == nil && ok && len(cached) > 0 {
 					if errSet := doc.SetRawBytes(fmt.Sprintf("messages.%d.content.%d.content", i, j), cached); errSet == nil {
 						restored++
+						if cc := ClaudeContinuityContextFromContext(ctx); cc != nil {
+							toolUseID := strings.TrimSpace(block.Get("tool_use_id").String())
+							if toolUseID != "" {
+								_, isSynth := cc.SynthesizedWebSearchIDs[currAssistantOrdinal][toolUseID]
+								if !isSynth {
+									if cc.CacheBackfilledWebSearchIDs == nil {
+										cc.CacheBackfilledWebSearchIDs = make(map[int]map[string]struct{})
+									}
+									if cc.CacheBackfilledWebSearchIDs[currAssistantOrdinal] == nil {
+										cc.CacheBackfilledWebSearchIDs[currAssistantOrdinal] = make(map[string]struct{})
+									}
+									cc.CacheBackfilledWebSearchIDs[currAssistantOrdinal][toolUseID] = struct{}{}
+								}
+							}
+						}
 						continue
 					} else {
 						log.Debugf("claude web search results: restore messages.%d.content.%d failed: %v", i, j, errSet)
@@ -156,12 +174,25 @@ func RestoreClaudeWebSearchResultsContextDoc(ctx context.Context, doc *ojson.Doc
 		if !turnHasEmptyWebSearchResult {
 			continue
 		}
+		preStripContentRaw := doc.Get(fmt.Sprintf("messages.%d.content", i)).Raw
+		msgDropped := 0
 		for j, block := range blocks {
 			if block.Get("type").String() != "text" {
 				continue
 			}
 			dropped := stripClaudeWebSearchCitationsDoc(doc, fmt.Sprintf("messages.%d.content.%d", i, j), block.Get("citations"))
-			droppedCitations += dropped
+			msgDropped += dropped
+		}
+		if msgDropped > 0 {
+			droppedCitations += msgDropped
+			if cc := ClaudeContinuityContextFromContext(ctx); cc != nil && preStripContentRaw != "" {
+				if cc.PreStripAssistantContents == nil {
+					cc.PreStripAssistantContents = make(map[int][]byte)
+				}
+				if _, exists := cc.PreStripAssistantContents[currAssistantOrdinal]; !exists {
+					cc.PreStripAssistantContents[currAssistantOrdinal] = []byte(preStripContentRaw)
+				}
+			}
 		}
 	}
 	if restored > 0 {

@@ -43,6 +43,8 @@ func resetAntigravityCreditsRetryState() {
 	antigravityTOSPauseUntil.Clear()
 	antigravityCreditsFailureByAuth.Clear()
 	antigravityShortCooldownByAuth.Clear()
+	antigravityTransientNotFoundBackoffByAuth.Clear()
+	antigravityTransientNotFoundLastPruneUnix.Store(0)
 	antigravityCreditsBalanceByAuth.Clear()
 	antigravityCreditsCurrentScope.Clear()
 	antigravityCreditsHintRefreshByID.Clear()

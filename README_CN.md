@@ -3,7 +3,7 @@
 [English](README.md) | 中文 | [日本語](README_JA.md)
 
 > [!WARNING]
-> CLIProxyAPI 计划于 **2027 年 1 月 1 日 00:00 UTC（北京时间 08:00）** 正式下线 `/v0/management` 下的内置管理 API。请在此之前将对这些接口的调用迁移至 `/v8/management`。**插件自定义的管理接口和插件资源路径不受影响。**
+> CLIProxyAPI 已于 **2027 年 1 月 1 日 00:00 UTC（北京时间 08:00）** 移除 `/v0/management` 下的内置管理接口。请改用 [`/v8/management`](docs/management-api-v8.md)。插件管理接口和插件资源路径继续可用。
 
 如果您想在您的桌面使用 CLIProxyAPI，我们推荐您使用我们的 [EasyCLIProxyAPI](https://github.com/router-for-me/EasyCLIProxyAPI) 桌面客户端，该客户端提供了图形化的配置界面、自动更新、系统托盘集成、一键启动/关闭 CLIProxyAPI 服务等功能。
 
@@ -95,10 +95,6 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
 <td>kedaya.ai 是一家稳定高效的 AI 模型 API 中转服务商，覆盖 Claude、GPT、Gemini、Grok、Antigravity、DeepSeek 等主流模型，兼容 OpenAI（含 Responses）、Anthropic、Gemini 原生协议，可无缝接入 CLIProxyAPI、Claude Code、Codex、Gemini CLI、Grok CLI 等客户端。OpenAI及Grok模型价格最低可达官方0.01折！专属入口：<a href="https://kedaya.ai/register?aff=824X8RAHCYXM">https://kedaya.ai/register?aff=824X8RAHCYXM</a></td>
 </tr>
 <tr>
-<td width="180"><a href="https://api.10dianai.com/sign-up?aff=M7Gn"><img src="./assets/10dian-api.png" alt="10dian-API" width="150"></a></td>
-<td><strong>10dian-API</strong><br>“用一把钥匙，召唤全世界的 AI～”<br>10dian-API 提供全品类主流 AI 模型与协议的 API 聚合接入，兼容常见客户端，个人开发者、AI 热爱者和团队用户均可低门槛使用。价格透明、低价不复杂；模型真实、倍率透明、不偷换模型；高并发稳定接入，并支持主流 AI 订阅代充。全品类一站式，支持多种充值方式，个人与团队同权，高并发接入门槛更低。<br>👉 <a href="https://api.10dianai.com/sign-up?aff=M7Gn">点击注册</a></td>
-</tr>
-<tr>
 <td width="180"><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/modelgo-white.svg"><img src="./assets/modelgo-black.svg" alt="ModelGo" width="150"></picture></a></td>
 <td><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme">ModelGo</a> 是一站式 AI 模型聚合平台，一个 API Key 即可调用 Claude、GPT、Gemini、DeepSeek 等热门模型和图片、语音、视频最新多模态模型。兼容 OpenAI 和 Anthropic 协议，无缝接入 Claude Code、Codex、Cursor 等工具。服务可用性 99.99%，并提供 7×24 小时技术支持。调用费用逐笔可查，提供可视化看板，支持预算与消费上限管理。🎁 注册即享 5 折 DeepSeek V4.1 Flash 1214 最新版，首次充值最高还可享 25 美元奖励。</td>
 </tr>
@@ -109,6 +105,10 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
 <tr>
 <td width="180"><a href="https://crab-ai.net/r/CLIPROXYAPI"><img src="./assets/crab.jpeg" alt="Crab AI" width="150"></a></td>
 <td><a href="https://crab-ai.net/r/CLIPROXYAPI">Crab AI</a> 是一站式 AI 大模型 API 中转与订阅自动充值平台。一个 API Key 即可无缝接入 GPT、Claude、Gemini、DeepSeek 等热门模型，坚持真实模型、低价无套路、倍率公开透明；同时支持主流 AI 订阅自动充值，<strong>Plus 低至 115 元/月起</strong>，多种支付方式随充随用。<br>👉 专属链接：<a href="https://crab-ai.net/r/CLIPROXYAPI">新用户首充享 10% 专属优惠</a></td>
+</tr>
+<tr>
+<td width="180"><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR"><img src="./assets/vmcard.png" alt="VMcard" width="150"></a></td>
+<td><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR">VMcard · AI 代开专用虚拟卡</a> 面向AI订阅工作室及中转站站长，支持 ChatGPT Plus/Pro、Claude、Gemini、Cursor 等 AI 订阅及批量代开。提供多地区 Visa/Mastercard 卡段，支持 USDT 充值、批量开卡及 API 自动化管理，开卡仅需 $1/张，充值费率 1%，可凭业务流水联系<a href="https://t.me/Vmcardio_yuki">商务经理</a>申请专属费率。</td>
 </tr>
 </tbody>
 </table>
@@ -139,7 +139,7 @@ CLIProxyAPI 用户手册： [https://help.router-for.me/](https://help.router-fo
 
 ## 管理 API 文档
 
-请参见 [MANAGEMENT_API_CN.md](https://help.router-for.me/cn/management/api)
+请参阅 [V8 管理 API 文档](docs/management-api-v8.md)。
 
 ## 使用量统计
 

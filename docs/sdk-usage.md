@@ -72,9 +72,9 @@ These options mirror the internals used by the CLI server.
 
 ## Management API (when embedded)
 
-- Management endpoints are mounted only when `remote-management.secret-key` is set in `config.yaml`.
-- Remote access additionally requires `remote-management.allow-remote: true`.
-- See MANAGEMENT_API.md for endpoints. Your embedded server exposes them under `/v0/management` on the configured port.
+- Set `management.secret-key` in `config.yaml` or provide a management password when building the service.
+- Set `management.allow-remote: true` to allow remote management with the key.
+- The embedded server exposes the [v8 Management API](management-api-v8.md) under `/v8/management` on the configured port.
 
 ## Using the Core Auth Manager
 

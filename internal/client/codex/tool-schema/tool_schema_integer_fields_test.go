@@ -59,13 +59,13 @@ func TestNormalizeCodexToolIntegerTypesSourceFields(t *testing.T) {
 					setIntegerTestRawDoc(t, inputDoc, "tools.0.parameters.properties."+field, `{"type":`+typeJSON+`,"description":"Keep metadata","minimum":0,"default":1}`)
 				}
 				input := inputDoc.Bytes()
-				for _, ua := range []string{"codex-tui/0.154.0", "curl/8.7.1", ""} {
+				for _, ua := range []string{"codex-tui/0.180.0", "curl/8.7.1", ""} {
 					var headers http.Header
 					if ua != "" {
 						headers = http.Header{"user-agent": []string{ua}}
 					}
 					want := bytes.Clone(input)
-					if ua == "codex-tui/0.154.0" {
+					if ua == "codex-tui/0.180.0" {
 						wantType := typeJSON
 						if typeJSON == `"number"` {
 							wantType = `"integer"`

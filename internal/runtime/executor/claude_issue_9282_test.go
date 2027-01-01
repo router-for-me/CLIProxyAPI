@@ -51,6 +51,7 @@ func TestClaudeIssue9282_DerivedPromptIDScopedToCredentialAndSession(t *testing.
 	var seenBody []byte
 	var seenHeaders http.Header
 	wantStream := false
+	nextContentJSON := `[{"type":"text","text":"ok"}]`
 	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		var errRead error
 		seenBody, errRead = io.ReadAll(req.Body)
@@ -72,10 +73,11 @@ func TestClaudeIssue9282_DerivedPromptIDScopedToCredentialAndSession(t *testing.
 				Request:    req,
 			}, nil
 		}
+		respBody := `{"id":"msg_9282","type":"message","model":"claude-sonnet-4-6","role":"assistant","content":` + nextContentJSON + `,"usage":{"input_tokens":1,"output_tokens":1}}`
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": {"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"id":"msg_9282","type":"message","model":"claude-sonnet-4-6","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+			Body:       io.NopCloser(strings.NewReader(respBody)),
 			Request:    req,
 		}, nil
 	})
@@ -156,24 +158,37 @@ func TestClaudeIssue9282_DerivedPromptIDScopedToCredentialAndSession(t *testing.
 		t.Fatalf("different sessions produced identical prompt ID %q for same credential and message", pAuthASess1Exec)
 	}
 
-	// Within one conversation on one credential, prompt ID must stay stable across
-	// turns and across OAuth access-token rotation so the cloaked prefix remains cacheable.
-	pAuthASess1Turn2 := send("authA/sess1/turn2", false, authA, turn2, sess1Headers)
-	if pAuthASess1Turn2 != pAuthASess1Exec {
-		t.Fatalf("prompt ID drifted across turns on same credential/session: turn1=%q turn2=%q", pAuthASess1Exec, pAuthASess1Turn2)
+	turn1Tool := []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_9282","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_9282","content":"ok"}]}]}`)
+
+	// Within the same user prompt turn, tool_result continuations and OAuth
+	// access-token rotation preserve the active prompt ID, while a new human turn
+	// advances to a fresh prompt ID (#9386).
+	pAuthASess1Tool := send("authA/sess1/turn1-tool", false, authA, turn1Tool, sess1Headers)
+	if pAuthASess1Tool != pAuthASess1Exec {
+		t.Fatalf("prompt ID drifted on tool continuation: turn1=%q tool=%q", pAuthASess1Exec, pAuthASess1Tool)
 	}
-	pAuthARefreshedTurn2 := send("authA-refreshed/sess1/turn2", false, authARefreshed, turn2, sess1Headers)
-	if pAuthARefreshedTurn2 != pAuthASess1Exec {
-		t.Fatalf("prompt ID drifted after OAuth token refresh: before=%q after=%q", pAuthASess1Exec, pAuthARefreshedTurn2)
+	pAuthARefreshedTool := send("authA-refreshed/sess1/turn1-tool", false, authARefreshed, turn1Tool, sess1Headers)
+	if pAuthARefreshedTool != pAuthASess1Exec {
+		t.Fatalf("prompt ID drifted after OAuth token refresh on tool continuation: before=%q after=%q", pAuthASess1Exec, pAuthARefreshedTool)
+	}
+	pAuthASess1Turn2 := send("authA/sess1/turn2", false, authA, turn2, sess1Headers)
+	if pAuthASess1Turn2 == pAuthASess1Exec {
+		t.Fatalf("prompt ID stayed stuck across new human turn on same credential/session: turn1=%q turn2=%q", pAuthASess1Exec, pAuthASess1Turn2)
 	}
 
-	// Without explicit session headers, turns on one credential stay stable while
-	// another credential still gets a distinct prompt ID.
+	// Without explicit session headers, turn 1 is isolated across credentials,
+	// tool continuation reuses turn 1's prompt ID, and turn 2 advances.
+	nextContentJSON = `[{"type":"tool_use","id":"toolu_9282","name":"Read","input":{}}]`
 	pAuthANoHdrTurn1 := send("authA/no-hdr/turn1", false, authA, turn1, nil)
+	nextContentJSON = `[{"type":"text","text":"ok"}]`
+	pAuthANoHdrTool := send("authA/no-hdr/turn1-tool", false, authA, turn1Tool, nil)
 	pAuthANoHdrTurn2 := send("authA/no-hdr/turn2", false, authA, turn2, nil)
 	pAuthBNoHdrTurn1 := send("authB/no-hdr/turn1", false, authB, turn1, nil)
-	if pAuthANoHdrTurn1 != pAuthANoHdrTurn2 {
-		t.Fatalf("headerless multi-turn prompt ID drifted: turn1=%q turn2=%q", pAuthANoHdrTurn1, pAuthANoHdrTurn2)
+	if pAuthANoHdrTurn1 != pAuthANoHdrTool {
+		t.Fatalf("headerless tool continuation prompt ID drifted: turn1=%q tool=%q", pAuthANoHdrTurn1, pAuthANoHdrTool)
+	}
+	if pAuthANoHdrTurn1 == pAuthANoHdrTurn2 {
+		t.Fatalf("headerless multi-turn human prompt ID stayed stuck: turn1=%q turn2=%q", pAuthANoHdrTurn1, pAuthANoHdrTurn2)
 	}
 	if pAuthANoHdrTurn1 == pAuthBNoHdrTurn1 {
 		t.Fatalf("headerless prompt ID collided across credentials: %q", pAuthANoHdrTurn1)

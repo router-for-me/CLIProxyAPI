@@ -28,6 +28,56 @@ func WithTopLevelSystemItems(ctx context.Context, topLevel bool) context.Context
 	return common.WithClaudeTopLevelSystemItems(ctx, topLevel)
 }
 
+// DroppedAssistantPart captures one translator-dropped content part or
+// non-function tool call together with its block offset within the source
+// assistant message.
+type DroppedAssistantPart struct {
+	BlockOffset int
+	TextOffset  int
+	Raw         string
+}
+
+// DroppedAssistantExtra describes assistant-turn fields or parts dropped by
+// OpenAI Chat -> Claude request translation, positioned against the emitted
+// Claude non-system/assistant message ordinals.
+type DroppedAssistantExtra struct {
+	AttachedToAssistant bool
+	AssistantOrdinal    int
+	NonSystemSlot       int
+	PrePartOffset       int
+	PreTextOffset       int
+	PartOffset          int
+	TextOffset          int
+	EmittedHere         bool
+	RefusalRaw          string
+	AudioRaw            string
+	DroppedParts        []DroppedAssistantPart
+	DroppedToolCalls    []DroppedAssistantPart
+}
+
+type droppedAssistantExtraRecorderKey struct{}
+
+// WithDroppedAssistantExtraRecorder attaches (or clears when nil) a
+// request-scoped callback invoked whenever OpenAI Chat -> Claude request
+// translation drops assistant-turn extras (refusal, audio, unrepresentable
+// content parts, or non-function tool_calls).
+func WithDroppedAssistantExtraRecorder(ctx context.Context, record func(DroppedAssistantExtra)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, droppedAssistantExtraRecorderKey{}, record)
+}
+
+func droppedAssistantExtraRecorderFor(ctx context.Context) func(DroppedAssistantExtra) {
+	if ctx == nil {
+		return nil
+	}
+	if record, ok := ctx.Value(droppedAssistantExtraRecorderKey{}).(func(DroppedAssistantExtra)); ok {
+		return record
+	}
+	return nil
+}
+
 // ConvertOpenAIRequestToClaude parses and transforms an OpenAI Chat Completions API request into Claude Code API format.
 // It extracts the model name, system instruction, message contents, and tool declarations
 // from the raw JSON request and returns them in the format expected by the Claude Code API.
@@ -190,6 +240,7 @@ func convertOpenAIRequestToClaude(ctx context.Context, modelName string, inputRa
 
 		messageAccumulator := common.NewClaudeMessageAccumulator(int(root.Get("messages.#").Int()))
 		topLevelSystem := common.ClaudeTopLevelSystemItemsFor(ctx, modelName)
+		droppedExtraRecorder := droppedAssistantExtraRecorderFor(ctx)
 		conversationStarted := false
 		messages.ForEach(func(_, message ojson.Result) bool {
 			role := message.Get("role").String()
@@ -244,6 +295,18 @@ func convertOpenAIRequestToClaude(ctx context.Context, modelName string, inputRa
 			case "user", "assistant":
 				conversationStarted = true
 				contentBlocks := make([][]byte, 0, 4)
+				localTextBytes := 0
+				basePartOffset := 0
+				baseTextOffset := 0
+				if role == "assistant" && droppedExtraRecorder != nil {
+					_, _, openPartsBefore, openTextBefore, assistOpenBefore, _ := messageAccumulator.EmittedRoleCounts()
+					if assistOpenBefore {
+						basePartOffset = openPartsBefore
+						baseTextOffset = openTextBefore
+					}
+				}
+				var droppedParts []DroppedAssistantPart
+				var droppedToolCalls []DroppedAssistantPart
 				if preserveEmptyThinkingBlocks && role == "assistant" {
 					if reasoningContent := message.Get("reasoning_content"); reasoningContent.Type == ojson.String && strings.TrimSpace(reasoningContent.String()) != "" {
 						part := []byte(`{"type":"thinking","thinking":"","signature":""}`)
@@ -254,13 +317,19 @@ func convertOpenAIRequestToClaude(ctx context.Context, modelName string, inputRa
 
 				// Handle content based on its type
 				if contentResult.Exists() && contentResult.Type == ojson.String && strings.TrimSpace(contentResult.String()) != "" {
-					part := []byte(`{"type":"text","text":""}`)
-					part, _ = ojson.SetBytes(part, "text", contentResult.String())
-					contentBlocks = append(contentBlocks, part)
+					textVal := contentResult.String()
+					partDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+					_ = partDoc.Set("text", textVal)
+					contentBlocks = append(contentBlocks, partDoc.Bytes())
+					localTextBytes += len(textVal)
 				} else if contentResult.Exists() && contentResult.IsArray() {
 					contentResult.ForEach(func(_, part ojson.Result) bool {
 						if claudePart := convertOpenAIContentPartToClaudePart(part); claudePart != "" {
-							contentBlocks = append(contentBlocks, []byte(claudePart))
+							partBytes := []byte(claudePart)
+							contentBlocks = append(contentBlocks, partBytes)
+							if ojson.GetBytesNoCopy(partBytes, "type").String() == "text" {
+								localTextBytes += len(ojson.GetBytesNoCopy(partBytes, "text").String())
+							}
 						} else if partType := part.Get("type").String(); partType == "text" {
 							if part.Get("cache_control").Exists() && len(contentBlocks) > 0 {
 								prevIdx := len(contentBlocks) - 1
@@ -270,6 +339,12 @@ func convertOpenAIRequestToClaude(ctx context.Context, modelName string, inputRa
 							}
 						} else if role == "user" && (partType == "file" || partType == "input_audio") {
 							drops.Drop(partType)
+						} else if role == "assistant" && droppedExtraRecorder != nil {
+							droppedParts = append(droppedParts, DroppedAssistantPart{
+								BlockOffset: basePartOffset + len(contentBlocks),
+								TextOffset:  baseTextOffset + localTextBytes,
+								Raw:         part.Raw,
+							})
 						}
 						return true
 					})
@@ -312,6 +387,12 @@ func convertOpenAIRequestToClaude(ctx context.Context, modelName string, inputRa
 							}
 
 							contentBlocks = append(contentBlocks, toolUseDoc.Bytes())
+						} else if droppedExtraRecorder != nil {
+							droppedToolCalls = append(droppedToolCalls, DroppedAssistantPart{
+								BlockOffset: basePartOffset + len(contentBlocks),
+								TextOffset:  baseTextOffset + localTextBytes,
+								Raw:         toolCall.Raw,
+							})
 						}
 						return true
 					})
@@ -322,6 +403,40 @@ func convertOpenAIRequestToClaude(ctx context.Context, modelName string, inputRa
 				_ = msgDoc.SetRawBytes("content", common.JoinRawArray(contentBlocks))
 				msg := common.AttachMessageCacheControl(msgDoc.Bytes(), message)
 				messageAccumulator.Append(msg)
+				if role == "assistant" && droppedExtraRecorder != nil {
+					var extra DroppedAssistantExtra
+					if refusal := message.Get("refusal"); refusal.Exists() && refusal.Type != ojson.Null {
+						if refusal.Type != ojson.String || strings.TrimSpace(refusal.String()) != "" {
+							extra.RefusalRaw = refusal.Raw
+						}
+					}
+					if audio := message.Get("audio"); audio.Exists() && audio.Type != ojson.Null {
+						extra.AudioRaw = audio.Raw
+					}
+					extra.DroppedParts = droppedParts
+					extra.DroppedToolCalls = droppedToolCalls
+					if extra.RefusalRaw != "" || extra.AudioRaw != "" || len(extra.DroppedParts) > 0 || len(extra.DroppedToolCalls) > 0 {
+						nonSysCount, assistCount, openPartCount, openTextBytes, assistOpen, userOpen := messageAccumulator.EmittedRoleCounts()
+						extra.EmittedHere = len(contentBlocks) > 0
+						if assistOpen {
+							extra.AttachedToAssistant = true
+							extra.AssistantOrdinal = assistCount
+							extra.PrePartOffset = basePartOffset
+							extra.PreTextOffset = baseTextOffset
+							extra.PartOffset = openPartCount
+							extra.TextOffset = openTextBytes
+						} else {
+							slot := nonSysCount
+							if userOpen {
+								slot++
+								extra.PartOffset = openPartCount
+								extra.TextOffset = openTextBytes
+							}
+							extra.NonSystemSlot = slot
+						}
+						droppedExtraRecorder(extra)
+					}
+				}
 
 			case "tool":
 				conversationStarted = true

@@ -404,7 +404,7 @@ func TestTranslateRequestWithCodexMultiAgentV2_NormalizesCodexToolTypes(t *testi
 		]
 	}`)
 
-	headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+	headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 	out := TranslateRequestWithCodexMultiAgentV2(
 		context.Background(),
 		headers,

@@ -368,11 +368,15 @@ func TestCodexDaybreakDelayedRecovery(t *testing.T) {
 			})
 			state := "delayed-" + tc.name
 			RegisterOAuthSession(state, "codex")
-			target := oauthRecoveryTarget{Provider: "codex", AuthID: name, FileName: name, Path: path}
 			prior := f.current()
-			target.Email, target.AccountID = authIdentityEmailAndAccountID(prior)
-			target.codexFileOwner = codexOwnerOnDisk(prior.Metadata)
-			SetOAuthSessionTarget(state, target)
+			target, errTarget := sdkauth.PrepareOAuthReauthorization(prior, sdkauth.OAuthFileCompatibility)
+			if errTarget != nil {
+				t.Fatal(errTarget)
+			}
+			SetOAuthSessionTarget(state, oauthRecoveryTarget{
+				OAuthReauthorizationTarget: target,
+				codexFileOwner:             codexOwnerOnDisk(prior.Metadata),
+			})
 			record := &coreauth.Auth{ID: name, FileName: name, Provider: "codex",
 				Storage:  &codex.CodexTokenStorage{AccountID: "same", Email: "owner@example.test", AccessToken: "fresh", RefreshToken: "fixture"},
 				Metadata: map[string]any{"account_id": "same", "email": "owner@example.test"}}

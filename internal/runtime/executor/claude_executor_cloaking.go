@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -22,8 +23,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/gin-gonic/gin"
@@ -537,7 +540,7 @@ func generateBillingHeader(cchSigning bool, version, messageText, entrypoint, wo
 	if len(turnOrigin) > 0 {
 		origin = strings.TrimSpace(turnOrigin[0])
 	}
-	return generateBillingHeaderWithTurn(cchSigning, version, messageText, entrypoint, workload, isSubagent, prevReq, promptID, origin, 0, 1, false)
+	return generateBillingHeaderWithTurn(cchSigning, version, messageText, entrypoint, workload, isSubagent, prevReq, promptID, origin, 1, 1, false)
 }
 
 func generateBillingHeaderWithTurn(cchSigning bool, version, messageText, entrypoint, workload string, isSubagent bool, prevReq, promptID, turnOrigin string, promptIndex, turnIndex int, includeTurnCounters bool) string {
@@ -581,13 +584,13 @@ func generateBillingHeaderWithTurn(cchSigning bool, version, messageText, entryp
 			b.WriteString(turnOrigin)
 			b.WriteByte(';')
 			if includeTurnCounters && promptID != "" {
-				if promptIndex < 0 {
-					promptIndex = 0
+				if promptIndex < 1 {
+					promptIndex = 1
 				}
 				if turnIndex < 1 {
 					turnIndex = 1
 				}
-				fmt.Fprintf(&b, " cc_prompt_index=%d; cc_turn_index=%d;", promptIndex, turnIndex)
+				fmt.Fprintf(&b, " cc_prompt_index=%d; cc_turn_index=%d; cc_exact_input=true;", promptIndex, turnIndex)
 			}
 		}
 	}
@@ -631,6 +634,450 @@ func hasExplicitNativeClaudeSessionDoc(incomingHeaders http.Header, doc *ojson.D
 	return false
 }
 
+func hasClaudeMultiTurnMessages(messages ojson.Result) bool {
+	if !messages.IsArray() {
+		return false
+	}
+	multiTurn := false
+	messages.ForEach(func(_, msg ojson.Result) bool {
+		if msg.Get("role").String() == "assistant" {
+			multiTurn = true
+			return false
+		}
+		content := msg.Get("content")
+		if content.IsArray() {
+			content.ForEach(func(_, part ojson.Result) bool {
+				if part.Get("type").String() == "tool_result" {
+					multiTurn = true
+					return false
+				}
+				return true
+			})
+			if multiTurn {
+				return false
+			}
+		}
+		return true
+	})
+	return multiTurn
+}
+
+// claudeHeaderlessRootDigestFromParts computes a full, untruncated SHA-256
+// digest of the system prompt and first user message (excluding cache_control
+// metadata) so headerless conversations sharing the same 100-byte prefix do not
+// collide in continuity state while staying stable across turns.
+func claudeHeaderlessRootDigestFromParts(system, messages ojson.Result) string {
+	h := sha256.New()
+	hasData := false
+	switch {
+	case system.Type == ojson.String:
+		if s := system.String(); s != "" && !strings.HasPrefix(s, "x-anthropic-billing-header:") {
+			helps.WriteClaudeContinuityHashField(h, "sys", s)
+			hasData = true
+		}
+	case system.IsArray():
+		system.ForEach(func(_, part ojson.Result) bool {
+			if txt := part.Get("text").String(); txt != "" && !strings.HasPrefix(txt, "x-anthropic-billing-header:") {
+				helps.WriteClaudeContinuityHashField(h, "sys", txt)
+				hasData = true
+			}
+			return true
+		})
+	}
+	if messages.IsArray() {
+		foundFirstUser := false
+		messages.ForEach(func(_, msg ojson.Result) bool {
+			role := msg.Get("role").String()
+			if role == "system" {
+				if helps.HashClaudeMessageContentSemantic(h, msg.Get("content")) {
+					hasData = true
+				}
+				return true
+			}
+			if role == "user" && !foundFirstUser {
+				foundFirstUser = true
+				if helps.HashClaudeMessageContentSemantic(h, msg.Get("content")) {
+					hasData = true
+				}
+				return false
+			}
+			return true
+		})
+	}
+	if !hasData {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// claudeContinuityHistoryHashesFromParts hashes the incoming message history
+// and thread.previous_message_id in one pass. For non-thread multi-turn
+// histories, it also snapshots the parent request prefix before the last
+// completed assistant message and hashes that assistant message's canonical
+// semantic content so headerless continuations only chain along verified
+// conversation lineage.
+func claudeContinuityHistoryHashesFromParts(threadPrevMsgID string, messages ojson.Result) (requestHash, parentRequestHash, parentAssistantHash string) {
+	requestHash, parentRequestHash, parentAssistantHash, _, _, _ = claudeContinuityHistoryHashesFromPartsForFormat(threadPrevMsgID, messages, "", nil)
+	return requestHash, parentRequestHash, parentAssistantHash
+}
+
+// isClaudePausedServerToolContinuation reports whether msg is a trailing
+// assistant message ending with a server_tool_use or web_search_tool_result
+// block, matching a pause_turn continuation echoed without a new user message.
+func isClaudePausedServerToolContinuation(msg ojson.Result) bool {
+	if msg.Get("role").String() != "assistant" {
+		return false
+	}
+	content := msg.Get("content")
+	if !content.IsArray() {
+		return false
+	}
+	blocks := content.Array()
+	if len(blocks) == 0 {
+		return false
+	}
+	if helps.IsClaudePauseTurnBoundaryBlockType(blocks[len(blocks)-1].Get("type").String()) {
+		return true
+	}
+	var resolved map[string]struct{}
+	for _, block := range blocks {
+		if strings.EqualFold(strings.TrimSpace(block.Get("type").String()), "web_search_tool_result") {
+			if id := strings.TrimSpace(block.Get("tool_use_id").String()); id != "" {
+				if resolved == nil {
+					resolved = make(map[string]struct{})
+				}
+				resolved[id] = struct{}{}
+			}
+		}
+	}
+	for _, block := range blocks {
+		if strings.EqualFold(strings.TrimSpace(block.Get("type").String()), "server_tool_use") {
+			if id := strings.TrimSpace(block.Get("id").String()); id != "" {
+				if _, ok := resolved[id]; !ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func claudeContinuityHistoryHashesFromPartsForFormat(threadPrevMsgID string, messages ojson.Result, clientFormat sdktranslator.Format, cc *helps.ClaudeContinuityContext) (requestHash, parentRequestHash, parentAssistantHash, parentAssistantDetailHash string, continuationCandidates, fallbackCandidates []helps.ClaudeContinuityParentCandidate) {
+	var synthesizedByOrdinal map[int]map[string]struct{}
+	var cacheBackfilledByOrdinal map[int]map[string]struct{}
+	var wsQueryConflictOrdinals map[int]struct{}
+	var preStripAssistantContents map[int][]byte
+	var droppedChatByOrdinal map[int]string
+	var droppedChatOrphanBySlot map[int]string
+	var deferredWebSearchMoves []responsesclaude.DeferredWebSearchMove
+	if cc != nil {
+		synthesizedByOrdinal = cc.SynthesizedWebSearchIDs
+		cacheBackfilledByOrdinal = cc.CacheBackfilledWebSearchIDs
+		wsQueryConflictOrdinals = cc.WebSearchQueryConflictOrdinals
+		preStripAssistantContents = cc.PreStripAssistantContents
+		deferredWebSearchMoves = cc.DeferredWebSearchMoves
+		if len(cc.ChatDroppedAssistantExtras) > 0 {
+			droppedChatByOrdinal = make(map[int]string, len(cc.ChatDroppedAssistantExtras))
+			for ord, extras := range cc.ChatDroppedAssistantExtras {
+				if digest := helps.HashClaudeOpenAIChatDroppedAssistantExtras(extras); digest != "" {
+					droppedChatByOrdinal[ord] = digest
+				}
+			}
+		}
+		if len(cc.ChatDroppedOrphanExtras) > 0 {
+			droppedChatOrphanBySlot = make(map[int]string, len(cc.ChatDroppedOrphanExtras))
+			for slot, extras := range cc.ChatDroppedOrphanExtras {
+				if digest := helps.HashClaudeOpenAIChatDroppedAssistantExtras(extras); digest != "" {
+					droppedChatOrphanBySlot[slot] = digest
+				}
+			}
+		}
+	}
+	h := sha256.New()
+	hasData := false
+	if threadPrevMsgID != "" {
+		helps.WriteClaudeContinuityHashField(h, "thread_prev", threadPrevMsgID)
+		hasData = true
+	}
+	if messages.IsArray() {
+		msgs := messages.Array()
+		lastAssistantIdx := -1
+		if threadPrevMsgID == "" && len(msgs) >= 2 {
+			if isClaudePausedServerToolContinuation(msgs[len(msgs)-1]) {
+				lastAssistantIdx = len(msgs) - 1
+			} else if len(msgs) >= 3 {
+				for i := len(msgs) - 2; i >= 1; i-- {
+					if msgs[i].Get("role").String() == "assistant" {
+						lastAssistantIdx = i
+						break
+					}
+				}
+			}
+		}
+		if lastAssistantIdx >= 0 && len(droppedChatOrphanBySlot) > 0 {
+			nonSystemBeforeLastAssistant := 0
+			for i := 0; i < lastAssistantIdx; i++ {
+				if r := msgs[i].Get("role").String(); r == "user" || r == "assistant" {
+					nonSystemBeforeLastAssistant++
+				}
+			}
+			for slot := range droppedChatOrphanBySlot {
+				if slot > nonSystemBeforeLastAssistant {
+					// A completely dropped assistant message (e.g. refusal-only)
+					// appeared after msgs[lastAssistantIdx], so msgs[lastAssistantIdx]
+					// is not the latest assistant turn and cannot supply a parent.
+					lastAssistantIdx = -1
+					break
+				}
+			}
+		}
+		assistantOrdinal := 0
+		nonSystemOrdinal := 0
+		if orphan0 := droppedChatOrphanBySlot[0]; orphan0 != "" {
+			helps.WriteClaudeContinuityHashField(h, "chat_dropped_orphan", orphan0)
+			hasData = true
+		}
+		for i, msg := range msgs {
+			role := msg.Get("role").String()
+			content := msg.Get("content")
+			var synthForMsg map[string]struct{}
+			var cacheBackfilledForMsg map[string]struct{}
+			hasWSQueryConflict := false
+			var preStripContent ojson.Result
+			var droppedChatExtraForMsg string
+			if role == "assistant" {
+				if len(synthesizedByOrdinal) > 0 {
+					synthForMsg = synthesizedByOrdinal[assistantOrdinal]
+				}
+				if len(cacheBackfilledByOrdinal) > 0 {
+					cacheBackfilledForMsg = cacheBackfilledByOrdinal[assistantOrdinal]
+				}
+				if len(wsQueryConflictOrdinals) > 0 {
+					_, hasWSQueryConflict = wsQueryConflictOrdinals[assistantOrdinal]
+				}
+				if len(preStripAssistantContents) > 0 {
+					if preStripRaw := preStripAssistantContents[assistantOrdinal]; len(preStripRaw) > 0 {
+						preStripContent = ojson.ParseBytes(preStripRaw)
+					}
+				}
+				if len(droppedChatByOrdinal) > 0 {
+					droppedChatExtraForMsg = droppedChatByOrdinal[assistantOrdinal]
+				}
+			}
+			if i == lastAssistantIdx && !hasWSQueryConflict {
+				parentRequestHash = hex.EncodeToString(h.Sum(nil))
+				parentAssistantHash, parentAssistantDetailHash = helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(content, nil, clientFormat, droppedChatExtraForMsg, synthForMsg)
+				if preStripContent.Exists() {
+					_, parentAssistantDetailHash = helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(preStripContent, nil, clientFormat, "", synthForMsg)
+				}
+				var fallbackSkipForMsg map[string]struct{}
+				if len(cacheBackfilledForMsg) > 0 && clientFormat == sdktranslator.FormatOpenAIResponse {
+					fallbackSkipForMsg = helps.MergeClaudeWebSearchIDSets(synthForMsg, cacheBackfilledForMsg)
+					capturedParentReqHash := parentRequestHash
+					capturedContent := content
+					capturedPreStrip := preStripContent
+					fallbackCandidates = append(fallbackCandidates, helps.ClaudeContinuityParentCandidate{
+						ParentRequestHash: capturedParentReqHash,
+						ComputeSuffix: func() (string, string) {
+							sh, sdh := helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(capturedContent, nil, clientFormat, droppedChatExtraForMsg, fallbackSkipForMsg)
+							if capturedPreStrip.Exists() {
+								_, sdh = helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(capturedPreStrip, nil, clientFormat, "", fallbackSkipForMsg)
+							}
+							return sh, sdh
+						},
+					})
+				}
+				if marshaler, okMarshal := h.(encoding.BinaryMarshaler); okMarshal {
+					if prefixState, errMarshal := marshaler.MarshalBinary(); errMarshal == nil {
+						continuationCandidates = helps.BuildClaudeContinuityContinuationCandidates(prefixState, content, preStripContent, clientFormat, synthForMsg, cacheBackfilledForMsg)
+					}
+				}
+				if len(deferredWebSearchMoves) > 0 {
+					// Same-message deferred search relocations (e.g. T1=[useA, useB] paused ->
+					// T2=[resA, resB, text]; T1=[useA, useB, resB] -> T2=[resA, text]; or
+					// T1=[useA] -> T2=[text, resA]).
+					var allSameMsgMoves []responsesclaude.DeferredWebSearchMove
+					maxSameSourceOffset := 0
+					relocatedQueries := make(map[string]string)
+					movesBySource := make(map[int][]responsesclaude.DeferredWebSearchMove)
+					for _, mv := range deferredWebSearchMoves {
+						if mv.TargetAssistantOrdinal != assistantOrdinal || mv.ToolUseID == "" {
+							continue
+						}
+						if mv.SourceAssistantOrdinal == assistantOrdinal && mv.TargetBlockOffset >= mv.SourceBlockOffset {
+							allSameMsgMoves = append(allSameMsgMoves, mv)
+							if mv.SourceBlockOffset > maxSameSourceOffset {
+								maxSameSourceOffset = mv.SourceBlockOffset
+							}
+						} else if mv.SourceAssistantOrdinal >= 0 && mv.SourceAssistantOrdinal < assistantOrdinal {
+							relocatedQueries[mv.ToolUseID] = strings.TrimSpace(ojson.GetBytesNoCopy(mv.ServerToolUseRaw, "input.query").String())
+							movesBySource[mv.SourceAssistantOrdinal] = append(movesBySource[mv.SourceAssistantOrdinal], mv)
+						}
+					}
+					if len(allSameMsgMoves) > 0 && content.IsArray() {
+						// Keep only moves belonging to the latest pause wave (targets at or
+						// after maxSameSourceOffset); earlier waves already completed in prefix.
+						var sameMsgMoves []responsesclaude.DeferredWebSearchMove
+						sameMsgQueries := make(map[string]string)
+						minTargetOffset := -1
+						maxSourceOffset := 0
+						for _, mv := range allSameMsgMoves {
+							if mv.TargetBlockOffset < maxSameSourceOffset {
+								continue
+							}
+							sameMsgMoves = append(sameMsgMoves, mv)
+							sameMsgQueries[mv.ToolUseID] = strings.TrimSpace(ojson.GetBytesNoCopy(mv.ServerToolUseRaw, "input.query").String())
+							if minTargetOffset < 0 || mv.TargetBlockOffset < minTargetOffset {
+								minTargetOffset = mv.TargetBlockOffset
+							}
+							if mv.SourceBlockOffset > maxSourceOffset {
+								maxSourceOffset = mv.SourceBlockOffset
+							}
+						}
+						blocks := content.Array()
+						if (len(sameMsgMoves) > 1 || minTargetOffset > maxSourceOffset) && minTargetOffset >= 0 && minTargetOffset < len(blocks) && maxSourceOffset <= minTargetOffset {
+							if _, okQueries := helps.StripClaudeRelocatedServerToolUse(helps.SliceClaudeJSONArray(blocks, minTargetOffset, len(blocks)), sameMsgQueries); okQueries {
+								prefixBlocks := blocks
+								var psBlocks []ojson.Result
+								if preStripContent.IsArray() {
+									if ps := preStripContent.Array(); len(ps) == len(blocks) {
+										prefixBlocks = ps
+										psBlocks = ps
+									}
+								}
+								splicedItems := helps.SpliceClaudeDeferredWebSearchBlocks(helps.SliceClaudeJSONArray(prefixBlocks, 0, minTargetOffset), sameMsgMoves).Array()
+								if marshaler, okMarshal := h.(encoding.BinaryMarshaler); okMarshal {
+									if baseState, errMarshal := marshaler.MarshalBinary(); errMarshal == nil {
+										continuationCandidates = append(continuationCandidates, helps.BuildClaudeSameMessageDeferredCandidates(
+											baseState, blocks, psBlocks, splicedItems, len(sameMsgMoves), sameMsgQueries, maxSourceOffset, minTargetOffset, clientFormat, synthForMsg, cacheBackfilledForMsg,
+										)...)
+									}
+								}
+							}
+						}
+					}
+					strippedContent, queriesMatch := helps.StripClaudeRelocatedServerToolUse(content, relocatedQueries)
+					if len(relocatedQueries) > 0 && queriesMatch {
+						// Reconstruct the pre-relocation prefix hash (reinserting each moved
+						// server_tool_use into its earlier assistant message) and strip the
+						// relocated server_tool_use from the continuation assistant message
+						// so deferred searches across tool_result turns still link to T2.
+						rh := sha256.New()
+						if threadPrevMsgID != "" {
+							helps.WriteClaudeContinuityHashField(rh, "thread_prev", threadPrevMsgID)
+						}
+						if orphan0 := droppedChatOrphanBySlot[0]; orphan0 != "" {
+							helps.WriteClaudeContinuityHashField(rh, "chat_dropped_orphan", orphan0)
+						}
+						rAssistOrd := 0
+						rNonSysOrd := 0
+						for k := 0; k < i; k++ {
+							rRole := msgs[k].Get("role").String()
+							rContent := msgs[k].Get("content")
+							helps.WriteClaudeContinuityHashField(rh, "role", rRole)
+							if rRole == "assistant" {
+								rHistContent := rContent
+								if len(preStripAssistantContents) > 0 {
+									if psRaw := preStripAssistantContents[rAssistOrd]; len(psRaw) > 0 {
+										rHistContent = ojson.ParseBytes(psRaw)
+									}
+								}
+								if srcMoves := movesBySource[rAssistOrd]; len(srcMoves) > 0 {
+									rHistContent = helps.SpliceClaudeDeferredWebSearchBlocks(rHistContent, srcMoves)
+								}
+								var rSynth map[string]struct{}
+								if len(synthesizedByOrdinal) > 0 {
+									rSynth = synthesizedByOrdinal[rAssistOrd]
+								}
+								var rCacheBackfilled map[string]struct{}
+								if len(cacheBackfilledByOrdinal) > 0 {
+									rCacheBackfilled = cacheBackfilledByOrdinal[rAssistOrd]
+								}
+								helps.HashClaudeAssistantHistoryContentSemanticWithWebSearch(rh, rHistContent, rSynth, rCacheBackfilled)
+								if rExtra := droppedChatByOrdinal[rAssistOrd]; rExtra != "" {
+									helps.WriteClaudeContinuityHashField(rh, "chat_dropped_extra", rExtra)
+								}
+								if _, okConf := wsQueryConflictOrdinals[rAssistOrd]; okConf {
+									helps.WriteClaudeContinuityHashField(rh, "ws_query_conflict", "1")
+								}
+								rAssistOrd++
+							} else {
+								helps.HashClaudeMessageContentSemantic(rh, rContent)
+							}
+							if rRole == "user" || rRole == "assistant" {
+								rNonSysOrd++
+								if rOrphan := droppedChatOrphanBySlot[rNonSysOrd]; rOrphan != "" {
+									helps.WriteClaudeContinuityHashField(rh, "chat_dropped_orphan", rOrphan)
+								}
+							}
+						}
+						var strippedPreStrip ojson.Result
+						if preStripContent.Exists() {
+							if ps, okPS := helps.StripClaudeRelocatedServerToolUse(preStripContent, relocatedQueries); okPS {
+								strippedPreStrip = ps
+							}
+						}
+						if rMarshaler, okRMarshal := rh.(encoding.BinaryMarshaler); okRMarshal {
+							if rPrefixState, errRMarshal := rMarshaler.MarshalBinary(); errRMarshal == nil {
+								continuationCandidates = append(continuationCandidates, helps.BuildClaudeContinuityContinuationCandidates(rPrefixState, strippedContent, strippedPreStrip, clientFormat, synthForMsg, cacheBackfilledForMsg)...)
+							}
+						}
+						restoredParentReqHash := hex.EncodeToString(rh.Sum(nil))
+						capturedSynth := synthForMsg
+						computeReloc := func(skip map[string]struct{}) (string, string) {
+							sh, sdh := helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(strippedContent, nil, clientFormat, "", skip)
+							if strippedPreStrip.Exists() {
+								_, sdh = helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(strippedPreStrip, nil, clientFormat, "", skip)
+							}
+							return sh, sdh
+						}
+						relocCand := helps.ClaudeContinuityParentCandidate{
+							ParentRequestHash: restoredParentReqHash,
+							ComputeSuffix: func() (string, string) {
+								return computeReloc(capturedSynth)
+							},
+						}
+						if len(fallbackSkipForMsg) > 0 {
+							relocCand.ComputeFallbackSuffix = func() (string, string) {
+								return computeReloc(fallbackSkipForMsg)
+							}
+						}
+						continuationCandidates = append(continuationCandidates, relocCand)
+					}
+				}
+			}
+			helps.WriteClaudeContinuityHashField(h, "role", role)
+			if role == "assistant" {
+				historyContent := content
+				if preStripContent.Exists() {
+					historyContent = preStripContent
+				}
+				helps.HashClaudeAssistantHistoryContentSemanticWithWebSearch(h, historyContent, synthForMsg, cacheBackfilledForMsg)
+				if droppedChatExtraForMsg != "" {
+					helps.WriteClaudeContinuityHashField(h, "chat_dropped_extra", droppedChatExtraForMsg)
+				}
+				if hasWSQueryConflict {
+					helps.WriteClaudeContinuityHashField(h, "ws_query_conflict", "1")
+				}
+				assistantOrdinal++
+			} else {
+				helps.HashClaudeMessageContentSemantic(h, content)
+			}
+			if role == "user" || role == "assistant" {
+				nonSystemOrdinal++
+				if orphanDigest := droppedChatOrphanBySlot[nonSystemOrdinal]; orphanDigest != "" {
+					helps.WriteClaudeContinuityHashField(h, "chat_dropped_orphan", orphanDigest)
+				}
+			}
+			hasData = true
+		}
+	}
+	if !hasData {
+		return "", "", "", "", nil, nil
+	}
+	return hex.EncodeToString(h.Sum(nil)), parentRequestHash, parentAssistantHash, parentAssistantDetailHash, continuationCandidates, fallbackCandidates
+}
+
 func resolveClaudeContinuityTags(
 	ctx context.Context,
 	cfg *config.Config,
@@ -641,7 +1088,17 @@ func resolveClaudeContinuityTags(
 	existingPrevReq, existingPromptID string,
 ) (prevReq, promptID string, cCtx helps.ClaudeContinuityContext, ok bool) {
 	hasExecutionMetadata := helps.ClaudeExecutionMetadataFromContext(ctx)
-	hasContinuitySession := hasExecutionMetadata || (confirmedClaudeCode && hasExplicitNativeClaudeSession(incomingHeaders, payload))
+	hasExplicitSession, explicitFromCtx := helps.ClaudeExplicitSessionFromContext(ctx)
+	if !explicitFromCtx {
+		hasExplicitSession = helps.ClaudeHasExplicitSessionIdentity(incomingHeaders, payload, nil, confirmedClaudeCode)
+	}
+	if confirmedClaudeCode && hasExplicitNativeClaudeSession(incomingHeaders, payload) {
+		hasExplicitSession = true
+	}
+	threadPrevMsgID := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "thread.previous_message_id").String())
+	messages := ojson.GetBytesNoCopy(payload, "messages")
+	hasMultiTurnHistory := threadPrevMsgID != "" || hasClaudeMultiTurnMessages(messages)
+	hasContinuitySession := hasExecutionMetadata || hasExplicitSession || hasMultiTurnHistory
 	sessionID := helps.ClaudeSessionIDFromContext(ctx)
 	datePinSessionID := helps.ClaudeDatePinSessionIDFromContext(ctx)
 	if sessionID == "" && auth != nil {
@@ -658,9 +1115,51 @@ func resolveClaudeContinuityTags(
 		return "", "", helps.ClaudeContinuityContext{}, false
 	}
 
+	continuitySessionID := sessionID
+	if !hasExecutionMetadata && !hasExplicitSession {
+		if rootDigest := claudeHeaderlessRootDigestFromParts(ojson.GetBytesNoCopy(payload, "system"), messages); rootDigest != "" {
+			continuitySessionID = sessionID + "\x00root:" + rootDigest
+		}
+	}
+	useHistoryLineage := !hasExecutionMetadata && !hasExplicitSession && threadPrevMsgID == ""
+	clientFormat := helps.ClaudeContinuityFormatFromContext(ctx)
+	existingCC := helps.ClaudeContinuityContextFromContext(ctx)
+	requestHash := ""
+	parentRequestHash := ""
+	parentAssistantHash := ""
+	parentAssistantDetailHash := ""
+	var continuationCandidates []helps.ClaudeContinuityParentCandidate
+	var fallbackCandidates []helps.ClaudeContinuityParentCandidate
+	if !hasExecutionMetadata {
+		requestHash, parentRequestHash, parentAssistantHash, parentAssistantDetailHash, continuationCandidates, fallbackCandidates = claudeContinuityHistoryHashesFromPartsForFormat(threadPrevMsgID, messages, clientFormat, existingCC)
+	}
+
 	credIdentity := claudeDiagnosticsCredentialIdentity(auth)
 	isNewTurn := helps.IsClaudeNewPromptTurn(payload)
-	continuityKey, seq, prevMsgID, storedPrevReq, storedPromptID, promptIndex, turnIndex, hasPriorCommitted := helps.BeginClaudeContinuityWithCounters(credIdentity, sessionID, isNewTurn, existingPromptID)
+	beginRes := helps.BeginClaudeContinuityForRequest(helps.ClaudeContinuityBeginOptions{
+		CredentialIdentity:           credIdentity,
+		SessionID:                    continuitySessionID,
+		IsNewPromptTurn:              isNewTurn,
+		ExplicitPromptID:             existingPromptID,
+		RequestHash:                  requestHash,
+		ParentRequestHash:            parentRequestHash,
+		ParentAssistantHash:          parentAssistantHash,
+		ParentAssistantDetailHash:    parentAssistantDetailHash,
+		ParentContinuationCandidates: continuationCandidates,
+		ParentFallbackCandidates:     fallbackCandidates,
+		MatchAssistantDetail:         helps.ClaudeContinuityMatchesAssistantDetail(clientFormat),
+		MatchFormat:                  clientFormat,
+		MatchHistoryLineage:          useHistoryLineage,
+		ThreadPrevMessageID:          threadPrevMsgID,
+	})
+	continuityKey := beginRes.Key
+	seq := beginRes.Sequence
+	prevMsgID := beginRes.PreviousMessageID
+	storedPrevReq := beginRes.PreviousRequestID
+	storedPromptID := beginRes.PromptID
+	promptIndex := beginRes.PromptIndex
+	turnIndex := beginRes.TurnIndex
+	hasPriorCommitted := beginRes.HasPriorCommitted
 
 	// The currentDate reminder is pinned to the session on its first request so
 	// a local-midnight flip between requests cannot rewrite it and invalidate
@@ -668,15 +1167,19 @@ func resolveClaudeContinuityTags(
 	pinnedDate := resolveClaudeSessionPinnedDate(cfg, auth, payload, continuityKey, datePinSessionID)
 	if existingPromptID != "" {
 		promptID = existingPromptID
+	} else if beginRes.IsReplay && storedPromptID != "" {
+		promptID = storedPromptID
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
+	} else if beginRes.AmbiguousParent && requestHash != "" {
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, "branch:"+requestHash)
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
 		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageText(payload))
 	} else {
 		promptID = storedPromptID
 	}
 	if !hasContinuitySession && existingPrevReq == "" && (isNewTurn || !hasPriorCommitted) {
-		promptIndex = 0
+		promptIndex = 1
 		turnIndex = 1
 	}
 
@@ -687,17 +1190,31 @@ func resolveClaudeContinuityTags(
 	}
 
 	cCtx = helps.ClaudeContinuityContext{
-		Key:         continuityKey,
-		Sequence:    seq,
-		PromptID:    promptID,
-		PromptIndex: promptIndex,
-		TurnIndex:   turnIndex,
-		PinnedDate:  pinnedDate,
-		Initialized: true,
+		Key:                 continuityKey,
+		Sequence:            seq,
+		PromptID:            promptID,
+		PromptIndex:         promptIndex,
+		TurnIndex:           turnIndex,
+		RequestHash:         requestHash,
+		MatchHistoryLineage: useHistoryLineage,
+		IsReplay:            beginRes.IsReplay,
+		ReplayBaseSequence:  beginRes.ReplayBaseSequence,
+		PinnedDate:          pinnedDate,
+		Initialized:         true,
+	}
+	if existingCC != nil {
+		cCtx.SynthesizedWebSearchIDs = existingCC.SynthesizedWebSearchIDs
+		cCtx.CacheBackfilledWebSearchIDs = existingCC.CacheBackfilledWebSearchIDs
+		cCtx.WebSearchQueryConflictOrdinals = existingCC.WebSearchQueryConflictOrdinals
+		cCtx.PreStripAssistantContents = existingCC.PreStripAssistantContents
+		cCtx.ChatDroppedAssistantExtras = existingCC.ChatDroppedAssistantExtras
+		cCtx.ChatDroppedOrphanExtras = existingCC.ChatDroppedOrphanExtras
+		cCtx.DeferredWebSearchMoves = existingCC.DeferredWebSearchMoves
 	}
 	if hasContinuitySession || existingPrevReq != "" {
 		cCtx.PreviousMessageID = prevMsgID
 		cCtx.PreviousRequestID = storedPrevReq
+		cCtx.ParentGroupID = beginRes.ParentGroupID
 	} else {
 		cCtx.PreviousMessageID = ""
 		cCtx.PreviousRequestID = ""
@@ -718,11 +1235,28 @@ func resolveClaudeContinuityTagsDoc(
 		return "", "", helps.ClaudeContinuityContext{}, false
 	}
 	hasExecutionMetadata := helps.ClaudeExecutionMetadataFromContext(ctx)
-	hasContinuitySession := hasExecutionMetadata || (confirmedClaudeCode && hasExplicitNativeClaudeSessionDoc(incomingHeaders, doc))
+	hasExplicitSession, explicitFromCtx := helps.ClaudeExplicitSessionFromContext(ctx)
+	var payloadBytes []byte
+	ensuredPayload := func() []byte {
+		if payloadBytes == nil {
+			payloadBytes = doc.Bytes()
+		}
+		return payloadBytes
+	}
+	if !explicitFromCtx {
+		hasExplicitSession = helps.ClaudeHasExplicitSessionIdentity(incomingHeaders, ensuredPayload(), nil, confirmedClaudeCode)
+	}
+	if confirmedClaudeCode && hasExplicitNativeClaudeSessionDoc(incomingHeaders, doc) {
+		hasExplicitSession = true
+	}
+	threadPrevMsgID := strings.TrimSpace(doc.Get("thread.previous_message_id").String())
+	messages := doc.Get("messages")
+	hasMultiTurnHistory := threadPrevMsgID != "" || hasClaudeMultiTurnMessages(messages)
+	hasContinuitySession := hasExecutionMetadata || hasExplicitSession || hasMultiTurnHistory
 	sessionID := helps.ClaudeSessionIDFromContext(ctx)
 	datePinSessionID := helps.ClaudeDatePinSessionIDFromContext(ctx)
 	if sessionID == "" && auth != nil {
-		payload := doc.Bytes()
+		payload := ensuredPayload()
 		apiKey, _ := claudeCreds(auth)
 		sessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, payload, payload, confirmedClaudeCode, auth, apiKey)
 		if datePinSessionID == "" {
@@ -736,22 +1270,68 @@ func resolveClaudeContinuityTagsDoc(
 		return "", "", helps.ClaudeContinuityContext{}, false
 	}
 
+	continuitySessionID := sessionID
+	if !hasExecutionMetadata && !hasExplicitSession {
+		if rootDigest := claudeHeaderlessRootDigestFromParts(doc.Get("system"), messages); rootDigest != "" {
+			continuitySessionID = sessionID + "\x00root:" + rootDigest
+		}
+	}
+	useHistoryLineage := !hasExecutionMetadata && !hasExplicitSession && threadPrevMsgID == ""
+	clientFormat := helps.ClaudeContinuityFormatFromContext(ctx)
+	existingCC := helps.ClaudeContinuityContextFromContext(ctx)
+	requestHash := ""
+	parentRequestHash := ""
+	parentAssistantHash := ""
+	parentAssistantDetailHash := ""
+	var continuationCandidates []helps.ClaudeContinuityParentCandidate
+	var fallbackCandidates []helps.ClaudeContinuityParentCandidate
+	if !hasExecutionMetadata {
+		requestHash, parentRequestHash, parentAssistantHash, parentAssistantDetailHash, continuationCandidates, fallbackCandidates = claudeContinuityHistoryHashesFromPartsForFormat(threadPrevMsgID, messages, clientFormat, existingCC)
+	}
+
 	credIdentity := claudeDiagnosticsCredentialIdentity(auth)
 	isNewTurn := isClaudeNewPromptTurnDoc(doc)
-	continuityKey, seq, prevMsgID, storedPrevReq, storedPromptID, promptIndex, turnIndex, hasPriorCommitted := helps.BeginClaudeContinuityWithCounters(credIdentity, sessionID, isNewTurn, existingPromptID)
+	beginRes := helps.BeginClaudeContinuityForRequest(helps.ClaudeContinuityBeginOptions{
+		CredentialIdentity:           credIdentity,
+		SessionID:                    continuitySessionID,
+		IsNewPromptTurn:              isNewTurn,
+		ExplicitPromptID:             existingPromptID,
+		RequestHash:                  requestHash,
+		ParentRequestHash:            parentRequestHash,
+		ParentAssistantHash:          parentAssistantHash,
+		ParentAssistantDetailHash:    parentAssistantDetailHash,
+		ParentContinuationCandidates: continuationCandidates,
+		ParentFallbackCandidates:     fallbackCandidates,
+		MatchAssistantDetail:         helps.ClaudeContinuityMatchesAssistantDetail(clientFormat),
+		MatchFormat:                  clientFormat,
+		MatchHistoryLineage:          useHistoryLineage,
+		ThreadPrevMessageID:          threadPrevMsgID,
+	})
+	continuityKey := beginRes.Key
+	seq := beginRes.Sequence
+	prevMsgID := beginRes.PreviousMessageID
+	storedPrevReq := beginRes.PreviousRequestID
+	storedPromptID := beginRes.PromptID
+	promptIndex := beginRes.PromptIndex
+	turnIndex := beginRes.TurnIndex
+	hasPriorCommitted := beginRes.HasPriorCommitted
 
 	pinnedDate := resolveClaudeSessionPinnedDateDoc(cfg, auth, doc, continuityKey, datePinSessionID)
 	if existingPromptID != "" {
 		promptID = existingPromptID
+	} else if beginRes.IsReplay && storedPromptID != "" {
+		promptID = storedPromptID
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
+	} else if beginRes.AmbiguousParent && requestHash != "" {
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, "branch:"+requestHash)
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
 		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageTextDoc(doc))
 	} else {
 		promptID = storedPromptID
 	}
 	if !hasContinuitySession && existingPrevReq == "" && (isNewTurn || !hasPriorCommitted) {
-		promptIndex = 0
+		promptIndex = 1
 		turnIndex = 1
 	}
 
@@ -762,17 +1342,31 @@ func resolveClaudeContinuityTagsDoc(
 	}
 
 	cCtx = helps.ClaudeContinuityContext{
-		Key:         continuityKey,
-		Sequence:    seq,
-		PromptID:    promptID,
-		PromptIndex: promptIndex,
-		TurnIndex:   turnIndex,
-		PinnedDate:  pinnedDate,
-		Initialized: true,
+		Key:                 continuityKey,
+		Sequence:            seq,
+		PromptID:            promptID,
+		PromptIndex:         promptIndex,
+		TurnIndex:           turnIndex,
+		RequestHash:         requestHash,
+		MatchHistoryLineage: useHistoryLineage,
+		IsReplay:            beginRes.IsReplay,
+		ReplayBaseSequence:  beginRes.ReplayBaseSequence,
+		PinnedDate:          pinnedDate,
+		Initialized:         true,
+	}
+	if existingCC != nil {
+		cCtx.SynthesizedWebSearchIDs = existingCC.SynthesizedWebSearchIDs
+		cCtx.CacheBackfilledWebSearchIDs = existingCC.CacheBackfilledWebSearchIDs
+		cCtx.WebSearchQueryConflictOrdinals = existingCC.WebSearchQueryConflictOrdinals
+		cCtx.PreStripAssistantContents = existingCC.PreStripAssistantContents
+		cCtx.ChatDroppedAssistantExtras = existingCC.ChatDroppedAssistantExtras
+		cCtx.ChatDroppedOrphanExtras = existingCC.ChatDroppedOrphanExtras
+		cCtx.DeferredWebSearchMoves = existingCC.DeferredWebSearchMoves
 	}
 	if hasContinuitySession || existingPrevReq != "" {
 		cCtx.PreviousMessageID = prevMsgID
 		cCtx.PreviousRequestID = storedPrevReq
+		cCtx.ParentGroupID = beginRes.ParentGroupID
 	} else {
 		cCtx.PreviousMessageID = ""
 		cCtx.PreviousRequestID = ""
@@ -795,25 +1389,7 @@ func claudeBillingFingerprintMessageText(payload []byte) string {
 	if idx < 0 {
 		return ""
 	}
-	content := ojson.GetBytesNoCopy(payload, fmt.Sprintf("messages.%d.content", idx))
-	if content.Type == ojson.String {
-		return content.String()
-	}
-	if content.IsArray() {
-		messageText := ""
-		content.ForEach(func(_, part ojson.Result) bool {
-			if part.Get("type").String() == "text" {
-				text := part.Get("text").String()
-				if !isClaudeCodeCurrentDateReminder(text) && !isClaudeCodeContextReminder(text) {
-					messageText = text
-					return false
-				}
-			}
-			return true
-		})
-		return messageText
-	}
-	return ""
+	return claudeBillingFingerprintMessageTextFromContent(ojson.GetBytesNoCopy(payload, fmt.Sprintf("messages.%d.content", idx)))
 }
 
 func claudeBillingFingerprintMessageTextDoc(doc *ojson.Doc) string {
@@ -824,25 +1400,37 @@ func claudeBillingFingerprintMessageTextDoc(doc *ojson.Doc) string {
 	if idx < 0 {
 		return ""
 	}
-	content := doc.Get(fmt.Sprintf("messages.%d.content", idx))
+	return claudeBillingFingerprintMessageTextFromContent(doc.Get(fmt.Sprintf("messages.%d.content", idx)))
+}
+
+func claudeBillingFingerprintMessageTextFromContent(content ojson.Result) string {
 	if content.Type == ojson.String {
 		return content.String()
 	}
-	if content.IsArray() {
-		messageText := ""
-		content.ForEach(func(_, part ojson.Result) bool {
-			if part.Get("type").String() == "text" {
-				text := part.Get("text").String()
-				if !isClaudeCodeCurrentDateReminder(text) && !isClaudeCodeContextReminder(text) {
-					messageText = text
-					return false
+	if !content.IsArray() {
+		return ""
+	}
+	messageText := ""
+	content.ForEach(func(_, part ojson.Result) bool {
+		if part.Get("type").String() == "text" {
+			text := part.Get("text").String()
+			if isClaudeCodeCurrentDateReminder(text) {
+				remaining, stripped := stripLeadingClaudeCodeCurrentDateReminders(text)
+				if stripped {
+					if strings.TrimSpace(remaining) == "" {
+						return true
+					}
+					text = remaining
 				}
 			}
-			return true
-		})
-		return messageText
-	}
-	return ""
+			if !isClaudeCodeContextReminder(text) {
+				messageText = text
+				return false
+			}
+		}
+		return true
+	})
+	return messageText
 }
 
 func claudeCCHFallbackBillingHeader(ctx context.Context, cfg *config.Config, payload []byte, entrypoint string) string {
@@ -889,7 +1477,7 @@ func claudeCCHFallbackBillingHeaderDoc(ctx context.Context, cfg *config.Config, 
 	isFirstPartyUpstream := authBaseURL == "" || isAnthropicUpstreamBase(authBaseURL)
 	turnOrigin := ""
 	includeTurnCounters := false
-	promptIndex := 0
+	promptIndex := 1
 	turnIndex := 1
 	if !isProbeOrHelper && !isSubagent {
 		turnOrigin = claudeTurnOriginForEntrypoint(entrypoint)
@@ -956,8 +1544,9 @@ func extractClaudeBillingTagValue(billingText, key string) string {
 
 // completeClaudePassthroughBillingTurnFieldsDoc restores first-party billing
 // turn fields (cc_prev_req, cc_prompt_id, cc_turn_origin, cc_prompt_index,
-// cc_turn_index) that genuine Claude Code omits when ANTHROPIC_BASE_URL does
-// not point directly to api.anthropic.com. Caller-supplied tags are preserved.
+// cc_turn_index, cc_exact_input) that genuine Claude Code omits when
+// ANTHROPIC_BASE_URL does not point directly to api.anthropic.com.
+// Caller-supplied tags are preserved.
 func completeClaudePassthroughBillingTurnFieldsDoc(
 	ctx context.Context,
 	cfg *config.Config,
@@ -1026,20 +1615,21 @@ func completeClaudePassthroughBillingTurnFieldsDoc(
 		}
 		appendTag("cc_turn_origin", claudeTurnOriginForEntrypoint(billingEntrypoint))
 		if extractClaudeBillingTagValue(updated, "cc_prompt_id") != "" {
-			promptIdx := 0
+			promptIdx := 1
 			turnIdx := 1
 			if ok {
 				promptIdx = cCtx.PromptIndex
 				turnIdx = cCtx.TurnIndex
 			}
-			if promptIdx < 0 {
-				promptIdx = 0
+			if promptIdx < 1 {
+				promptIdx = 1
 			}
 			if turnIdx < 1 {
 				turnIdx = 1
 			}
 			appendTag("cc_prompt_index", fmt.Sprintf("%d", promptIdx))
 			appendTag("cc_turn_index", fmt.Sprintf("%d", turnIdx))
+			appendTag("cc_exact_input", "true")
 		}
 	}
 	if !changed {
@@ -1496,7 +2086,7 @@ func checkSystemInstructionsWithOptionsDoc(
 		prevReq,
 		promptID,
 		origin,
-		0,
+		1,
 		1,
 		false,
 		keepCallerSystemTopLevel,
@@ -3201,20 +3791,42 @@ func injectClaudeCodeCurrentDateInternalDoc(doc *ojson.Doc, date string, isExpli
 	rawBlocks := make([]string, 0, len(blocks)+1)
 	actualTextCached := false
 	for _, block := range blocks {
+		blockRaw := block.Raw
+		var blockDoc *ojson.Doc
 		if block.Get("type").String() == "text" {
 			text := block.Get("text").String()
 			if isClaudeCodeCurrentDateReminder(text) {
-				continue
+				remaining, stripped := stripLeadingClaudeCodeCurrentDateReminders(text)
+				if stripped {
+					if strings.TrimSpace(remaining) == "" {
+						continue
+					}
+					candidateDoc := ojson.NewDocString(blockRaw)
+					if errSet := candidateDoc.SetRawBytes("text", []byte(marshalJSONStringWithoutHTMLEscape(remaining))); errSet == nil {
+						blockDoc = candidateDoc
+						text = remaining
+					}
+				}
 			}
 			if !actualTextCached && !isClaudeCodeContextReminder(text) && strings.TrimSpace(text) != "" {
 				if !isExplicit {
-					rawBlocks = append(rawBlocks, withEphemeralCacheControl(block.Raw))
+					if blockDoc != nil {
+						if !isValidClaudeCacheControl(blockDoc.Get("cache_control")) {
+							_ = blockDoc.SetRawBytes("cache_control", []byte(`{"type":"ephemeral"}`))
+						}
+						rawBlocks = append(rawBlocks, blockDoc.String())
+					} else {
+						rawBlocks = append(rawBlocks, withEphemeralCacheControl(blockRaw))
+					}
 					actualTextCached = true
 					continue
 				}
 			}
 		}
-		rawBlocks = append(rawBlocks, block.Raw)
+		if blockDoc != nil {
+			blockRaw = blockDoc.String()
+		}
+		rawBlocks = append(rawBlocks, blockRaw)
 	}
 
 	// Anthropic requires the user message following an assistant tool_use turn
@@ -3737,7 +4349,7 @@ func applyCloakingInternalDoc(
 	isSubagent := false
 	prevReq := ""
 	promptID := ""
-	promptIndex := 0
+	promptIndex := 1
 	turnIndex := 1
 	pinnedDate := ""
 	var incomingHeaders http.Header

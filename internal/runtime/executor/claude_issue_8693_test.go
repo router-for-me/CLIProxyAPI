@@ -127,11 +127,14 @@ func TestClaudeExecutor_CloakedSDKCLIFirstPartySignals_Issue8693(t *testing.T) {
 			if got := extractBillingTagValueFor8693(billing, "cc_turn_origin"); got != "sdk" {
 				t.Errorf("cc_turn_origin = %q, want sdk (billing=%q)", got, billing)
 			}
-			if got := extractBillingTagValueFor8693(billing, "cc_prompt_index"); got != "0" {
-				t.Errorf("cc_prompt_index = %q, want 0 (billing=%q)", got, billing)
+			if got := extractBillingTagValueFor8693(billing, "cc_prompt_index"); got != "1" {
+				t.Errorf("cc_prompt_index = %q, want 1 (billing=%q)", got, billing)
 			}
 			if got := extractBillingTagValueFor8693(billing, "cc_turn_index"); got != "1" {
 				t.Errorf("cc_turn_index = %q, want 1 (billing=%q)", got, billing)
+			}
+			if got := extractBillingTagValueFor8693(billing, "cc_exact_input"); got != "true" {
+				t.Errorf("cc_exact_input = %q, want true (billing=%q)", got, billing)
 			}
 			if !ojson.GetBytes(seenBody, "diagnostics").IsObject() {
 				t.Errorf("diagnostics missing from cloaked body: %s", seenBody)
@@ -320,11 +323,14 @@ func TestClaudeExecutor_PassthroughRestoresFirstPartySignalsAndContinuity_Issue8
 			if got := extractBillingTagValueFor8693(b1, "cc_turn_origin"); got != tc.wantTurnOrigin {
 				t.Errorf("turn 1 cc_turn_origin = %q, want %q (billing=%q)", got, tc.wantTurnOrigin, b1)
 			}
-			if got := extractBillingTagValueFor8693(b1, "cc_prompt_index"); got != "0" {
-				t.Errorf("turn 1 cc_prompt_index = %q, want 0 (billing=%q)", got, b1)
+			if got := extractBillingTagValueFor8693(b1, "cc_prompt_index"); got != "1" {
+				t.Errorf("turn 1 cc_prompt_index = %q, want 1 (billing=%q)", got, b1)
 			}
 			if got := extractBillingTagValueFor8693(b1, "cc_turn_index"); got != "1" {
 				t.Errorf("turn 1 cc_turn_index = %q, want 1 (billing=%q)", got, b1)
+			}
+			if got := extractBillingTagValueFor8693(b1, "cc_exact_input"); got != "true" {
+				t.Errorf("turn 1 cc_exact_input = %q, want true (billing=%q)", got, b1)
 			}
 			if got := ojson.GetBytes(capturedBodies[0], "diagnostics.previous_message_id"); !got.Exists() || got.Type != ojson.Null {
 				t.Errorf("turn 1 diagnostics.previous_message_id = %q (exists=%v), want null", got.Raw, got.Exists())
@@ -364,16 +370,19 @@ func TestClaudeExecutor_PassthroughRestoresFirstPartySignalsAndContinuity_Issue8
 			}
 			assertBetaSubsequenceOrder(t, helps.HeaderValueCaseInsensitive(capturedHeaders[0], "Anthropic-Beta"), wantBetas)
 
-			// Turn 1.1 tool continuation: same cc_prompt_id, prompt_index=0, turn_index=2, diagnostics chains msg_8693_pt_1
+			// Turn 1.1 tool continuation: same cc_prompt_id, prompt_index=1, turn_index=1, diagnostics chains msg_8693_pt_1
 			b1Tool := ojson.GetBytes(capturedBodies[1], "system.0.text").String()
 			if got := extractBillingTagValueFor8693(b1Tool, "cc_prompt_id"); got != p1 {
 				t.Errorf("tool continuation cc_prompt_id = %q, want reused %q (billing=%q)", got, p1, b1Tool)
 			}
-			if got := extractBillingTagValueFor8693(b1Tool, "cc_prompt_index"); got != "0" {
-				t.Errorf("tool continuation cc_prompt_index = %q, want 0 (billing=%q)", got, b1Tool)
+			if got := extractBillingTagValueFor8693(b1Tool, "cc_prompt_index"); got != "1" {
+				t.Errorf("tool continuation cc_prompt_index = %q, want 1 (billing=%q)", got, b1Tool)
 			}
-			if got := extractBillingTagValueFor8693(b1Tool, "cc_turn_index"); got != "2" {
-				t.Errorf("tool continuation cc_turn_index = %q, want 2 (billing=%q)", got, b1Tool)
+			if got := extractBillingTagValueFor8693(b1Tool, "cc_turn_index"); got != "1" {
+				t.Errorf("tool continuation cc_turn_index = %q, want 1 (billing=%q)", got, b1Tool)
+			}
+			if got := extractBillingTagValueFor8693(b1Tool, "cc_exact_input"); got != "true" {
+				t.Errorf("tool continuation cc_exact_input = %q, want true (billing=%q)", got, b1Tool)
 			}
 			if got := ojson.GetBytes(capturedBodies[1], "diagnostics.previous_message_id").String(); got != "msg_8693_pt_1" {
 				t.Errorf("tool continuation diagnostics.previous_message_id = %q, want msg_8693_pt_1", got)
@@ -382,17 +391,20 @@ func TestClaudeExecutor_PassthroughRestoresFirstPartySignalsAndContinuity_Issue8
 				t.Errorf("tool continuation X-Claude-Code-Prompt-Id = %q, want %q", got, p1)
 			}
 
-			// Turn 2 new user prompt: fresh cc_prompt_id, prompt_index=1, turn_index=1, diagnostics chains msg_8693_pt_2
+			// Turn 2 new user prompt: fresh cc_prompt_id, prompt_index=2, turn_index=2, diagnostics chains msg_8693_pt_2
 			b2 := ojson.GetBytes(capturedBodies[2], "system.0.text").String()
 			p2 := extractBillingTagValueFor8693(b2, "cc_prompt_id")
 			if !helps.IsValidClaudePromptID(p2) || p2 == p1 {
 				t.Fatalf("turn 2 cc_prompt_id = %q, want fresh UUID distinct from %q (billing=%q)", p2, p1, b2)
 			}
-			if got := extractBillingTagValueFor8693(b2, "cc_prompt_index"); got != "1" {
-				t.Errorf("turn 2 cc_prompt_index = %q, want 1 (billing=%q)", got, b2)
+			if got := extractBillingTagValueFor8693(b2, "cc_prompt_index"); got != "2" {
+				t.Errorf("turn 2 cc_prompt_index = %q, want 2 (billing=%q)", got, b2)
 			}
-			if got := extractBillingTagValueFor8693(b2, "cc_turn_index"); got != "1" {
-				t.Errorf("turn 2 cc_turn_index = %q, want 1 (billing=%q)", got, b2)
+			if got := extractBillingTagValueFor8693(b2, "cc_turn_index"); got != "2" {
+				t.Errorf("turn 2 cc_turn_index = %q, want 2 (billing=%q)", got, b2)
+			}
+			if got := extractBillingTagValueFor8693(b2, "cc_exact_input"); got != "true" {
+				t.Errorf("turn 2 cc_exact_input = %q, want true (billing=%q)", got, b2)
 			}
 			if got := ojson.GetBytes(capturedBodies[2], "diagnostics.previous_message_id").String(); got != "msg_8693_pt_2" {
 				t.Errorf("turn 2 diagnostics.previous_message_id = %q, want msg_8693_pt_2", got)
@@ -541,20 +553,22 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 		b2 := ojson.GetBytes(seenBodies[1], "system.0.text").String()
 		b3 := ojson.GetBytes(seenBodies[2], "system.0.text").String()
 		p1 := extractBillingTagValueFor8693(b1, "cc_prompt_id")
-		if !helps.IsValidClaudePromptID(p1) || extractBillingTagValueFor8693(b1, "cc_prompt_index") != "0" || extractBillingTagValueFor8693(b1, "cc_turn_index") != "1" {
-			t.Fatalf("turn 1 billing = %q, want valid prompt_id + 0/1", b1)
+		if !helps.IsValidClaudePromptID(p1) || extractBillingTagValueFor8693(b1, "cc_prompt_index") != "1" || extractBillingTagValueFor8693(b1, "cc_turn_index") != "1" || extractBillingTagValueFor8693(b1, "cc_exact_input") != "true" {
+			t.Fatalf("turn 1 billing = %q, want valid prompt_id + 1/1 + cc_exact_input=true", b1)
 		}
 		if extractBillingTagValueFor8693(b2, "cc_prompt_id") != p1 ||
-			extractBillingTagValueFor8693(b2, "cc_prompt_index") != "0" ||
-			extractBillingTagValueFor8693(b2, "cc_turn_index") != "2" ||
+			extractBillingTagValueFor8693(b2, "cc_prompt_index") != "1" ||
+			extractBillingTagValueFor8693(b2, "cc_turn_index") != "1" ||
+			extractBillingTagValueFor8693(b2, "cc_exact_input") != "true" ||
 			extractBillingTagValueFor8693(b2, "cc_prev_req") != "req_barrier_1" {
-			t.Fatalf("turn 2 tool continuation billing = %q, want prompt_id=%q 0/2 prev_req=req_barrier_1", b2, p1)
+			t.Fatalf("turn 2 tool continuation billing = %q, want prompt_id=%q 1/1 cc_exact_input=true prev_req=req_barrier_1", b2, p1)
 		}
 		p3 := extractBillingTagValueFor8693(b3, "cc_prompt_id")
 		if !helps.IsValidClaudePromptID(p3) || p3 == p1 ||
-			extractBillingTagValueFor8693(b3, "cc_prompt_index") != "1" ||
-			extractBillingTagValueFor8693(b3, "cc_turn_index") != "1" {
-			t.Fatalf("turn 3 next user prompt billing = %q, want fresh prompt_id (!=%q) and 1/1 even without request-id header", b3, p1)
+			extractBillingTagValueFor8693(b3, "cc_prompt_index") != "2" ||
+			extractBillingTagValueFor8693(b3, "cc_turn_index") != "2" ||
+			extractBillingTagValueFor8693(b3, "cc_exact_input") != "true" {
+			t.Fatalf("turn 3 next user prompt billing = %q, want fresh prompt_id (!=%q) and 2/2 + cc_exact_input=true even without request-id header", b3, p1)
 		}
 	})
 
@@ -591,8 +605,8 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 			}
 		}
 		billing := ojson.GetBytes(seenBody, "system.0.text").String()
-		if strings.Contains(billing, "cc_prompt_index=") || strings.Contains(billing, "cc_turn_index=") {
-			t.Errorf("custom gateway cloaked billing should not include turn counters: %q", billing)
+		if strings.Contains(billing, "cc_prompt_index=") || strings.Contains(billing, "cc_turn_index=") || strings.Contains(billing, "cc_exact_input=") {
+			t.Errorf("custom gateway cloaked billing should not include turn counters or cc_exact_input: %q", billing)
 		}
 
 		// 2) Confirmed Claude Code passthrough to custom gateway must not merge
@@ -633,8 +647,8 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 			t.Errorf("custom gateway passthrough unexpectedly injected diagnostics: %s", seenBody)
 		}
 		ptBilling := ojson.GetBytes(seenBody, "system.0.text").String()
-		if strings.Contains(ptBilling, "cc_prompt_index=") || strings.Contains(ptBilling, "cc_turn_index=") {
-			t.Errorf("custom gateway passthrough billing should not include turn counters: %q", ptBilling)
+		if strings.Contains(ptBilling, "cc_prompt_index=") || strings.Contains(ptBilling, "cc_turn_index=") || strings.Contains(ptBilling, "cc_exact_input=") {
+			t.Errorf("custom gateway passthrough billing should not include turn counters or cc_exact_input: %q", ptBilling)
 		}
 	})
 

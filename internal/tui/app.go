@@ -501,11 +501,8 @@ func (a App) connectWithPassword(password string) tea.Cmd {
 		if errGetConfig == nil {
 			return authConnectMsg{cfg: cfg}
 		}
-		// A definitive unsupported server (both contracts absent) is fatal, not
-		// a retryable auth failure. Transient probe failures (503/429/network)
-		// are NOT fatal: they keep the previous retry behavior.
-		if errSupport := a.client.CheckManagementSupport(); errors.Is(errSupport, ErrManagementUnsupported) {
-			return authConnectMsg{err: errGetConfig, fatal: errSupport}
+		if errors.Is(errGetConfig, ErrManagementUnsupported) {
+			return authConnectMsg{err: errGetConfig, fatal: errGetConfig}
 		}
 		return authConnectMsg{err: errGetConfig}
 	}
@@ -524,10 +521,7 @@ func RunWithBaseURL(baseURL string, secretKey string, hook *LogHook, output io.W
 		output = os.Stdout
 	}
 	app := NewAppWithBaseURL(baseURL, secretKey, hook)
-	// Pre-flight the management contract in client mode so a target that
-	// definitively exposes neither v8 nor v0 fails fast with a non-zero exit.
-	// Transient probe failures (503/429/network) are not fatal here: they enter
-	// the normal auth-gate flow where the user can retry.
+	// Fail fast if v8 is absent. Transient failures can be retried at the prompt.
 	if hook == nil {
 		if err := app.client.CheckManagementSupport(); errors.Is(err, ErrManagementUnsupported) {
 			return err

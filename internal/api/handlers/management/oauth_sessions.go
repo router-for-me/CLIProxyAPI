@@ -39,14 +39,8 @@ var (
 var ErrSIWCCallbackRequiresV8 = fmt.Errorf("%w: SIWC callbacks require /v8/management/oauth/callback", errOAuthSessionNotPending)
 
 type oauthRecoveryTarget struct {
+	sdkAuth.OAuthReauthorizationTarget
 	codexFileOwner   codexRecoveryOwner
-	AuthID           string
-	FileName         string
-	Path             string
-	Provider         string
-	Email            string
-	AccountID        string
-	OrganizationID   string
 	VerifyAfterLogin bool
 	VerifyModel      string
 }

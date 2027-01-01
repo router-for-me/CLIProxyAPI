@@ -3,7 +3,7 @@
 English | [中文](README_CN.md) | [日本語](README_JA.md)
 
 > [!WARNING]
-> CLIProxyAPI plans to retire the built-in Management API endpoints under `/v0/management` on **January 1, 2027 at 00:00 UTC**. Please migrate calls to these endpoints to `/v8/management` before then. **Plugin-defined management endpoints and plugin resource paths are unaffected.**
+> CLIProxyAPI retired the built-in `/v0/management` endpoints on **January 1, 2027 at 00:00 UTC**. Use [`/v8/management`](docs/management-api-v8.md) for built-in operations. Plugin management and resource paths remain available.
 
 If you want to use CLIProxyAPI on your desktop, we recommend our [EasyCLIProxyAPI](https://github.com/router-for-me/EasyCLIProxyAPI) desktop client. It provides a graphical configuration UI, automatic updates, system tray integration, and one-click start/stop for the CLIProxyAPI service.
 
@@ -100,10 +100,6 @@ PackyCode provides special discounts for our software users: register using <a h
 <td>kedaya.ai is a stable and efficient AI model API relay service provider, covering leading models including Claude, GPT, Gemini, Grok, Antigravity, and DeepSeek. It supports native OpenAI (including Responses), Anthropic, and Gemini protocols, enabling seamless integration with clients such as CLIProxyAPI, Claude Code, Codex, Gemini CLI, and Grok CLI. OpenAI and Grok model prices can be as low as 0.1% of official rates! <a href="https://kedaya.ai/register?aff=824X8RAHCYXM">Exclusive registration link</a>.</td>
 </tr>
 <tr>
-<td width="180"><a href="https://api.10dianai.com/sign-up?aff=M7Gn"><img src="./assets/10dian-api.png" alt="10dian-API" width="150"></a></td>
-<td><strong>10dian-API</strong><br>One key to call on AI from around the world!<br>10dian-API brings leading AI models and protocols together in one API that works with popular clients. Independent developers, AI enthusiasts, and teams get the same access, including stable connections for high volumes of concurrent requests. Prices are low, billing multipliers are public, and you get the model you choose without substitutions. The service accepts multiple top-up methods and can also pay for popular AI subscriptions on your behalf.<br>👉 <a href="https://api.10dianai.com/sign-up?aff=M7Gn">Sign up</a></td>
-</tr>
-<tr>
 <td width="180"><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/modelgo-white.svg"><img src="./assets/modelgo-black.svg" alt="ModelGo" width="150"></picture></a></td>
 <td><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme">ModelGo</a> brings popular AI models like Claude, GPT, Gemini, and DeepSeek together with the latest multimodal models for images, speech, and video, all accessible with one API key. It supports both the OpenAI and Anthropic APIs and works seamlessly with Claude Code, Codex, Cursor, and other tools. ModelGo offers 99.99% uptime and 24/7 technical support. Use the dashboard to review the cost of each API call, manage budgets, and set spending limits. 🎁 Sign up for 50% off the latest release of DeepSeek V4.1 Flash (1214) and earn up to $25 in bonus credits on your first top-up.</td>
 </tr>
@@ -114,6 +110,10 @@ PackyCode provides special discounts for our software users: register using <a h
 <tr>
 <td width="180"><a href="https://crab-ai.net/r/CLIPROXYAPI"><img src="./assets/crab.jpeg" alt="Crab AI" width="150"></a></td>
 <td><a href="https://crab-ai.net/r/CLIPROXYAPI">Crab AI</a> is an all-in-one AI API relay and automated subscription top-up platform. Access GPT, Claude, Gemini, DeepSeek, and other leading models seamlessly with a single API key—genuine models, transparent low rates, and no hidden markups. Automated top-ups for major AI subscriptions are also supported, with Plus starting from CNY 115/mo and flexible payment options.<br>👉 Exclusive Link: <a href="https://crab-ai.net/r/CLIPROXYAPI">Get 10% off your first top-up as a new user</a></td>
+</tr>
+<tr>
+<td width="180"><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR"><img src="./assets/vmcard.png" alt="VMcard" width="150"></a></td>
+<td><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR">VMcard · Virtual Cards for AI Subscription Resellers</a> serves AI subscription resellers and API relay operators who manage subscriptions for clients, including bulk purchases of ChatGPT Plus/Pro, Claude, Gemini, Cursor, and more. VMcard offers Visa and Mastercard BINs from multiple regions, USDT top-ups, bulk card issuance, and automated management via API. Cards cost $1 each, and the top-up fee is 1%. Share your transaction history with the <a href="https://t.me/Vmcardio_yuki">business manager</a> to apply for custom rates.</td>
 </tr>
 </tbody>
 </table>
@@ -145,7 +145,7 @@ CLIProxyAPI Guides: [https://help.router-for.me/](https://help.router-for.me/)
 
 ## Management API
 
-see [MANAGEMENT_API.md](https://help.router-for.me/management/api)
+See the [v8 Management API reference](docs/management-api-v8.md).
 
 ## Usage Statistics
 

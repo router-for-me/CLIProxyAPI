@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -315,10 +316,12 @@ func TestServePluginAuthURLPassesQueryParamsAsMetadata(t *testing.T) {
 		startLogin: func(ctx context.Context, req pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
 			callCount++
 			capturedReq = req
+			state := fmt.Sprintf("state-1234567890-%d", callCount)
+			t.Cleanup(func() { CancelOAuthSession(state) })
 			return pluginapi.AuthLoginStartResponse{
 				Provider:  req.Provider,
 				URL:       "https://login.example.com",
-				State:     fmt.Sprintf("state-1234567890-%d", callCount),
+				State:     state,
 				ExpiresAt: time.Now().Add(time.Hour),
 			}, nil
 		},
@@ -345,6 +348,9 @@ func TestServePluginAuthURLPassesQueryParamsAsMetadata(t *testing.T) {
 		t.Fatalf("ServePluginAuthURL status = %d, want %d body = %s", rec.Code, http.StatusOK, rec.Body.String())
 	}
 
+	if got := capturedReq.BaseURL; got != "http://127.0.0.1:8080/v8/management/oauth/callback" {
+		t.Fatalf("plugin callback = %q", got)
+	}
 	if capturedReq.Metadata == nil {
 		t.Fatal("capturedReq.Metadata is nil, want query parameters as metadata")
 	}
@@ -883,14 +889,18 @@ func TestV8PluginReloginPreservesSubdirTargetAndRollsBackOverwriteSafely(t *test
 			Metadata:    map[string]any{"type": "zcode"},
 		}, "", "other-id.json"),
 	}
-	if !applyPluginOAuthRecoveryTarget(oauthRecoveryTarget{
-		AuthID:   "team/account.json",
-		FileName: "account.json",
-		Path:     teamFile,
-		Provider: "zcode",
-		Email:    "user@example.com",
-	}, "zcode-zai", records) {
-		t.Fatal("applyPluginOAuthRecoveryTarget rejected matching email stored only in StorageJSON")
+	target, errTarget := sdkAuth.PrepareOAuthReauthorization(&coreauth.Auth{
+		ID:         "team/account.json",
+		FileName:   "account.json",
+		Attributes: map[string]string{coreauth.AttributePath: teamFile},
+		Provider:   "zcode",
+		Metadata:   map[string]any{"email": "user@example.com"},
+	}, sdkAuth.OAuthFileCompatibility)
+	if errTarget != nil {
+		t.Fatal(errTarget)
+	}
+	if errApply := target.ApplyPlugin("zcode-zai", records); errApply != nil {
+		t.Fatalf("plugin login rejected matching email stored only in StorageJSON: %v", errApply)
 	}
 
 	// 6. When the existing target credential itself only stores email in StorageJSON (omitted from Metadata),

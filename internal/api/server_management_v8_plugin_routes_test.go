@@ -61,6 +61,117 @@ func (p v8TestOAuthProvider) RefreshAuth(context.Context, pluginapi.AuthRefreshR
 	return pluginapi.AuthRefreshResponse{}, nil
 }
 
+func TestV0OnlyServesPluginRoutes(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "test-password")
+	host := pluginhost.New()
+	reply := v8TestManagementHandlerFunc(func(_ context.Context, req pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
+		return pluginapi.ManagementResponse{StatusCode: http.StatusOK, Body: []byte(req.Path)}, nil
+	})
+	host.RegisterPluginForTest("example", pluginapi.Plugin{
+		SchemaVersion: pluginabi.SchemaVersionRawManagementResponse,
+		Capabilities: pluginapi.Capabilities{
+			ManagementAPI: &v8TestManagementPlugin{routes: []pluginapi.ManagementRoute{
+				{Method: http.MethodGet, Path: "/example/status", Handler: reply},
+				{Method: http.MethodGet, Path: "/page", Menu: "Page", Handler: reply},
+				{Method: http.MethodGet, Path: "/config", Handler: reply},
+				{Method: http.MethodGet, Path: "/model-definitions/example", Handler: reply},
+			}},
+			AuthProvider: v8TestOAuthProvider{id: "customoauth"},
+		},
+	})
+	s := newTestServerWithOptions(t, WithPluginHost(host))
+	s.cfg.Port = 8317
+	s.mgmt.SetConfig(s.cfg)
+
+	want := map[string]bool{
+		"GET /v0/management/plugins":                   true,
+		"DELETE /v0/management/plugins/:id":            true,
+		"PATCH /v0/management/plugins/:id/enabled":     true,
+		"GET /v0/management/plugins/:id/config":        true,
+		"PUT /v0/management/plugins/:id/config":        true,
+		"PATCH /v0/management/plugins/:id/config":      true,
+		"GET /v0/management/plugins/:id/quota":         true,
+		"POST /v0/management/plugins/:id/quota":        true,
+		"DELETE /v0/management/plugins/:id/quota":      true,
+		"POST /v0/management/plugins/:id/quota/reset":  true,
+		"GET /v0/management/plugin-store":              true,
+		"POST /v0/management/plugin-store/:id/install": true,
+	}
+	for _, route := range s.engine.Routes() {
+		if strings.HasPrefix(route.Path, "/v0/") {
+			key := route.Method + " " + route.Path
+			if !want[key] {
+				t.Errorf("unexpected v0 route: %s", key)
+			}
+			delete(want, key)
+		}
+	}
+	for key := range want {
+		t.Errorf("missing plugin route: %s", key)
+	}
+
+	request := func(method, path string, authorized bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		if authorized {
+			req.Header.Set("Authorization", "Bearer test-password")
+		}
+		rec := httptest.NewRecorder()
+		s.engine.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/v0/management/config"},
+		{http.MethodPut, "/v0/management/config.yaml"},
+		{http.MethodPatch, "/v0/management/debug"},
+		{http.MethodDelete, "/v0/management/api-keys"},
+		{http.MethodGet, "/v0/management/model-definitions/example"},
+		{http.MethodPost, "/v0/management/auth-files"},
+		{http.MethodGet, "/v0/management/codex-auth-url"},
+		{http.MethodGet, "/v0/management/oauth-callback"},
+		{http.MethodPost, "/v0/management/oauth-callback"},
+		{http.MethodPost, "/v0/management/api-call"},
+		{http.MethodGet, "/v0/management/quota/providers"},
+		{http.MethodPost, "/v0/management/quota/fetch"},
+		{http.MethodPost, "/v0/management/quota/reset"},
+	} {
+		for _, authorized := range []bool{false, true} {
+			rec := request(tc.method, tc.path, authorized)
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("%s %s authorized=%t: got %d, want 404", tc.method, tc.path, authorized, rec.Code)
+			}
+		}
+	}
+	for _, path := range []string{"/v0/management/example/status", "/v0/management/customoauth-auth-url"} {
+		if rec := request(http.MethodGet, path, false); rec.Code != http.StatusUnauthorized {
+			t.Errorf("unauthenticated GET %s: got %d, want 401", path, rec.Code)
+		}
+	}
+	for _, tc := range []struct {
+		path       string
+		authorized bool
+	}{
+		{"/v0/management/example/status", true},
+		{"/v0/resource/plugins/example/page", false},
+	} {
+		rec := request(http.MethodGet, tc.path, tc.authorized)
+		if rec.Code != http.StatusOK || rec.Body.String() != tc.path {
+			t.Errorf("GET %s: got %d %q", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	login := request(http.MethodGet, "/v0/management/customoauth-auth-url", true)
+	state := ojson.GetBytes(login.Body.Bytes(), "state").String()
+	if login.Code != http.StatusOK || state == "" {
+		t.Fatalf("plugin login: got %d %s", login.Code, login.Body)
+	}
+	defer management.CancelOAuthSession(state)
+	callback := request(http.MethodGet, "/v8/management/oauth/callback?state="+state+"&code=test-code", false)
+	if callback.Code != http.StatusOK {
+		t.Fatalf("plugin callback: got %d %s", callback.Code, callback.Body)
+	}
+}
+
 func TestManagementV8PluginRoutesMetadataAndScopedInvocation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
@@ -117,6 +228,15 @@ func TestManagementV8PluginRoutesMetadataAndScopedInvocation(t *testing.T) {
 								Headers:    http.Header{"Content-Type": []string{"application/json"}},
 								Body:       []byte(`{"owner":"alpha"}`),
 							}, nil
+						}),
+					},
+					{
+						// Retired core routes must stay out of the v8 plugin list and scoped dispatcher.
+						Method: http.MethodGet,
+						Path:   "/config",
+						Handler: v8TestManagementHandlerFunc(func(_ context.Context, _ pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
+							t.Error("plugin received a retired configuration request")
+							return pluginapi.ManagementResponse{}, nil
 						}),
 					},
 					{
@@ -576,7 +696,7 @@ func TestManagementV8LateEnablePrunesReservedCoreRoutesBeforeRebuildCompletes(t 
 		t.Fatal(errLoad)
 	}
 
-	var configPluginCalls atomic.Int32
+	var pluginListCalls atomic.Int32
 	registrar := &blockingRegisterManagementPlugin{
 		blockOnSecond: true,
 		secondStarted: make(chan struct{}),
@@ -584,10 +704,10 @@ func TestManagementV8LateEnablePrunesReservedCoreRoutesBeforeRebuildCompletes(t 
 		routes: []pluginapi.ManagementRoute{
 			{
 				Method: http.MethodGet,
-				Path:   "/config",
+				Path:   "/plugins",
 				Handler: v8TestManagementHandlerFunc(func(_ context.Context, _ pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
-					configPluginCalls.Add(1)
-					return pluginapi.ManagementResponse{StatusCode: http.StatusOK, Body: []byte("plugin-config-shadow")}, nil
+					pluginListCalls.Add(1)
+					return pluginapi.ManagementResponse{StatusCode: http.StatusOK, Body: []byte("plugin-list-shadow")}, nil
 				}),
 			},
 			{
@@ -610,7 +730,7 @@ func TestManagementV8LateEnablePrunesReservedCoreRoutesBeforeRebuildCompletes(t 
 	h.SetPluginHost(host)
 
 	// Start with no management secret: registerManagementRoutes is not yet called,
-	// so initial refreshPluginManagementRoutes runs with an empty core route set.
+	// so the initial refresh only reserves retired routes.
 	s := &Server{cfg: cfgNoSecret, engine: gin.New(), mgmt: h, pluginHost: host}
 	s.managementRoutesEnabled.Store(false)
 	s.refreshPluginManagementRoutes()
@@ -646,7 +766,7 @@ func TestManagementV8LateEnablePrunesReservedCoreRoutesBeforeRebuildCompletes(t 
 		return rec
 	}
 
-	// Even while the rebuild is blocked, /v8/management/plugins must NOT advertise /v0/management/config.
+	// Even while the rebuild is blocked, /v8/management/plugins must NOT advertise /v0/management/plugins.
 	v8Rec := doReq(http.MethodGet, "/v8/management/plugins", nil)
 	if v8Rec.Code != http.StatusOK {
 		t.Fatalf("GET /v8/management/plugins status = %d body = %s", v8Rec.Code, v8Rec.Body.String())
@@ -658,8 +778,8 @@ func TestManagementV8LateEnablePrunesReservedCoreRoutesBeforeRebuildCompletes(t 
 		}
 		alphaGen = item.Get("runtime_generation").Uint()
 		for _, route := range item.Get("management_routes").Array() {
-			if route.Get("path").String() == "/v0/management/config" {
-				t.Fatalf("v8 listing leaked core-reserved route /v0/management/config while rebuild was blocked: %s", item.Raw)
+			if route.Get("path").String() == "/v0/management/plugins" {
+				t.Fatalf("v8 listing leaked core-reserved route /v0/management/plugins while rebuild was blocked: %s", item.Raw)
 			}
 		}
 	}
@@ -667,15 +787,15 @@ func TestManagementV8LateEnablePrunesReservedCoreRoutesBeforeRebuildCompletes(t 
 		t.Fatalf("missing alpha runtime_generation in %s", v8Rec.Body.String())
 	}
 
-	// Even while the rebuild is blocked, scoped invocation of /config must return 404 with zero plugin execution.
-	recConfig := doReq(http.MethodGet, "/v8/management/plugin-routes/alpha/config", map[string]string{
+	// Even while the rebuild is blocked, scoped invocation of /plugins must return 404 with zero plugin execution.
+	recPlugins := doReq(http.MethodGet, "/v8/management/plugin-routes/alpha/plugins", map[string]string{
 		"X-CPA-Plugin-Generation": strconv.FormatUint(alphaGen, 10),
 	})
-	if recConfig.Code != http.StatusNotFound || ojson.Parse(recConfig.Body.String()).Get("error").String() != "plugin_route_not_found" {
-		t.Fatalf("scoped /config during blocked rebuild = %d %s, want 404 plugin_route_not_found", recConfig.Code, recConfig.Body.String())
+	if recPlugins.Code != http.StatusNotFound || ojson.Parse(recPlugins.Body.String()).Get("error").String() != "plugin_route_not_found" {
+		t.Fatalf("scoped /plugins during blocked rebuild = %d %s, want 404 plugin_route_not_found", recPlugins.Code, recPlugins.Body.String())
 	}
-	if configPluginCalls.Load() != 0 {
-		t.Fatalf("plugin /config handler executed %d times, want 0", configPluginCalls.Load())
+	if pluginListCalls.Load() != 0 {
+		t.Fatalf("plugin /plugins handler executed %d times, want 0", pluginListCalls.Load())
 	}
 
 	close(registrar.releaseSecond)

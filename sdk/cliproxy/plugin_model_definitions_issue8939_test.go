@@ -201,10 +201,9 @@ func TestOAuthPluginDynamicModelsExposedInV8ModelDefinitionsPicker(t *testing.T)
 		t.Fatalf("expected prefixed route corp/%s to remain routable", keepModel)
 	}
 
-	// 3. Deprecated v0 endpoint must remain unchanged (post-exclusion fallback only).
-	v0Defs := fetchDefs("/v0/management/model-definitions/" + provider)
-	if _, exists := v0Defs[excludedModel]; exists {
-		t.Fatal("v0 model-definitions must remain unchanged and omit excluded dynamic models")
+	// 3. The retired endpoint stays unavailable even with a plugin host.
+	if rec := doGet("/v0/management/model-definitions/" + provider); rec.Code != http.StatusNotFound {
+		t.Fatalf("retired model-definitions status=%d, want 404", rec.Code)
 	}
 
 	// 4. Wildcard exclusion (*) removes all routable models while keeping candidates in v8 picker.
@@ -220,9 +219,6 @@ func TestOAuthPluginDynamicModelsExposedInV8ModelDefinitionsPicker(t *testing.T)
 		if _, ok := v8AfterWildcard[id]; !ok {
 			t.Fatalf("v8 model-definitions lost %q under wildcard exclusion", id)
 		}
-	}
-	if recV0 := doGet("/v0/management/model-definitions/" + provider); recV0.Code != http.StatusBadRequest {
-		t.Fatalf("v0 under wildcard exclusion status=%d, want 400", recV0.Code)
 	}
 
 	// 5. Removing wildcard exclusion restores routable models while keeping candidates intact.
@@ -390,11 +386,6 @@ func TestOAuthPluginBuiltinChannelDynamicModelsMergedIntoV8ModelDefinitions(t *t
 	}
 	if GlobalModelRegistry().ClientSupportsModel(auth.ID, extraModel) {
 		t.Fatalf("excluded plugin model %q must not be routable", extraModel)
-	}
-
-	v0Defs := fetchDefs("/v0/management/model-definitions/claude")
-	if _, exists := v0Defs[extraModel]; exists {
-		t.Fatalf("v0 claude model-definitions unexpectedly exposed plugin dynamic model %q", extraModel)
 	}
 
 	disabled := auth.Clone()

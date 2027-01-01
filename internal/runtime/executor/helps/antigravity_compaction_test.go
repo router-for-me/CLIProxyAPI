@@ -468,3 +468,150 @@ func TestAntigravityCompactionIDsAreDistinctAndStableWithinStream(t *testing.T) 
 		}
 	}
 }
+
+func TestExtractAntigravitySummaryText_RejectsWhitespaceOnly(t *testing.T) {
+	blankCases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "responses_output_text_blank",
+			payload: "{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\" \\n\\t \"}]}]}",
+		},
+		{
+			name:    "responses_string_content_blank",
+			payload: "{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"  \\n  \"}]}",
+		},
+		{
+			name:    "responses_multipart_blank",
+			payload: "{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"   \"},{\"type\":\"text\",\"text\":\"\\n\\t\"}]}]}",
+		},
+		{
+			name:    "gemini_response_candidates_blank",
+			payload: "{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" \\n \"}]}}]}}",
+		},
+		{
+			name:    "gemini_candidates_blank",
+			payload: "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\\t\\r\\n\"}]}}]}",
+		},
+		{
+			name:    "claude_content_blank",
+			payload: "{\"content\":[{\"type\":\"text\",\"text\":\" \\n \"}]}",
+		},
+		{
+			name:    "openai_chat_blank",
+			payload: "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\" \\t\\n \"}}]}",
+		},
+	}
+
+	for _, tc := range blankCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, errExtract := ExtractAntigravitySummaryText([]byte(tc.payload))
+			if errExtract == nil {
+				t.Fatalf("expected error for whitespace-only summary, got %q", got)
+			}
+		})
+	}
+
+	validResp := []byte("{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"   \"},{\"type\":\"output_text\",\"text\":\"Non-blank summary.\"}]}]}")
+	got, errValid := ExtractAntigravitySummaryText(validResp)
+	if errValid != nil {
+		t.Fatalf("ExtractAntigravitySummaryText(valid) error = %v", errValid)
+	}
+	if got != "   \nNon-blank summary." {
+		t.Fatalf("summary = %q, want %q", got, "   \nNon-blank summary.")
+	}
+}
+
+func TestValidateResponsesCompactionSummaryStatus_RejectsNonSummaryItems(t *testing.T) {
+	rejected := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "function_call_only",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{}\"}]}",
+		},
+		{
+			name:    "message_and_function_call",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Let me check.\"}]},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{}\"}]}",
+		},
+		{
+			name:    "wrapped_response_output_function_call",
+			payload: "{\"status\":\"completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"custom_tool_call\",\"call_id\":\"c1\",\"name\":\"apply_patch\",\"input\":\"\"}]}}",
+		},
+		{
+			name:    "output_item_bool_status",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":false,\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Summary.\"}]}]}",
+		},
+		{
+			name:    "output_item_numeric_status",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":123,\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Summary.\"}]}]}",
+		},
+		{
+			name:    "output_item_object_status",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":{\"ok\":true},\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Summary.\"}]}]}",
+		},
+		{
+			name:    "output_item_null_status",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":null,\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Summary.\"}]}]}",
+		},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if errStatus := ValidateResponsesCompactionSummaryStatus([]byte(tc.payload)); errStatus == nil {
+				t.Fatalf("expected non-summary output item to fail validation")
+			}
+		})
+	}
+
+	valid := []byte("{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"status\":\"completed\"},{\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Summary.\"}]}]}")
+	if errStatus := ValidateResponsesCompactionSummaryStatus(valid); errStatus != nil {
+		t.Fatalf("ValidateResponsesCompactionSummaryStatus(valid) error = %v", errStatus)
+	}
+}
+
+func TestExtractAntigravitySummaryText_RejectsNonStringTextFields(t *testing.T) {
+	nonStringCases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "responses_bool_text",
+			payload: "{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":false}]}]}",
+		},
+		{
+			name:    "responses_number_text",
+			payload: "{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":123}]}]}",
+		},
+		{
+			name:    "gemini_bool_text",
+			payload: "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":true}]}}]}",
+		},
+		{
+			name:    "claude_bool_text",
+			payload: "{\"content\":[{\"type\":\"text\",\"text\":false}]}",
+		},
+		{
+			name:    "openai_chat_array_content",
+			payload: "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}]}",
+		},
+		{
+			name:    "openai_chat_object_content",
+			payload: "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":{\"nested\":\"x\"}}}]}",
+		},
+		{
+			name:    "openai_chat_bool_content",
+			payload: "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":false}}]}",
+		},
+	}
+
+	for _, tc := range nonStringCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, errExtract := ExtractAntigravitySummaryText([]byte(tc.payload))
+			if errExtract == nil {
+				t.Fatalf("expected error for non-string text field, got %q", got)
+			}
+		})
+	}
+}

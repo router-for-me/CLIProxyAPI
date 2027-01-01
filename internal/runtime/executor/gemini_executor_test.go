@@ -2167,3 +2167,67 @@ func TestGeminiExecutorNativeInteractionsToolSchemasAndPayloadOrder_Issue9166(t 
 		t.Fatalf("valid $ref/$defs schema mutated:\ngot:  %s\nwant: %s", got, validSchema)
 	}
 }
+
+func TestGeminiInteractionsExecutor_GeminiIDLessToolCallsEmitOfficialPairedIDs(t *testing.T) {
+	var upstreamBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, errRead := io.ReadAll(r.Body)
+		if errRead != nil {
+			t.Errorf("read request body: %v", errRead)
+		}
+		upstreamBody = body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"inter_1","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"done"}]}],"usage":{"total_input_tokens":1,"total_output_tokens":1,"total_tokens":2}}`))
+	}))
+	defer srv.Close()
+
+	exec := NewGeminiInteractionsExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{
+		ID:       "gemini-interactions-idless-tools-auth",
+		Provider: "gemini-interactions",
+		Attributes: map[string]string{
+			"api_key":  "test-key",
+			"base_url": srv.URL,
+		},
+	}
+	payload := []byte(`{
+		"contents": [
+			{"role": "user", "parts": [{"text": "check weather and time"}]},
+			{"role": "model", "parts": [
+				{"functionCall": {"name": "lookup", "args": {"q": "a"}}},
+				{"functionCall": {"name": "lookup", "args": {"q": "b"}}}
+			]},
+			{"role": "user", "parts": [
+				{"functionResponse": {"name": "lookup", "response": {"val": 1}}},
+				{"functionResponse": {"name": "lookup", "response": {"val": 2}}}
+			]}
+		]
+	}`)
+
+	if _, errExecute := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-3.5-flash",
+		Payload: payload,
+	}, cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatGemini,
+		ResponseFormat: sdktranslator.FormatGemini,
+	}); errExecute != nil {
+		t.Fatalf("Execute() error = %v", errExecute)
+	}
+
+	steps := ojson.GetBytesNoCopy(upstreamBody, "input").Array()
+	if len(steps) != 5 {
+		t.Fatalf("input len = %d, want 5; body=%s", len(steps), string(upstreamBody))
+	}
+	if steps[1].Get("type").String() != "function_call" || steps[1].Get("id").String() != "call_1" || steps[1].Get("call_id").Exists() {
+		t.Fatalf("steps[1] = %s, want function_call id=call_1 without call_id", steps[1].Raw)
+	}
+	if steps[2].Get("type").String() != "function_call" || steps[2].Get("id").String() != "call_2" || steps[2].Get("call_id").Exists() {
+		t.Fatalf("steps[2] = %s, want function_call id=call_2 without call_id", steps[2].Raw)
+	}
+	if steps[3].Get("type").String() != "function_result" || steps[3].Get("call_id").String() != "call_1" || steps[3].Get("id").Exists() {
+		t.Fatalf("steps[3] = %s, want function_result call_id=call_1 without id", steps[3].Raw)
+	}
+	if steps[4].Get("type").String() != "function_result" || steps[4].Get("call_id").String() != "call_2" || steps[4].Get("id").Exists() {
+		t.Fatalf("steps[4] = %s, want function_result call_id=call_2 without id", steps[4].Raw)
+	}
+}
