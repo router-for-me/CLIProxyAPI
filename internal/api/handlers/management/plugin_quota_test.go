@@ -347,6 +347,15 @@ func TestRecordQuotaSnapshotIgnoresOlderFetch(t *testing.T) {
 	if !ok || len(current.QuotaBuckets) != 1 || current.QuotaBuckets[0].Window != "newer" {
 		t.Fatalf("older quota fetch replaced the newer snapshot: %+v", current)
 	}
+
+	inFlight := time.Now()
+	if _, _, errReset := manager.ResetQuota(context.Background(), auth.ID); errReset != nil {
+		t.Fatalf("reset quota: %v", errReset)
+	}
+	record("pre-reset", inFlight)
+	if current, ok = manager.GetByID(auth.ID); !ok || len(current.QuotaBuckets) != 0 {
+		t.Fatalf("fetch started before the reset restored a snapshot: %+v", current)
+	}
 }
 
 func TestQuotaFetchAuthStillCurrentRejectsReplacement(t *testing.T) {

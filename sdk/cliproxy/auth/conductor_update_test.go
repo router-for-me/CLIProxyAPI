@@ -102,6 +102,31 @@ func TestManager_UpdatePreservesQuotaSnapshotForAttributeAccount(t *testing.T) {
 	}
 }
 
+func TestManager_ResetQuotaInvalidatesQuotaSnapshot(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	if _, errRegister := m.Register(context.Background(), &Auth{
+		ID: "reset-quota-auth", Provider: "workbuddy", Metadata: map[string]any{"account_id": "same"},
+		QuotaBuckets: []pluginapi.QuotaBucket{{Window: "daily"}}, QuotaSnapshotAt: time.Now().UTC().Add(-time.Minute),
+	}); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	beforeReset, ok := m.GetByID("reset-quota-auth")
+	if !ok {
+		t.Fatal("registered auth missing")
+	}
+	reset, _, errReset := m.ResetQuota(context.Background(), "reset-quota-auth")
+	if errReset != nil || len(reset.QuotaBuckets) != 0 {
+		t.Fatalf("reset kept the quota snapshot: %+v, err=%v", reset, errReset)
+	}
+	updated, errUpdate := m.Update(context.Background(), beforeReset)
+	if errUpdate != nil {
+		t.Fatalf("update auth: %v", errUpdate)
+	}
+	if len(updated.QuotaBuckets) != 0 {
+		t.Fatalf("update from an older copy restored the reset snapshot: %+v", updated.QuotaBuckets)
+	}
+}
+
 func TestManager_UpdateClearsCopiedQuotaSnapshotWhenIdentityChanges(t *testing.T) {
 	m := NewManager(nil, nil, nil)
 	observed := time.Now().UTC()

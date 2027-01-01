@@ -143,6 +143,10 @@ func ResetCredentialQuota(a *Auth, models []string, now time.Time) CredentialQuo
 		models = resolved
 	}
 	all := len(models) == 0
+	if all {
+		// An empty snapshot stamped at the reset also rejects fetches already in flight.
+		a.QuotaBuckets, a.QuotaSnapshotAt = nil, now
+	}
 	wrapped := a.Quota.Reason == "credential_quota"
 	if wrapped && (all || !a.Quota.NextRecoverAt.After(now)) {
 		reset.Account = ReleaseCredentialQuota(a, now) && all

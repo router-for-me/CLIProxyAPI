@@ -619,12 +619,14 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.CreatedAt = existing.CreatedAt
 	}
 	auth.Success = existing.Success
-	if !QuotaSnapshotIdentityMatches(existing, auth) && quotaSnapshotFieldsEqual(existing, auth) {
-		auth.QuotaBuckets = nil
-		auth.QuotaSnapshotAt = time.Time{}
-	} else if auth.QuotaSnapshotAt.IsZero() && len(auth.QuotaBuckets) == 0 && QuotaSnapshotIdentityMatches(existing, auth) {
-		auth.QuotaBuckets = existing.Clone().QuotaBuckets
-		auth.QuotaSnapshotAt = existing.QuotaSnapshotAt
+	// For the same account the snapshot only moves forward, so updates built from
+	// older copies cannot restore one that was replaced or reset.
+	if !QuotaSnapshotIdentityMatches(existing, auth) {
+		if quotaSnapshotFieldsEqual(existing, auth) {
+			auth.QuotaBuckets, auth.QuotaSnapshotAt = nil, time.Time{}
+		}
+	} else if existing.QuotaSnapshotAt.After(auth.QuotaSnapshotAt) {
+		auth.QuotaBuckets, auth.QuotaSnapshotAt = existing.Clone().QuotaBuckets, existing.QuotaSnapshotAt
 	}
 	auth.Failed = existing.Failed
 	auth.recentRequests = existing.recentRequests
