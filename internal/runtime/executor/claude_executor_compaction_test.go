@@ -56,6 +56,96 @@ func TestClaudeCompactionSummaryFormats_Issue9465(t *testing.T) {
 	}
 }
 
+func TestClaudeCompactionSummaryUsage_Issue9465(t *testing.T) {
+	type tokens struct {
+		input, output, total, cached, reasoning int64
+	}
+	for _, tc := range []struct {
+		name, reply           string
+		wantUsage, wantRecord tokens
+	}{
+		{
+			name:       "chat",
+			reply:      `{"choices":[{"message":{"content":"Summary."},"finish_reason":"stop"}],"usage":{"prompt_tokens":21,"completion_tokens":8,"total_tokens":29,"prompt_tokens_details":{"cached_tokens":5},"completion_tokens_details":{"reasoning_tokens":3}}}`,
+			wantUsage:  tokens{21, 8, 29, 5, 3},
+			wantRecord: tokens{21, 8, 29, 5, 3},
+		},
+		{
+			name:       "responses",
+			reply:      `{"status":"completed","output":[{"type":"message","content":"Summary."}],"usage":{"input_tokens":32,"output_tokens":9,"total_tokens":41,"input_tokens_details":{"cached_tokens":7},"output_tokens_details":{"reasoning_tokens":4}}}`,
+			wantUsage:  tokens{32, 9, 41, 7, 4},
+			wantRecord: tokens{32, 9, 41, 7, 4},
+		},
+		{
+			name:       "wrapped responses",
+			reply:      `{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":"Summary."}],"usage":{"input_tokens":18,"output_tokens":6,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}}}`,
+			wantUsage:  tokens{18, 6, 24, 4, 2},
+			wantRecord: tokens{18, 6, 24, 4, 2},
+		},
+		{
+			name:       "gemini",
+			reply:      `{"candidates":[{"content":{"parts":[{"text":"Summary."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":27,"candidatesTokenCount":6,"thoughtsTokenCount":3,"cachedContentTokenCount":8,"totalTokenCount":36}}`,
+			wantUsage:  tokens{27, 9, 36, 8, 3},
+			wantRecord: tokens{27, 6, 36, 8, 3},
+		},
+		{
+			name:       "wrapped gemini",
+			reply:      `{"response":{"candidates":[{"content":{"parts":[{"text":"Summary."}]}}],"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":5,"cachedContentTokenCount":2}}}`,
+			wantUsage:  tokens{15, 5, 20, 2, 0},
+			wantRecord: tokens{15, 5, 20, 2, 0},
+		},
+		{
+			name:       "claude",
+			reply:      `{"content":[{"type":"text","text":"Summary."}],"usage":{"input_tokens":11,"output_tokens":7,"cache_creation_input_tokens":3,"cache_read_input_tokens":100,"output_tokens_details":{"thinking_tokens":2}}}`,
+			wantUsage:  tokens{114, 7, 121, 100, 2},
+			wantRecord: tokens{11, 7, 121, 100, 2},
+		},
+	} {
+		for _, mode := range []struct {
+			name, alt string
+			stream    bool
+		}{{"compact", "responses/compact", false}, {"stream", "", true}} {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.reply)
+				}))
+				defer server.Close()
+
+				auth := &cliproxyauth.Auth{
+					ID:         t.Name(),
+					Provider:   "claude",
+					Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL},
+				}
+				capture := registerCompactionUsageCapture(t, auth.ID)
+				_, payload, errRun := runCompactionMode(t.Context(), NewClaudeExecutor(&config.Config{}), auth, "claude-opus-5-6", mode.stream, mode.alt)
+				if errRun != nil {
+					t.Fatalf("compaction failed: %v", errRun)
+				}
+				var u ojson.Result
+				if mode.stream {
+					u = claudeCompactionCompletedResponse(t, string(payload)).Get("response.usage")
+				} else {
+					u = ojson.GetBytesNoCopy(payload, "usage")
+				}
+				got := tokens{
+					u.Get("input_tokens").Int(), u.Get("output_tokens").Int(), u.Get("total_tokens").Int(),
+					u.Get("input_tokens_details.cached_tokens").Int(), u.Get("output_tokens_details.reasoning_tokens").Int(),
+				}
+				if got != tc.wantUsage {
+					t.Errorf("response usage = %+v, want %+v", got, tc.wantUsage)
+				}
+				rec := requireSingleUsageRecord(t, capture)
+				d := rec.Detail
+				reported := tokens{d.InputTokens, d.OutputTokens, d.TotalTokens, d.CachedTokens, d.ReasoningTokens}
+				if rec.Failed || reported != tc.wantRecord {
+					t.Errorf("published usage = %+v (failed=%t), want %+v (success)", reported, rec.Failed, tc.wantRecord)
+				}
+			})
+		}
+	}
+}
+
 func TestClaudeCompactionRejectsInvalidSummaries_Issue9465(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

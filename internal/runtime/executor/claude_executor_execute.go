@@ -511,12 +511,13 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		&param,
 	)
 	if summaryState != nil {
+		detail := parseClaudeCompactionUsage(data)
 		var compactedResp cliproxyexecutor.Response
 		var errBuild error
 		if helps.ApplyPatchTranslationError(param) != nil {
 			errBuild = statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage, requestScoped: true, requestStop: true}
 		} else {
-			compactedResp, errBuild = buildClaudeCompactionResponse(ctx, req.Model, summaryState, out, httpResp.Header.Clone())
+			compactedResp, errBuild = buildClaudeCompactionResponse(ctx, req.Model, summaryState, out, detail, httpResp.Header.Clone())
 		}
 		if errBuild != nil {
 			err = errBuild
@@ -526,14 +527,14 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 					reporter.PublishFailure(ctx, err)
 				}
 			} else {
-				reporter.PublishFailureWithDetail(ctx, helps.ParseClaudeUsage(data), err)
+				reporter.PublishFailureWithDetail(ctx, detail, err)
 			}
 			return cliproxyexecutor.Response{}, err
 		}
 		if upstreamStream {
 			streamUsage.Publish(ctx, reporter)
 		} else {
-			reporter.Publish(ctx, helps.ParseClaudeUsage(data))
+			reporter.Publish(ctx, detail)
 		}
 		resp = compactedResp
 		return resp, nil

@@ -639,6 +639,9 @@ func compactionSummaryCandidates(payload []byte) ojson.Result {
 func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 	// 1. OpenAI Responses format: iterate through output array and skip reasoning
 	output := ojson.GetBytesNoCopy(respPayload, "output")
+	if !output.Exists() {
+		output = ojson.GetBytesNoCopy(respPayload, "response.output")
+	}
 	if output.IsArray() {
 		var textParts []string
 		for _, item := range output.Array() {
@@ -799,6 +802,13 @@ func BuildAntigravityCompactionResponse(modelName, capsule string, inputTokens, 
 
 // BuildAntigravityCompactionResponseWithIDs creates JSON response for non-stream response.compaction while preserving non-empty IDs.
 func BuildAntigravityCompactionResponseWithIDs(modelName, capsule, responseID, itemID string, inputTokens, outputTokens, totalTokens int) []byte {
+	return BuildResponsesCompactionResponseWithUsage(modelName, capsule, responseID, itemID, cliproxyexecutor.CompactionUsage{
+		InputTokens: inputTokens, OutputTokens: outputTokens, TotalTokens: totalTokens,
+	})
+}
+
+// BuildResponsesCompactionResponseWithUsage builds a sealed response with Responses token details.
+func BuildResponsesCompactionResponseWithUsage(modelName, capsule, responseID, itemID string, counts cliproxyexecutor.CompactionUsage) []byte {
 	now := time.Now().Unix()
 	responseID = strings.TrimSpace(responseID)
 	if responseID == "" {
@@ -813,17 +823,16 @@ func BuildAntigravityCompactionResponseWithIDs(modelName, capsule, responseID, i
 	_ = itemDoc.Set("id", itemID)
 	_ = itemDoc.Set("encrypted_content", capsule)
 
-	usageDoc := ojson.NewDocString(`{"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}`)
-	_ = usageDoc.Set("input_tokens", inputTokens)
-	_ = usageDoc.Set("output_tokens", outputTokens)
-	_ = usageDoc.Set("total_tokens", totalTokens)
-
 	respDoc := ojson.NewDocString(`{"object":"response.compaction","status":"completed"}`)
 	_ = respDoc.Set("id", responseID)
 	_ = respDoc.Set("created_at", now)
 	_ = respDoc.Set("model", modelName)
 	_ = respDoc.SetRaw("output", "["+itemDoc.String()+"]")
-	_ = respDoc.SetRaw("usage", usageDoc.String())
+	_ = respDoc.Set("usage.input_tokens", counts.InputTokens)
+	_ = respDoc.Set("usage.input_tokens_details.cached_tokens", counts.CachedTokens)
+	_ = respDoc.Set("usage.output_tokens", counts.OutputTokens)
+	_ = respDoc.Set("usage.output_tokens_details.reasoning_tokens", counts.ReasoningTokens)
+	_ = respDoc.Set("usage.total_tokens", counts.TotalTokens)
 
 	return respDoc.Bytes()
 }
