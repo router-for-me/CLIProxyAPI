@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -138,6 +139,9 @@ func validateAndExtractClaudeCompactionSummary(payload []byte) (string, error) {
 	}
 	if ojson.GetBytesNoCopy(payload, "error").Type != ojson.Null || ojson.GetBytesNoCopy(payload, "type").Str == "error" {
 		return "", fmt.Errorf("compaction summary contains an upstream error")
+	}
+	if _, blocked := clienterror.ClaudePolicyRefusalMessage(payload); blocked {
+		return "", fmt.Errorf("compaction summary contains a policy refusal")
 	}
 	stopReasonNode := ojson.GetBytesNoCopy(payload, "stop_reason")
 	// Gateways may omit stop_reason, but an explicit null or non-string is invalid.
@@ -351,7 +355,10 @@ func parseClaudeCompactionUsage(payload []byte) usage.Detail {
 	case ojson.GetBytesNoCopy(payload, "candidates").IsArray(), ojson.GetBytesNoCopy(payload, "response.candidates").IsArray():
 		return helps.ParseGeminiUsage(payload)
 	case ojson.GetBytesNoCopy(payload, "response.usage").IsObject():
-		if detail, ok := helps.ParseCodexUsage(payload); ok {
+		// ParseCodexUsage can succeed on service_tier alone, with counts at the top level.
+		detail, ok := helps.ParseCodexUsage(payload)
+		if ok && (detail.InputTokens > 0 || detail.OutputTokens > 0 || detail.TotalTokens > 0 ||
+			detail.CacheReadTokens > 0 || detail.ReasoningTokens > 0) {
 			return detail
 		}
 	}

@@ -63,6 +63,7 @@ func TestClaudeCompactionSummaryUsage_Issue9465(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply           string
 		wantUsage, wantRecord tokens
+		wantTier              string
 	}{
 		{
 			name:       "chat",
@@ -81,6 +82,13 @@ func TestClaudeCompactionSummaryUsage_Issue9465(t *testing.T) {
 			reply:      `{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":"Summary."}],"usage":{"input_tokens":18,"output_tokens":6,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}}}`,
 			wantUsage:  tokens{18, 6, 24, 4, 2},
 			wantRecord: tokens{18, 6, 24, 4, 2},
+		},
+		{
+			name:       "wrapped responses with only service tier and top-level counts",
+			reply:      `{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":"Summary."}],"usage":{},"service_tier":"priority"},"usage":{"input_tokens":25,"output_tokens":6,"total_tokens":31,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}}`,
+			wantUsage:  tokens{25, 6, 31, 4, 2},
+			wantRecord: tokens{25, 6, 31, 4, 2},
+			wantTier:   "priority",
 		},
 		{
 			name:       "gemini",
@@ -141,6 +149,9 @@ func TestClaudeCompactionSummaryUsage_Issue9465(t *testing.T) {
 				if rec.Failed || reported != tc.wantRecord {
 					t.Errorf("published usage = %+v (failed=%t), want %+v (success)", reported, rec.Failed, tc.wantRecord)
 				}
+				if rec.ResponseServiceTier != tc.wantTier {
+					t.Errorf("response service tier = %q, want %q", rec.ResponseServiceTier, tc.wantTier)
+				}
 			})
 		}
 	}
@@ -152,6 +163,8 @@ func TestClaudeCompactionRejectsInvalidSummaries_Issue9465(t *testing.T) {
 		reply string
 	}{
 		{"claude max_tokens", `{"stop_reason":"max_tokens","content":[{"type":"text","text":"Partial"}]}`},
+		{"claude refusal without stop_reason", `{"stop_details":{"type":"refusal"},"content":[{"type":"text","text":"I cannot help."}]}`},
+		{"claude refusal with empty stop_reason", `{"stop_reason":"","stop_details":{"type":"refusal"},"content":[{"type":"text","text":"I cannot help."}]}`},
 		{"claude tool_use", `{"content":[{"type":"text","text":"Partial"},{"type":"tool_use","name":"read"}]}`},
 		{"claude blank", `{"content":[{"type":"text","text":" \n "}]}`},
 		{"claude stop_reason overrides chat", `{"stop_reason":"refusal","choices":[{"message":{"content":"Partial"}}]}`},
