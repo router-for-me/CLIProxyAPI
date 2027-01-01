@@ -953,6 +953,11 @@ func (c *Client) switchToNodeLocked(node clusterNode) bool {
 	c.homeCfg.Host = host
 	c.homeCfg.Port = node.Port
 	c.pinRecoveryTarget()
+	// A fenced managed lifetime cannot issue new commands or releases. Its
+	// owner must settle any outstanding RPOP before closing the old pools.
+	if c.managed && c.dispatchFenced.Load() && c.releaseFenced.Load() {
+		return true
+	}
 	c.closeClientsLocked()
 	return true
 }
@@ -975,9 +980,10 @@ func (c *Client) FastFailover() bool {
 	return c.fastFailover
 }
 
-func (c *Client) markReconnectFailure(reason string, err error) {
+// homeErr is nil for a local failure with no Home transport error.
+func (c *Client) markReconnectFailure(reason string, homeErr error) {
 	from, _ := c.addr()
-	if switched, addr := c.failoverAfterReconnectFailure(err); switched {
+	if switched, addr := c.failoverAfterReconnectFailure(homeErr); switched {
 		log.Warnf("home %s failed at %s; switching to %s", reason, from, addr)
 	}
 }
@@ -985,6 +991,11 @@ func (c *Client) markReconnectFailure(reason string, err error) {
 func (c *Client) failoverAfterReconnectFailure(err error) (bool, string) {
 	if c == nil {
 		return false, ""
+	}
+	var preflight *rebalancePreflightError
+	if errors.As(err, &preflight) {
+		// Only RESULT used the source connection. PING probed a different Home.
+		err = preflight.report
 	}
 	var opErr *net.OpError
 	transport := isTimeoutError(err) || errors.As(err, &opErr) || errors.Is(err, io.EOF) ||
@@ -996,6 +1007,10 @@ func (c *Client) failoverAfterReconnectFailure(err error) (bool, string) {
 	if !c.clusterDiscoveryEnabledLocked() || c.ambiguousDispatch.Load() || errors.Is(err, net.ErrClosed) {
 		c.reconnectFailures = 0
 		return false, ""
+	}
+	if preflight != nil {
+		c.pinRecoveryTarget()
+		c.recordFailedHomeLocked(preflight.target)
 	}
 	// All Homes share the membership table. Switching away from a reachable
 	// peer cannot release a certificate and can send us back to a dead Home.
@@ -1013,14 +1028,14 @@ func (c *Client) failoverAfterReconnectFailure(err error) (bool, string) {
 	return c.switchToNextNodeLocked(transport)
 }
 
-func (c *Client) switchToNextNodeLocked(transport bool) (bool, string) {
-	// A cached load snapshot can outlive several Homes. Try each address
-	// once before reconsidering a lower-load peer that already failed.
+func (c *Client) recordFailedHomeLocked(address string) {
 	if c.failedHomes == nil {
 		c.failedHomes = make(map[string]bool)
 	}
-	current, _ := c.addrLocked()
-	c.failedHomes[current] = true
+	c.failedHomes[address] = true
+}
+
+func (c *Client) nextHomeLocked(transport bool) (clusterNode, bool) {
 	node, ok := c.chooseClusterNodeLocked(c.clusterNodes, c.failedHomes, rand.Float64())
 	if !ok && c.seedHost != "" && c.seedPort > 0 {
 		node = clusterNode{IP: c.seedHost, Port: c.seedPort}
@@ -1031,6 +1046,21 @@ func (c *Client) switchToNextNodeLocked(transport bool) (bool, string) {
 	if !ok && transport && time.Since(c.previousHome.LastSeenAt) < homeFailoverFallbackTTL {
 		node = c.previousHome
 		ok = !c.failedHomes[clusterNodeAddress(node)]
+	}
+	return node, ok
+}
+
+func (c *Client) switchToNextNodeLocked(transport bool) (bool, string) {
+	// Try each address once before revisiting a lower-load peer that failed.
+	current, _ := c.addrLocked()
+	c.recordFailedHomeLocked(current)
+	node, ok := c.nextHomeLocked(transport)
+	if !ok && !transport && len(c.failedHomes) > 1 {
+		// This Home already exhausted its ordinary retries. Start the next
+		// round elsewhere without granting it another full set of attempts.
+		clear(c.failedHomes)
+		c.recordFailedHomeLocked(current)
+		node, ok = c.nextHomeLocked(transport)
 	}
 	if !ok {
 		c.failedHomes = nil
@@ -2205,17 +2235,14 @@ func (c *Client) rebuildCommandPoolAndProbe(ctx context.Context) error {
 	return command.Ping(ctx).Err()
 }
 
-// Only a successful probe on the acknowledged subscription can clear
-// takeover and reconnect failures. The caller serializes this with fencing.
+// A successful probe activates the acknowledged membership for registration.
+// The caller serializes this with fencing.
 func (c *Client) activateSubscriptionLocked(sub *redis.Client) error {
 	if sub == nil || c.sub != sub || c.dispatchFenced.Load() || c.releaseFenced.Load() {
 		return ErrDispatchFenced
 	}
 	c.releaseReady = true
 	c.recoveryState.Store(uint32(recoveryStateStable))
-	c.reconnectFailures = 0
-	c.failedHomes = nil
-	c.fastFailover = false
 	c.heartbeatOK.Store(true)
 	return nil
 }
@@ -2291,6 +2318,9 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		return c.endConfigSubscriberLifetime(errGet)
 	}
 	if errApply := onConfig(raw); errApply != nil {
+		if ctx.Err() == nil {
+			c.markReconnectFailure("config apply", nil)
+		}
 		return c.endConfigSubscriberLifetime(errApply)
 	}
 
@@ -2497,8 +2527,22 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		}
 	})
 	if errFinish := c.finishClusterRebalance(receiveCtx); errFinish != nil || receiveCtx.Err() != nil {
+		if ctx.Err() == nil {
+			// A probe alone does not make this endpoint a working fallback.
+			// Keep the retry target pinned across the next discovery snapshot.
+			c.mu.Lock()
+			c.releaseReady = false
+			c.pinRecoveryTarget()
+			c.mu.Unlock()
+		}
 		return endReceiveFailure(errFinish)
 	}
+	// Clear the failed peers only after ENABLE and any pending RESULT succeed.
+	c.mu.Lock()
+	c.reconnectFailures = 0
+	c.failedHomes = nil
+	c.fastFailover = false
+	c.mu.Unlock()
 	if onReady != nil {
 		onReady()
 	}

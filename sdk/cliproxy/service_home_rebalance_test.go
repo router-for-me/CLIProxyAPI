@@ -17,24 +17,28 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 // rebalanceAdmissionHome controls subscription migration and the delivery of an issued RPOP.
 type rebalanceAdmissionHome struct {
 	listener       net.Listener
 	target         string
+	failoverNodes  string
+	dispatchReply  string
 	migrate        chan struct{}
 	reply          chan struct{}
 	stop           chan struct{}
 	subscribed     chan []string
 	configUpdates  chan string
 	pluginTasks    atomic.Bool
+	blockNextProbe atomic.Bool
 	releases       chan []string
 	releaseACK     <-chan struct{}
 	issued         chan struct{}
 	transportEnded chan struct{}
-	ambiguous      bool
 	rpops          atomic.Int32
 	mu             sync.Mutex
 	connections    map[net.Conn]struct{}
@@ -48,11 +52,14 @@ func newRebalanceAdmissionHome(t *testing.T, ambiguous bool) *rebalanceAdmission
 		t.Fatal(errListen)
 	}
 	server := &rebalanceAdmissionHome{
-		listener: listener, ambiguous: ambiguous,
-		migrate: make(chan struct{}), reply: make(chan struct{}), stop: make(chan struct{}),
+		listener: listener,
+		migrate:  make(chan struct{}), reply: make(chan struct{}), stop: make(chan struct{}),
 		subscribed: make(chan []string, 4), configUpdates: make(chan string, 1), releases: make(chan []string, 4),
 		issued: make(chan struct{}), transportEnded: make(chan struct{}),
 		connections: make(map[net.Conn]struct{}),
+	}
+	if !ambiguous {
+		server.dispatchReply = "$2\r\n{}\r\n"
 	}
 	accepted := make(chan struct{})
 	go func() {
@@ -85,6 +92,9 @@ func newRebalanceAdmissionHome(t *testing.T, ambiguous bool) *rebalanceAdmission
 
 func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 	defer s.workers.Done()
+	s.mu.Lock()
+	failoverNodes, dispatchReply := s.failoverNodes, s.dispatchReply
+	s.mu.Unlock()
 	defer func() {
 		_ = conn.Close()
 		s.mu.Lock()
@@ -102,7 +112,11 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 		case "HELLO":
 			reply = "%6\r\n$6\r\nserver\r\n$5\r\nredis\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
 		case "GET":
-			payload := "credential-concurrency:\n  lifecycle-config-revision: 1\n  cpa-heartbeat-timeout: 10s\n  cpa-cancel-bound: 5s\n"
+			cancelBound := "5s"
+			if failoverNodes != "" {
+				cancelBound = "500ms"
+			}
+			payload := "credential-concurrency:\n  lifecycle-config-revision: 1\n  cpa-heartbeat-timeout: 10s\n  cpa-cancel-bound: " + cancelBound + "\n"
 			if args[1] != "config" {
 				payload = "[]"
 				if args[1] == "plugin-tasks" && s.pluginTasks.Load() {
@@ -114,6 +128,8 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 			payload := `{"ok":true,"nodes":[]}`
 			if args[1] == "BALANCE" {
 				payload = `{"ok":true}`
+			} else if args[1] == "NODES" && failoverNodes != "" {
+				payload = failoverNodes
 			}
 			reply = fmt.Sprintf("$%d\r\n%s\r\n", len(payload), payload)
 		case "RPUSH":
@@ -140,6 +156,13 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 		case "SUBSCRIBE":
 			s.subscribed <- append([]string(nil), args...)
 			if _, errWrite := io.WriteString(conn, "*3\r\n$9\r\nsubscribe\r\n$6\r\nconfig\r\n:1\r\n"); errWrite != nil {
+				return
+			}
+			if failoverNodes != "" {
+				select {
+				case <-s.migrate:
+				case <-s.stop:
+				}
 				return
 			}
 			s.mu.Lock()
@@ -175,6 +198,13 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 			}
 			<-s.stop
 			return
+		case "PING":
+			if s.blockNextProbe.Swap(false) {
+				close(s.issued)
+				<-s.stop
+				return
+			}
+			reply = "+PONG\r\n"
 		case "RPOP":
 			if s.rpops.Add(1) != 1 {
 				return
@@ -192,10 +222,10 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 			case <-s.stop:
 				return
 			}
-			if s.ambiguous {
+			if dispatchReply == "" {
 				return
 			}
-			if _, errWrite := io.WriteString(conn, "$2\r\n{}\r\n"); errWrite != nil {
+			if _, errWrite := io.WriteString(conn, dispatchReply); errWrite != nil {
 				return
 			}
 			select {
@@ -219,7 +249,9 @@ type rebalanceAdmissionForwarder struct {
 
 func (f *rebalanceAdmissionForwarder) Bind(client *home.Client) { f.bound <- client }
 func (f *rebalanceAdmissionForwarder) Deactivate(client *home.Client) {
-	f.detached <- client
+	if client != nil {
+		f.detached <- client
+	}
 }
 func (f *rebalanceAdmissionForwarder) Stop() {}
 
@@ -232,6 +264,141 @@ func awaitRebalanceEvent[T any](t *testing.T, events <-chan T) T {
 		t.Fatal("rebalance synchronization event did not arrive")
 		var zero T
 		return zero
+	}
+}
+
+func TestServiceFailoverSettlesIssuedDispatch(t *testing.T) {
+	const assigned = `{"concurrency":{"accounted":true,"credential_id":"cred-1","model":"test-model"},"auth_index":"cred-1","auth":{"id":"cred-1","provider":"test-provider"}}`
+	for _, tc := range []struct {
+		name       string
+		reply      string
+		blockProbe bool
+		blockRPop  bool
+		wantCode   string
+		ambiguous  bool
+	}{
+		{name: "assigned", reply: fmt.Sprintf("$%d\r\n%s\r\n", len(assigned), assigned)},
+		{name: "empty", reply: "$-1\r\n", wantCode: "auth_not_found"},
+		{name: "disconnect", wantCode: "home_unavailable", ambiguous: true},
+		{name: "blocked RPOP", blockRPop: true, wantCode: "home_unavailable", ambiguous: true},
+		{name: "blocked probe", blockProbe: true, wantCode: "home_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := newRebalanceAdmissionHome(t, false)
+			target := newRebalanceAdmissionHome(t, false)
+			nodes, errMarshal := json.Marshal(map[string]any{"ok": true, "nodes": []map[string]any{
+				{"ip": "127.0.0.1", "port": source.listener.Addr().(*net.TCPAddr).Port},
+				{"ip": "127.0.0.1", "port": target.listener.Addr().(*net.TCPAddr).Port, "client_count": 1},
+			}})
+			if errMarshal != nil {
+				t.Fatal(errMarshal)
+			}
+			source.mu.Lock()
+			source.failoverNodes = string(nodes)
+			source.dispatchReply = tc.reply
+			source.mu.Unlock()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			forwarder := &rebalanceAdmissionForwarder{bound: make(chan *home.Client, 4), detached: make(chan *home.Client, 4)}
+			service := newRegistryTestService(t, source.listener)
+			service.cfg.Home.DisableClusterDiscovery = false
+			service.homeLogForwarder = forwarder
+			manager := coreauth.NewManager(nil, nil, nil)
+			manager.SetConfig(service.cfg)
+			t.Cleanup(manager.StopAutoRefresh)
+			service.coreManager = manager
+			service.runCancel = cancel
+			service.startHomeSubscriber(ctx)
+			t.Cleanup(func() {
+				cancel()
+				awaitRebalanceEvent(t, service.homeSupervisor.done)
+				home.ClearCurrent()
+			})
+			client := awaitRebalanceEvent(t, forwarder.bound)
+			registry := manager.HomeExecutionRegistry()
+			pending, errBegin := registry.BeginDispatch()
+			if errBegin != nil {
+				t.Fatal(errBegin)
+			}
+			active, errInstall := registry.Install(pending, executionregistry.ScopeSpec{RequestID: "unrelated"})
+			if errInstall != nil {
+				t.Fatal(errInstall)
+			}
+			t.Cleanup(func() { active.End("cleanup") })
+			var drained atomic.Bool
+			if errBind := active.Bind(func() error {
+				drained.Store(true)
+				go active.End("drained")
+				return nil
+			}); errBind != nil {
+				t.Fatal(errBind)
+			}
+
+			manager.RegisterExecutor(rebindModelsTestExecutor{
+				provider: "test-provider",
+				execute: func(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					return cliproxyexecutor.Response{Payload: []byte("{}")}, nil
+				},
+			})
+			source.blockNextProbe.Store(tc.blockProbe)
+			result := make(chan error, 1)
+			go func() {
+				_, errExecute := manager.Execute(ctx, []string{"test-provider"}, cliproxyexecutor.Request{Model: "test-model"}, cliproxyexecutor.Options{})
+				result <- errExecute
+			}()
+			awaitRebalanceEvent(t, source.issued)
+			close(source.migrate) // Lose only the subscription.
+			if detached := awaitRebalanceEvent(t, forwarder.detached); detached != client {
+				t.Fatal("detached the wrong lifetime")
+			}
+			if _, errLate := client.RPopAuth(ctx, "late", "", nil, 1); !errors.Is(errLate, home.ErrDispatchFenced) {
+				t.Fatalf("late dispatch = %v, want fenced", errLate)
+			}
+			if !tc.blockRPop && !tc.blockProbe {
+				close(source.reply)
+			}
+			errResult := awaitRebalanceEvent(t, result)
+			var dispatchErr *coreauth.Error
+			if tc.wantCode == "" {
+				if errResult != nil {
+					t.Fatalf("assigned dispatch failed: %v", errResult)
+				}
+			} else if !errors.As(errResult, &dispatchErr) || dispatchErr.Code != tc.wantCode {
+				t.Fatalf("dispatch = %v, want %s", errResult, tc.wantCode)
+			}
+			if client.AmbiguousDispatch() != tc.ambiguous {
+				t.Fatalf("ambiguous=%v, want %v", client.AmbiguousDispatch(), tc.ambiguous)
+			}
+			if ctx.Err() != nil {
+				t.Fatal("dispatch settlement stopped the service")
+			}
+			subscription := awaitRebalanceEvent(t, target.subscribed)
+			next := awaitRebalanceEvent(t, forwarder.bound)
+			if next == client || !next.HeartbeatOK() || next.MembershipInstanceID() != client.MembershipInstanceID() {
+				t.Fatal("failed to recover on the standby with the original instance ID")
+			}
+			wantRPop := int32(1)
+			if tc.blockProbe {
+				wantRPop = 0
+			}
+			if source.rpops.Load() != wantRPop || target.rpops.Load() != 0 {
+				t.Fatalf("unexpected dispatch count: source=%d standby=%d", source.rpops.Load(), target.rpops.Load())
+			}
+			takeover := len(subscription) == 5 && subscription[3] == "takeover"
+			retained := manager.HomeExecutionRegistry() == registry
+			wantTakeover := !tc.ambiguous
+			if takeover != wantTakeover || drained.Load() != tc.ambiguous || retained != wantTakeover {
+				t.Fatalf("takeover=%t drained=%t registry retained=%t", takeover, drained.Load(), retained)
+			}
+			if tc.wantCode == "" {
+				release := awaitRebalanceEvent(t, target.releases)
+				var frame home.ConcurrencyReleaseFrame
+				if errDecode := json.Unmarshal([]byte(release[2]), &frame); errDecode != nil ||
+					frame.CredentialID != "cred-1" || frame.Model != "test-model" || frame.ReleaseSeq != 1 {
+					t.Fatalf("standby release = %v, error = %v", frame, errDecode)
+				}
+			}
+		})
 	}
 }
 

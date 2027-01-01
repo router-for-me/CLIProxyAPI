@@ -24,6 +24,25 @@ type rebalanceInstruction struct {
 	Target clusterNode `json:"target"`
 }
 
+// Preserve both causes for callers while keeping the target's PING failure
+// separate from the source's RESULT failure for reconnect decisions.
+type rebalancePreflightError struct {
+	target string
+	probe  error
+	report error
+}
+
+func (e *rebalancePreflightError) Error() string {
+	return errors.Join(e.probe, e.report).Error()
+}
+
+func (e *rebalancePreflightError) Unwrap() []error {
+	if e.report == nil {
+		return []error{e.probe}
+	}
+	return []error{e.probe, e.report}
+}
+
 type clusterBalanceState struct {
 	moving           bool
 	returning        bool
@@ -187,18 +206,17 @@ func (c *Client) executeClusterRebalance(ctx context.Context, payload []byte) er
 	c.balance.request = request
 	c.balance.result = "failed"
 	c.mu.Unlock()
-	if _, errPing := c.rebalanceCommand(ctx, clusterNodeAddress(request.Target), "PING"); errPing != nil {
-		if errReport := c.syncClusterBalance(ctx); errReport != nil {
-			return errors.Join(errPing, errReport)
-		}
+	target := clusterNodeAddress(request.Target)
+	if _, errPing := c.rebalanceCommand(ctx, target, "PING"); errPing != nil {
+		errReport := c.syncClusterBalance(ctx)
 		c.mu.Lock()
-		recovered := ctx.Err() == nil && c.canExecuteRebalanceLocked() && c.balance.result == ""
+		recovered := errReport == nil && ctx.Err() == nil && c.canExecuteRebalanceLocked() && c.balance.result == ""
 		c.mu.Unlock()
 		if !recovered {
-			return errPing
+			return &rebalancePreflightError{target: target, probe: errPing, report: errReport}
 		}
 		// No switch occurred. An acknowledged failure and a healthy source safely end this plan, not the subscription.
-		log.Warnf("Home rebalance preflight failed; failure reported, keeping source: plan=%q target=%q error=%v", request.ID, clusterNodeAddress(request.Target), errPing)
+		log.Warnf("Home rebalance preflight failed; failure reported, keeping source: plan=%q target=%q error=%v", request.ID, target, errPing)
 		return nil
 	}
 	c.mu.Lock()

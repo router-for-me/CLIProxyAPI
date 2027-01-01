@@ -13,28 +13,30 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/redis/go-redis/v9"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
-func TestSubscriberEOFTriesUnvisitedHomesBeforeRetryingSource(t *testing.T) {
-	reply := func(args []string) string {
-		switch strings.ToUpper(args[0]) {
-		case "CLUSTER":
-			if args[1] == "BALANCE" {
-				return "$11\r\n{\"ok\":true}\r\n"
-			}
-			return "$22\r\n{\"ok\":true,\"nodes\":[]}\r\n"
-		case "GET":
-			return "$2\r\n{}\r\n"
-		case "SUBSCRIBE":
-			return "*3\r\n$9\r\nsubscribe\r\n$6\r\nconfig\r\n:1\r\n"
-		default:
-			return balanceTestRedisReply(args)
+func failoverTestReply(args []string) string {
+	switch strings.ToUpper(args[0]) {
+	case "CLUSTER":
+		if args[1] == "BALANCE" {
+			return "$11\r\n{\"ok\":true}\r\n"
 		}
+		return "$22\r\n{\"ok\":true,\"nodes\":[]}\r\n"
+	case "GET":
+		return "$2\r\n{}\r\n"
+	case "SUBSCRIBE":
+		return "*3\r\n$9\r\nsubscribe\r\n$6\r\nconfig\r\n:1\r\n"
+	default:
+		return balanceTestRedisReply(args)
 	}
-	source, _ := newRedisCommandTestClient(t, reply)
-	backup, commands := newRedisCommandTestClient(t, reply)
+}
+
+func TestSubscriberEOFTriesUnvisitedHomesBeforeRetryingSource(t *testing.T) {
+	source, _ := newRedisCommandTestClient(t, failoverTestReply)
+	backup, commands := newRedisCommandTestClient(t, failoverTestReply)
 	// These tests exercise explicit disconnects, not short operation deadlines.
 	source.testOperationTimeout = homeRedisOperationTimeout
 	source.SetManagedLifetime(true)
@@ -64,7 +66,7 @@ func TestSubscriberEOFTriesUnvisitedHomesBeforeRetryingSource(t *testing.T) {
 			return local, nil
 		},
 	})
-	go serveRedisCommandTestConn(peer, &redisCommandLog{}, reply)
+	go serveRedisCommandTestConn(peer, &redisCommandLog{}, failoverTestReply)
 	lifecycle := config.CredentialConcurrencyConfig{LifecycleConfigRevision: 1}
 	errRun := source.RunConfigSubscriberLifetime(t.Context(), func([]byte) error {
 		source.mu.Lock()
@@ -117,6 +119,120 @@ func TestSubscriberEOFTriesUnvisitedHomesBeforeRetryingSource(t *testing.T) {
 	want := []string{"subscribe", redisChannelConfig, "1", "takeover", source.MembershipInstanceID()}
 	if got := findRedisCommand(commands.All(), "SUBSCRIBE"); !slices.Equal(got, want) {
 		t.Fatalf("subscription = %v, want %v", got, want)
+	}
+}
+
+func TestSubscriberRegistrationFailureRetainsFailedHomes(t *testing.T) {
+	for _, operation := range []string{"ENABLE", "RESULT"} {
+		t.Run(operation, func(t *testing.T) {
+			standby, _ := newRedisCommandTestClient(t, func(args []string) string {
+				if len(args) >= 3 && args[2] == operation {
+					return ""
+				}
+				return failoverTestReply(args)
+			})
+			healthy, _ := newRedisCommandTestClient(t, failoverTestReply)
+			source := New(config.HomeConfig{Enabled: true, Host: "seed", Port: 8327})
+			source.homeCfg.Host = "source"
+			source.releaseReady = true
+			source.clusterNodes = []clusterNode{
+				{IP: "source", Port: 8327},
+				{IP: standby.homeCfg.Host, Port: standby.homeCfg.Port, ClientCount: 1},
+				{IP: healthy.homeCfg.Host, Port: healthy.homeCfg.Port, ClientCount: 2},
+			}
+			if operation == "RESULT" {
+				source.balance.request.ID, source.balance.result = "pending", "failed"
+			}
+			if ok, addr := source.failoverAfterReconnectFailure(io.EOF); !ok || addr != clusterNodeAddress(source.clusterNodes[1]) {
+				t.Fatalf("first target = %s, want standby", addr)
+			}
+			source.Close()
+			client := source.NewLifetime()
+			client.SetManagedLifetime(true)
+			apply := func([]byte) error {
+				return client.SetLifecycleConfig(config.CredentialConcurrencyConfig{LifecycleConfigRevision: 1})
+			}
+			errRun := client.RunConfigSubscriberLifetime(t.Context(), apply, func() { t.Error("published before registration") })
+			client.Close()
+			if !errors.Is(errRun, io.EOF) || !client.FastFailover() {
+				t.Fatalf("failed %s = %v, want transport failover", operation, errRun)
+			}
+			if client.previousHome.IP != "source" {
+				t.Fatalf("failed %s replaced the last working Home with %q", operation, client.previousHome.IP)
+			}
+			client = client.NewLifetime()
+			t.Cleanup(client.Close)
+			if addr, _ := client.addr(); addr != clusterNodeAddress(source.clusterNodes[2]) {
+				t.Fatalf("target after %s = %s, want the untried Home", operation, addr)
+			}
+			client.SetManagedLifetime(true)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			errRun = client.RunConfigSubscriberLifetime(ctx, apply, cancel)
+			if !errors.Is(errRun, context.Canceled) || len(client.failedHomes) != 0 || client.balance.result != "" {
+				t.Fatalf("recovery = %v, failed Homes=%v, pending result=%q", errRun, client.failedHomes, client.balance.result)
+			}
+		})
+	}
+}
+
+func TestSubscriberReconsidersSourceAfterStandbyErrors(t *testing.T) {
+	for _, failure := range []string{"GET", "config apply", "ENABLE"} {
+		t.Run(failure, func(t *testing.T) {
+			client, _ := newRedisCommandTestClient(t, func([]string) string { return "" })
+			client.homeCfg.DisableClusterDiscovery = false
+			client.testOperationTimeout = homeRedisOperationTimeout
+			seedAddr, _ := client.addr()
+			// The previous source looks idle in the latest discovery response.
+			nodes, errMarshal := json.Marshal(clusterNodesEnvelope{OK: true, Nodes: []clusterNode{
+				{IP: client.homeCfg.Host, Port: client.homeCfg.Port},
+			}})
+			if errMarshal != nil {
+				t.Fatal(errMarshal)
+			}
+			standby, _ := newRedisCommandTestClient(t, func(args []string) string {
+				if len(args) >= 2 && args[1] == "NODES" {
+					return fmt.Sprintf("$%d\r\n%s\r\n", len(nodes), nodes)
+				}
+				if failure == "GET" && strings.EqualFold(args[0], "GET") ||
+					failure == "ENABLE" && len(args) >= 3 && args[2] == "ENABLE" {
+					return "-ERR runtime not ready\r\n"
+				}
+				return failoverTestReply(args)
+			})
+			client.clusterNodes = []clusterNode{{IP: standby.homeCfg.Host, Port: standby.homeCfg.Port}}
+			switched, standbyAddr := client.failoverAfterReconnectFailure(io.EOF)
+			client.Close()
+			if !switched {
+				t.Fatal("did not select the standby")
+			}
+			for attempt := 1; attempt <= homeReconnectFailoverThreshold; attempt++ {
+				client = client.NewLifetime()
+				client.SetManagedLifetime(true)
+				errRun := client.RunConfigSubscriberLifetime(t.Context(), func([]byte) error {
+					if failure == "config apply" {
+						// An EOF in the local callback is not a transport error.
+						return io.ErrUnexpectedEOF
+					}
+					return client.SetLifecycleConfig(config.CredentialConcurrencyConfig{LifecycleConfigRevision: 1})
+				}, nil)
+				client.Close()
+				if failure == "config apply" {
+					if !errors.Is(errRun, io.ErrUnexpectedEOF) {
+						t.Fatalf("lost callback error: %v", errRun)
+					}
+				} else if errRun == nil || !strings.Contains(errRun.Error(), "runtime not ready") {
+					t.Fatalf("unexpected error: %v", errRun)
+				}
+				want := standbyAddr
+				if attempt == homeReconnectFailoverThreshold {
+					want = seedAddr
+				}
+				if addr, _ := client.addr(); addr != want || client.FastFailover() {
+					t.Fatalf("attempt %d: target=%s fast=%t, want %s with ordinary backoff", attempt, addr, client.FastFailover(), want)
+				}
+			}
+		})
 	}
 }
 

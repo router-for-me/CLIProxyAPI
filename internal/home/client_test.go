@@ -1568,6 +1568,10 @@ func serveRedisCommandTestConn(conn net.Conn, log *redisCommandLog, handler func
 		if handler != nil {
 			response = handler(args)
 		}
+		// An empty reply simulates a peer disconnect before the RESP response.
+		if response == "" {
+			return
+		}
 		if _, errWrite := io.WriteString(conn, response); errWrite != nil {
 			return
 		}

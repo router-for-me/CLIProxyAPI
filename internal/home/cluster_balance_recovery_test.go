@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -17,17 +18,24 @@ import (
 
 func TestClusterBalanceTargetPreflightFailureRecovery(t *testing.T) {
 	for _, report := range []struct {
-		name  string
-		reply string
+		name      string
+		reply     string
+		targetEOF bool
 	}{
 		{name: "acknowledged", reply: "$11\r\n{\"ok\":true}\r\n"},
 		{name: "RPC failure", reply: "-TEST_REPORT_FAILURE\r\n"},
 		{name: "malformed", reply: "$1\r\n{\r\n"},
 		{name: "rejected", reply: "$12\r\n{\"ok\":false}\r\n"},
+		{name: "target EOF and report error", reply: "-ERR database busy\r\n", targetEOF: true},
+		{name: "target EOF and rejected report", reply: "$12\r\n{\"ok\":false}\r\n", targetEOF: true},
+		{name: "target and source EOF", targetEOF: true},
 	} {
 		t.Run(report.name, func(t *testing.T) {
 			target, _ := newRedisCommandTestClient(t, func(args []string) string {
 				if strings.EqualFold(args[0], "PING") {
+					if report.targetEOF {
+						return ""
+					}
 					return "-TEST_TARGET_UNAVAILABLE\r\n"
 				}
 				return balanceTestRedisReply(args)
@@ -62,6 +70,10 @@ func TestClusterBalanceTargetPreflightFailureRecovery(t *testing.T) {
 			enableBalanceTestClient(client)
 			client.testOperationTimeout = time.Second
 			client.balance.registered = false
+			client.clusterNodes = []clusterNode{
+				{IP: target.homeCfg.Host, Port: target.homeCfg.Port},
+				{IP: "backup", Port: 8327, ClientCount: 1},
+			}
 			origin, _ := client.addr()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -94,6 +106,13 @@ func TestClusterBalanceTargetPreflightFailureRecovery(t *testing.T) {
 			if !reflect.DeepEqual(result, []string{"CLUSTER", "BALANCE", "RESULT", "failed-plan", "failed"}) {
 				t.Fatalf("failure report = %#v", result)
 			}
+			if report.reply == "" {
+				address, _ := client.addr()
+				if !client.FastFailover() || address != "backup:8327" || client.balance.result != "failed" {
+					t.Fatalf("lost both peers: next=%s fast=%t result=%q", address, client.FastFailover(), client.balance.result)
+				}
+				return
+			}
 			if address, _ := client.addr(); address != origin || client.balance.moving {
 				t.Fatal("failed preflight switched away from the source")
 			}
@@ -109,8 +128,17 @@ func TestClusterBalanceTargetPreflightFailureRecovery(t *testing.T) {
 				}
 				return
 			}
+			if continued {
+				t.Fatal("continued after an unacknowledged failure")
+			}
 			var targetError redis.Error
-			if continued || !errors.As(errRun, &targetError) || targetError.Error() != "TEST_TARGET_UNAVAILABLE" {
+			if report.targetEOF {
+				next := client.NewLifetime()
+				t.Cleanup(next.Close)
+				if !errors.Is(errRun, io.EOF) || client.FastFailover() || recoveryState(next.recoveryState.Load()) != recoveryStateSwitchingTakeover {
+					t.Fatalf("target EOF did not keep the source pinned for a report retry: %v", errRun)
+				}
+			} else if !errors.As(errRun, &targetError) || targetError.Error() != "TEST_TARGET_UNAVAILABLE" {
 				t.Fatalf("unacknowledged failure was swallowed: continued=%v error=%v", continued, errRun)
 			}
 			if client.balance.result != "failed" || client.balance.request.ID != "failed-plan" {

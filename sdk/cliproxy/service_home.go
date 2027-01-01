@@ -569,13 +569,16 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 		endedAt := time.Now()
 		plannedRebalance := errors.Is(errRun, home.ErrRebalanceRequested)
 		settleBound := time.Duration(cancelBound.Load())
+		settlePending := func() error {
+			client.FenceDispatch()
+			settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(parentCtx), settleBound)
+			defer cancelSettle()
+			return registry.WaitPending(settleCtx)
+		}
 		var errPending error
 		if plannedRebalance {
 			// Settle issued dispatches before deciding between target takeover and source drain/flush.
-			client.FenceDispatch()
-			settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(parentCtx), settleBound)
-			errPending = registry.WaitPending(settleCtx)
-			cancelSettle()
+			errPending = settlePending()
 		}
 		lifetimeCancel()
 		<-workerDone
@@ -588,11 +591,16 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 		if retry {
 			releaseCancel()
 			<-releaseDone
-			client.Close()
 			if !plannedRebalance {
-				settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(parentCtx), settleBound)
-				errPending = registry.WaitPending(settleCtx)
-				cancelSettle()
+				// Losing the subscription does not imply that an issued dispatch
+				// lost its reply on the independent command connection.
+				errPending = settlePending()
+			}
+			client.Close()
+			if errPending != nil && !plannedRebalance {
+				// Close interrupts stuck commands. Let their owners distinguish a
+				// failed probe from an RPOP with an unknown outcome before draining.
+				errPending = settlePending()
 			}
 			if errPending != nil {
 				log.WithError(errPending).Error("failed to settle pending Home dispatches before subscriber replacement")
