@@ -1947,6 +1947,8 @@ func applyClaudeHeadersWithDeviceProfile(
 			"X-Claude-Code-Prev-Tool-Durations",
 			"X-Claude-Code-Compaction",
 			"X-Claude-Code-Context-Compacted",
+			"Anthropic-Dispatch-Id",
+			"Anthropic-Usage-Limit",
 		} {
 			if val := helps.HeaderValueCaseInsensitive(incomingHeaders, hdr); val != "" {
 				r.Header.Set(hdr, val)
