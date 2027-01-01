@@ -455,6 +455,8 @@ client:
     # normalizes encrypted agent_message content for Codex, and converts agent_message input
     # into standard user messages for non-Codex upstream protocols.
     # Default false. Applies to both OAuth and API-key credentials across providers.
+    # This request adapter does not select the advertised subagent protocol.
+    # Conversation models use V1 until newer protocols are verified end-to-end.
     # Legacy provider paths migrate here; this path wins conflicts, including explicit false.
     optimize-multi-agent-v2: false
     # Additional client User-Agent identifiers (case-insensitive product prefixes, e.g. "orca_desktop"

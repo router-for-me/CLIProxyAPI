@@ -170,7 +170,7 @@ func TestCodexClientModelsResponse_DisplayName(t *testing.T) {
 	}
 }
 
-func TestCodexClientModelsResponse_RewritesTemplateMultiAgentVersionWhenEnabled(t *testing.T) {
+func TestCodexClientModelsResponse_OptimizationDoesNotCertifyMultiAgentV2(t *testing.T) {
 	modelIDs := []string{"gpt-5.6-luna", "gpt-5.5"}
 	resp := BuildResponse([]map[string]any{{"id": modelIDs[0]}, {"id": modelIDs[1]}}, nil, true)
 	models, ok := resp["models"].([]map[string]any)
@@ -179,8 +179,8 @@ func TestCodexClientModelsResponse_RewritesTemplateMultiAgentVersionWhenEnabled(
 	}
 
 	for _, model := range models {
-		if got := stringModelValue(model, "multi_agent_version"); got != "v2" {
-			t.Errorf("%s multi_agent_version = %q, want v2", stringModelValue(model, "slug"), got)
+		if got := stringModelValue(model, "multi_agent_version"); got != "v1" {
+			t.Errorf("%s multi_agent_version = %q, want v1", stringModelValue(model, "slug"), got)
 		}
 	}
 }
@@ -524,21 +524,6 @@ func TestLoadCodexClientModelTemplatesRefreshesOnRevision(t *testing.T) {
 	}
 	if got := stringModelValue(defaultTemplate, "display_name"); got != "Fallback First" {
 		t.Fatalf("fallback default display_name = %q, want Fallback First", got)
-	}
-}
-
-func TestApplyCodexClientModelMetadataPreservesMultiAgentVersionWhenDisabled(t *testing.T) {
-	entry := map[string]any{"multi_agent_version": "v1"}
-	model := map[string]any{"id": "custom-model"}
-
-	applyCodexClientModelMetadata(entry, "custom-model", model, false, "")
-	if got := entry["multi_agent_version"]; got != "v1" {
-		t.Fatalf("disabled multi_agent_version = %#v, want preserved v1", got)
-	}
-
-	applyCodexClientModelMetadata(entry, "custom-model", model, true, "")
-	if got := entry["multi_agent_version"]; got != "v2" {
-		t.Fatalf("enabled multi_agent_version = %#v, want v2", got)
 	}
 }
 

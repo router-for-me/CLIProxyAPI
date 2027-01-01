@@ -164,9 +164,6 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
 			sanitizeCodexClientReasoningMetadata(entry, clientVersion)
 			applyCodexClientVisibilityOverride(entry, id)
-			if optimizeMultiAgentV2 {
-				entry["multi_agent_version"] = "v2"
-			}
 			applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
 			templateFreeform := entry["apply_patch_tool_type"] == "freeform"
 			applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
@@ -189,12 +186,27 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 	}
 
 	applyCodexClientNonTemplatePriorities(result, templates)
+	for _, entry := range result {
+		applyCodexClientMultiAgentPolicy(entry, stringModelValue(entry, "slug"))
+	}
 
 	sort.SliceStable(result, func(i, j int) bool {
 		return codexClientModelPriority(result[i]) < codexClientModelPriority(result[j])
 	})
 
 	return result
+}
+
+// Subagent protocols are end-to-end capabilities, not model-template properties.
+// Neither a remote template nor the request-optimization flag proves delivery of
+// V2/V3 initial tasks through every route. Keep the verified V1 tool contract
+// until a route-aware compatibility check can establish a newer protocol.
+func applyCodexClientMultiAgentPolicy(entry map[string]any, id string) {
+	if !codexClientEntrySupportsConversationTools(entry, id) {
+		delete(entry, "multi_agent_version")
+		return
+	}
+	entry["multi_agent_version"] = "v1"
 }
 
 func maxCodexClientTemplatePriority(templates map[string]map[string]any) int {
@@ -799,9 +811,6 @@ func applyCodexClientModelMetadataWithProviders(entry map[string]any, id string,
 	entry["minimal_client_version"] = codexClientFallbackMinimalClientVersion
 	entry["supported_in_api"] = true
 	entry["prefer_websockets"] = false
-	if optimizeMultiAgentV2 {
-		entry["multi_agent_version"] = "v2"
-	}
 	entry["service_tiers"] = []any{}
 	nullCodexClientRequiredOptions(entry)
 
