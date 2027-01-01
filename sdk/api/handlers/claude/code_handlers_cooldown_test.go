@@ -24,23 +24,30 @@ func TestClaudeCooldownMessageMatchesRetryAfter(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tt := range []struct {
 		name       string
+		noProvider bool
 		duration   time.Duration
 		header     string
 		retryAfter string
 	}{
+		{name: "mixed providers", noProvider: true, duration: 8250 * time.Second, header: "8250", retryAfter: "2h17m30s"},
+		{name: "mixed providers short delay", noProvider: true, duration: 90 * time.Second, header: "90", retryAfter: "1m30s"},
 		{name: "reported delay", duration: 8250 * time.Second, header: "8250", retryAfter: "2h17m30s"},
 		{name: "backoff delay", duration: 1024 * time.Second, header: "1024", retryAfter: "17m4s"},
 		{name: "round up fractional second", duration: 60*time.Second + 100*time.Millisecond, header: "61", retryAfter: "1m1s"},
 		{name: "largest duration", duration: time.Duration(1<<63 - 1), header: "9223372037", retryAfter: "9223372037s"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			provider, via := "claude", " via provider claude"
+			if tt.noProvider {
+				provider, via = "", ""
+			}
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 			handler := NewClaudeCodeAPIHandler(&handlers.BaseAPIHandler{})
 			handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
 				StatusCode: http.StatusTooManyRequests,
-				Error:      coreauth.NewModelCooldownError("claude-sonnet-4-5-20250929", "claude", tt.duration),
+				Error:      coreauth.NewModelCooldownError("claude-sonnet-4-5-20250929", provider, tt.duration),
 			})
 
 			if recorder.Code != http.StatusTooManyRequests {
@@ -53,8 +60,8 @@ func TestClaudeCooldownMessageMatchesRetryAfter(t *testing.T) {
 				t.Fatalf("error.type = %q, want rate_limit_error", got)
 			}
 			message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
-			if !strings.Contains(message, "cooling down") || !strings.Contains(message, "(retry after "+tt.retryAfter+")") {
-				t.Fatalf("error.message = %q, want cooldown message with (retry after %s)", message, tt.retryAfter)
+			if want := "All credentials for model claude-sonnet-4-5-20250929 are cooling down" + via + " (retry after " + tt.retryAfter + ")"; message != want {
+				t.Fatalf("error.message = %q, want %q", message, want)
 			}
 			if strings.Contains(message, "reset after") {
 				t.Fatalf("error.message = %q, must not label proxy cooldown as reset after", message)
@@ -89,8 +96,8 @@ func TestClaudeCooldownMessageInCommittedStream(t *testing.T) {
 	}
 	_, event, _ := strings.Cut(body, "event: error\ndata: ")
 	message := ojson.Get(strings.TrimSpace(event), "error.message").String()
-	if !strings.Contains(message, "cooling down") || !strings.Contains(message, "(retry after 2h17m30s)") {
-		t.Fatalf("SSE error.message = %q, want cooldown message with (retry after 2h17m30s)", message)
+	if want := "All credentials for model claude-sonnet-4-5-20250929 are cooling down via provider claude (retry after 2h17m30s)"; message != want {
+		t.Fatalf("SSE error.message = %q, want %q", message, want)
 	}
 	if strings.Contains(message, "reset after") {
 		t.Fatalf("SSE error.message = %q, must not label proxy cooldown as reset after", message)
@@ -181,57 +188,73 @@ func TestClaudeCooldownDirectResponseIsUnchanged(t *testing.T) {
 
 func TestClaudeCooldownMessagesRoute(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	chunks := make(chan coreexecutor.StreamChunk)
-	close(chunks)
-	executor := &preFTKeepAliveClaudeExecutor{chunks: chunks}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	const model = "issue-7285-cooldown-model"
-	const authID = "issue-7285-cooldown-auth"
-	next := time.Now().Add(8250 * time.Second)
-	auth := &coreauth.Auth{
-		ID:             authID,
-		Provider:       executor.Identifier(),
-		Status:         coreauth.StatusActive,
-		Unavailable:    true,
-		NextRetryAfter: next,
-		Quota:          coreauth.QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: next},
-		LastError:      &coreauth.Error{Code: "rate_limit_error", Message: "upstream quota exceeded", HTTPStatus: http.StatusTooManyRequests},
-	}
-	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
-		t.Fatalf("register auth: %v", errRegister)
-	}
-	registry.GetGlobalRegistry().RegisterClient(authID, executor.Identifier(), []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() {
-		registry.GetGlobalRegistry().UnregisterClient(authID)
-	})
-	handler := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
-	router := gin.New()
-	router.POST("/v1/messages", handler.ClaudeMessages)
+	for _, tt := range []struct {
+		name  string
+		mixed bool
+		wait  time.Duration
+		via   string
+	}{
+		{name: "long", wait: 8250 * time.Second, via: " via provider pre-ft-keepalive-claude-executor"},
+		{name: "short", wait: 90 * time.Second, via: " via provider pre-ft-keepalive-claude-executor"},
+		{name: "mixed_long", mixed: true, wait: 8250 * time.Second},
+		{name: "mixed_short", mixed: true, wait: 90 * time.Second},
+	} {
+		chunks := make(chan coreexecutor.StreamChunk)
+		close(chunks)
+		executor := preFTKeepAliveClaudeExecutor{chunks: chunks}
+		executors := []coreauth.ProviderExecutor{&executor}
+		if tt.mixed {
+			executors = append(executors, &cooldownClaudeTestExecutor{preFTKeepAliveClaudeExecutor: executor})
+		}
+		manager := coreauth.NewManager(nil, nil, nil)
+		model := "issue-7285-cooldown-model-" + tt.name
+		next := time.Now().Add(tt.wait)
+		for _, exec := range executors {
+			manager.RegisterExecutor(exec)
+			authID := "issue-7285-cooldown-auth-" + tt.name + "-" + exec.Identifier()
+			auth := &coreauth.Auth{
+				ID:             authID,
+				Provider:       exec.Identifier(),
+				Status:         coreauth.StatusActive,
+				Unavailable:    true,
+				NextRetryAfter: next,
+				Quota:          coreauth.QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: next},
+				LastError:      &coreauth.Error{Code: "rate_limit_error", Message: "upstream quota exceeded", HTTPStatus: http.StatusTooManyRequests},
+			}
+			if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+				t.Fatalf("register auth: %v", errRegister)
+			}
+			registry.GetGlobalRegistry().RegisterClient(authID, exec.Identifier(), []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() {
+				registry.GetGlobalRegistry().UnregisterClient(authID)
+			})
+		}
+		handler := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+		router := gin.New()
+		router.POST("/v1/messages", handler.ClaudeMessages)
 
-	for _, streaming := range []bool{false, true} {
-		t.Run(strconv.FormatBool(streaming), func(t *testing.T) {
-			requestBody := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":` + strconv.FormatBool(streaming) + `}`
-			request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(requestBody))
-			request.Header.Set("Content-Type", "application/json")
-			recorder := httptest.NewRecorder()
-			router.ServeHTTP(recorder, request)
+		for _, streaming := range []bool{false, true} {
+			t.Run(tt.name+"_stream_"+strconv.FormatBool(streaming), func(t *testing.T) {
+				requestBody := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":` + strconv.FormatBool(streaming) + `}`
+				request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(requestBody))
+				request.Header.Set("Content-Type", "application/json")
+				recorder := httptest.NewRecorder()
+				router.ServeHTTP(recorder, request)
 
-			if recorder.Code != http.StatusTooManyRequests {
-				t.Fatalf("status = %d, want 429; body=%s", recorder.Code, recorder.Body.String())
-			}
-			seconds, errSeconds := strconv.ParseInt(recorder.Header().Get("Retry-After"), 10, 64)
-			if errSeconds != nil || seconds <= 0 {
-				t.Fatalf("Retry-After = %q, want positive seconds", recorder.Header().Get("Retry-After"))
-			}
-			message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
-			if !strings.Contains(message, "upstream quota exceeded") || !strings.Contains(message, "(retry after "+(time.Duration(seconds)*time.Second).String()+")") {
-				t.Fatalf("error.message = %q, want upstream cause and retry hint matching Retry-After %d", message, seconds)
-			}
-			if strings.Contains(message, "reset after") {
-				t.Fatalf("error.message = %q, must not label proxy cooldown as reset after", message)
-			}
-		})
+				if recorder.Code != http.StatusTooManyRequests {
+					t.Fatalf("status = %d, want 429; body=%s", recorder.Code, recorder.Body.String())
+				}
+				seconds, errSeconds := strconv.ParseInt(recorder.Header().Get("Retry-After"), 10, 64)
+				if errSeconds != nil || seconds <= 0 {
+					t.Fatalf("Retry-After = %q, want positive seconds", recorder.Header().Get("Retry-After"))
+				}
+				message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
+				want := "All credentials for model " + model + " are cooling down" + tt.via + " (last error: rate_limit_error: upstream quota exceeded) (retry after " + (time.Duration(seconds) * time.Second).String() + ")"
+				if message != want {
+					t.Fatalf("error.message = %q, want %q", message, want)
+				}
+			})
+		}
 	}
 }
 

@@ -552,6 +552,47 @@ func TestSelectorPick_AllCooldownReturnsModelCooldownError(t *testing.T) {
 	})
 }
 
+func TestModelCooldownErrorMessageIncludesRemainingWait(t *testing.T) {
+	t.Parallel()
+
+	usageLimit := errors.New(`{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`)
+	for _, tc := range []struct {
+		name     string
+		provider string
+		resetIn  time.Duration
+		cause    error
+		want     string
+	}{
+		{
+			name:    "long wait with upstream error",
+			resetIn: 4*time.Hour + 18*time.Minute,
+			cause:   usageLimit,
+			want:    `{"error":{"code":"model_cooldown","last_upstream_error":"usage_limit_reached: The usage limit has been reached","message":"All credentials for model test-model are cooling down (4h18m0s remaining; last error: usage_limit_reached: The usage limit has been reached). If the upstream limit was lifted early, clear this cooldown under Auth Files in the Management Center.","model":"test-model","reset_seconds":15480,"reset_time":"4h18m0s"}}`,
+		},
+		{
+			name:     "short wait without upstream error",
+			provider: "gemini",
+			resetIn:  90 * time.Second,
+			want:     `{"error":{"code":"model_cooldown","message":"All credentials for model test-model are cooling down via provider gemini (1m30s remaining)","model":"test-model","provider":"gemini","reset_seconds":90,"reset_time":"1m30s"}}`,
+		},
+		{
+			name:  "no wait keeps upstream error only",
+			cause: usageLimit,
+			want:  `{"error":{"code":"model_cooldown","last_upstream_error":"usage_limit_reached: The usage limit has been reached","message":"All credentials for model test-model are cooling down (last error: usage_limit_reached: The usage limit has been reached)","model":"test-model","reset_seconds":0,"reset_time":"0s"}}`,
+		},
+		{
+			name: "no wait and no upstream error",
+			want: `{"error":{"code":"model_cooldown","message":"All credentials for model test-model are cooling down","model":"test-model","reset_seconds":0,"reset_time":"0s"}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := newModelCooldownErrorWithCause("test-model", tc.provider, tc.resetIn, tc.cause).Error(); got != tc.want {
+				t.Fatalf("Error() = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestIsAuthBlockedForModel_UnavailableWithoutNextRetryIsBlocked(t *testing.T) {
 	t.Parallel()
 
