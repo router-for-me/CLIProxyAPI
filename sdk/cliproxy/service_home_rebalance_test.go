@@ -32,6 +32,7 @@ type rebalanceAdmissionHome struct {
 	reply          chan struct{}
 	stop           chan struct{}
 	subscribed     chan []string
+	takeoverReply  <-chan string
 	configUpdates  chan string
 	pluginTasks    atomic.Bool
 	blockNextProbe atomic.Bool
@@ -155,6 +156,22 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 			reply = ":1\r\n"
 		case "SUBSCRIBE":
 			s.subscribed <- append([]string(nil), args...)
+			if len(args) >= 5 && args[3] == "takeover" {
+				s.mu.Lock()
+				takeover := s.takeoverReply
+				s.mu.Unlock()
+				if takeover != nil {
+					select {
+					case failure := <-takeover:
+						if failure != "" {
+							_, _ = io.WriteString(conn, failure)
+							return
+						}
+					case <-s.stop:
+						return
+					}
+				}
+			}
 			if _, errWrite := io.WriteString(conn, "*3\r\n$9\r\nsubscribe\r\n$6\r\nconfig\r\n:1\r\n"); errWrite != nil {
 				return
 			}
@@ -412,6 +429,76 @@ func TestServiceFailoverSettlesIssuedDispatch(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type rebalanceWaitContext struct {
+	context.Context
+	onWait func()
+}
+
+func (c rebalanceWaitContext) Done() <-chan struct{} {
+	c.onWait()
+	return c.Context.Done()
+}
+
+func TestServicePlannedRebalanceKeepsAdmissionDuringRollback(t *testing.T) {
+	source := newRebalanceAdmissionHome(t, false)
+	target := newRebalanceAdmissionHome(t, false)
+	fail := make(chan string, 1)
+	fail <- "-ERR statement timeout\r\n"
+	target.mu.Lock()
+	target.takeoverReply = fail
+	target.mu.Unlock()
+	ack := make(chan string)
+	allowRollback := sync.OnceFunc(func() { close(ack) })
+	defer allowRollback()
+	source.mu.Lock()
+	source.target = target.listener.Addr().String()
+	source.takeoverReply = ack
+	source.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	forwarder := &rebalanceAdmissionForwarder{bound: make(chan *home.Client, 4), detached: make(chan *home.Client, 4)}
+	service := newRegistryTestService(t, source.listener)
+	service.cfg.Home.DisableClusterDiscovery = false
+	service.homeLogForwarder = forwarder
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(service.cfg)
+	t.Cleanup(manager.StopAutoRefresh)
+	service.coreManager = manager
+	service.runCancel = cancel
+	service.startHomeSubscriber(ctx)
+	t.Cleanup(func() {
+		cancel()
+		awaitRebalanceEvent(t, service.homeSupervisor.done)
+		home.ClearCurrent()
+	})
+	first := awaitRebalanceEvent(t, forwarder.bound)
+	awaitRebalanceEvent(t, source.subscribed)
+	registry := manager.HomeExecutionRegistry()
+	close(source.migrate)
+	awaitRebalanceEvent(t, target.subscribed)
+	subscription := awaitRebalanceEvent(t, source.subscribed)
+	source.mu.Lock()
+	source.target = ""
+	source.mu.Unlock()
+	if len(subscription) < 5 || subscription[3] != "takeover" || subscription[4] != first.MembershipInstanceID() {
+		t.Fatalf("source did not require the same membership: %v", subscription)
+	}
+
+	// Release the source ACK only after a request already beyond the ordinary
+	// outage budget enters the wait. No timer or scheduling race is needed.
+	request := rebalanceWaitContext{
+		Context: home.WithReconnectStart(ctx, time.Now().Add(-700*time.Millisecond)),
+		onWait:  allowRollback,
+	}
+	if !manager.WaitForHomeDispatch(request) {
+		t.Fatal("an in-progress safe rollback lost the planned admission budget")
+	}
+	recovered := awaitRebalanceEvent(t, forwarder.bound)
+	if first == recovered || first.DispatchReady() || !recovered.DispatchReady() || manager.HomeExecutionRegistry() != registry {
+		t.Fatal("rollback did not publish a fresh source lifetime with the existing registry")
 	}
 }
 

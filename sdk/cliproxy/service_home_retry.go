@@ -19,6 +19,7 @@ const (
 // Short-lived successful subscriptions and Home switches must not reset failures.
 type homeSubscriberRetryBackoff struct {
 	delay        time.Duration
+	startupUntil time.Time
 	cleanupUntil time.Time
 }
 
@@ -26,6 +27,7 @@ func (b *homeSubscriberRetryBackoff) afterLifetime(client *home.Client, err erro
 	var healthyFor time.Duration
 	if publishedAt != nil {
 		healthyFor = endedAt.Sub(*publishedAt)
+		b.startupUntil = time.Time{}
 		b.cleanupUntil = time.Time{}
 	}
 	if client.AmbiguousDispatch() {
@@ -37,6 +39,10 @@ func (b *homeSubscriberRetryBackoff) afterLifetime(client *home.Client, err erro
 		initial = 0
 	case !mustDrain && client.FastFailover():
 		initial = homeSubscriberFailoverInitial
+	case endedAt.Before(b.startupUntil) && home.IsMembershipConflictError(err):
+		// A restart can read configuration while its old membership is still
+		// quiescing. Poll briefly without claiming or taking over that lifetime.
+		maximum = 2 * time.Second
 	case endedAt.Before(b.cleanupUntil) && home.IsMembershipConflictError(err):
 		// After a drain, poll for safe release at Home's cleanup cadence.
 		// A persistent duplicate certificate still gets the ordinary backoff.

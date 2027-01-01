@@ -176,3 +176,25 @@ func TestHomeSubscriberRetryWhileWaitingForMembershipCleanup(t *testing.T) {
 		t.Fatalf("ordinary backoff did not resume: %s", delay)
 	}
 }
+
+func TestHomeStartupMembershipConflictBackoffExpires(t *testing.T) {
+	start := time.Now()
+	client := home.New(config.HomeConfig{})
+	conflict := errors.New("ERR CPA certificate is already owned by an active membership")
+	for _, published := range []bool{false, true} {
+		b := homeSubscriberRetryBackoff{startupUntil: start.Add(30 * time.Second)}
+		for _, maxDelay := range []time.Duration{time.Second, 2 * time.Second, 2 * time.Second, 2 * time.Second} {
+			if delay := b.afterLifetime(client, conflict, false, nil, start, 0); delay != maxDelay/2 {
+				t.Fatalf("initial conflict delay = %s, want %s", delay, maxDelay/2)
+			}
+		}
+		end := b.startupUntil
+		var publishedAt *time.Time
+		if published {
+			publishedAt, end = &start, start.Add(time.Second)
+		}
+		if delay := b.afterLifetime(client, conflict, false, publishedAt, end, 0); delay != 2*time.Second {
+			t.Fatalf("startup policy survived publication or expiry: delay=%s", delay)
+		}
+	}
+}

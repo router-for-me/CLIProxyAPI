@@ -208,6 +208,8 @@ type Client struct {
 	managed     bool
 	// releaseReady belongs to this acknowledged membership and is never copied to a replacement.
 	releaseReady bool
+	// A live config push cannot change the revision negotiated at SUBSCRIBE.
+	membershipRevision int64
 
 	schedulerProtocol atomic.Int64
 	clientHeartbeat   atomic.Bool
@@ -233,6 +235,7 @@ type Client struct {
 	failedHomes          map[string]bool
 	fastFailover         bool
 	reconnectSource      clusterNode
+	rollbackSelected     bool // Only the failed target gets one immediate return to its source.
 	balance              clusterBalanceState
 	latency              *clusterLatencyHistory
 }
@@ -272,6 +275,7 @@ func (c *Client) newLifetimeLocked() *Client {
 		latency:              c.latency,
 	}
 	next.balance.registered = false
+	next.balance.reporting = nil
 	next.balance.unsupported = false
 	next.balance.latencySupported = false
 	next.recoveryState.Store(c.recoveryState.Load())
@@ -1029,7 +1033,7 @@ func (c *Client) failoverAfterReconnectFailure(err error) (bool, string) {
 	}
 	var preflight *rebalancePreflightError
 	if errors.As(err, &preflight) {
-		// Only RESULT used the source connection. PING probed a different Home.
+		// Only RESULT used the source connection. Preflight used a different Home.
 		err = preflight.report
 	}
 	var opErr *net.OpError
@@ -1119,8 +1123,12 @@ func (c *Client) switchToNextNodeLocked(transport bool) (bool, string) {
 }
 
 func (c *Client) GetConfig(ctx context.Context) ([]byte, error) {
-	if errRefresh := c.refreshBestClusterNode(ctx); errors.Is(errRefresh, errClusterDiscoveryTransport) {
-		return nil, errRefresh
+	// The claimed target was pinned and discovered during preflight. Read its
+	// config again after settling dispatches so no stale snapshot is applied.
+	if !c.RebalancePending() {
+		if errRefresh := c.refreshBestClusterNode(ctx); errors.Is(errRefresh, errClusterDiscoveryTransport) {
+			return nil, errRefresh
+		}
 	}
 	cmd, errClient := c.commandClient()
 	if errClient != nil {
@@ -2285,6 +2293,7 @@ func (c *Client) activateSubscriptionLocked(sub *redis.Client) error {
 		return ErrDispatchFenced
 	}
 	c.releaseReady = true
+	c.membershipRevision = c.lifecycle.LifecycleConfigRevision
 	c.recoveryState.Store(uint32(recoveryStateStable))
 	c.heartbeatOK.Store(true)
 	return nil
@@ -2323,6 +2332,12 @@ func (c *Client) handleSubscriptionPayload(ctx context.Context, channel string, 
 	case redisChannelCluster:
 		if errUpdate := c.updateClusterNodesFromPayload([]byte(payload)); errUpdate != nil {
 			return errUpdate
+		}
+		c.mu.Lock()
+		reporting := c.balance.reporting
+		c.mu.Unlock()
+		if reporting != nil {
+			return nil
 		}
 		return c.syncClusterBalance(ctx)
 	case redisChannelRebalance:
@@ -2569,7 +2584,7 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 			failReceive(errLatency)
 		}
 	})
-	if errFinish := c.finishClusterRebalance(receiveCtx); errFinish != nil || receiveCtx.Err() != nil {
+	if errFinish := c.finishClusterRebalance(receiveCtx, &workers); errFinish != nil || receiveCtx.Err() != nil {
 		if ctx.Err() == nil {
 			// A probe alone does not make this endpoint a working fallback.
 			// Keep the retry target pinned across the next discovery snapshot.
@@ -2580,7 +2595,7 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		}
 		return endReceiveFailure(errFinish)
 	}
-	// Clear the failed peers only after ENABLE and any pending RESULT succeed.
+	// The planned target can serve while the planner records the move.
 	c.mu.Lock()
 	c.reconnectFailures = 0
 	c.failedHomes = nil

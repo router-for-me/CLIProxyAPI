@@ -164,6 +164,41 @@ func TestClusterBalanceTargetPreflightFailureRecovery(t *testing.T) {
 	}
 }
 
+func TestRebalancePreflightRejectsIncompatibleConfigBeforeCutover(t *testing.T) {
+	for _, payload := range []string{"{}", "invalid: [", "credential-concurrency:\n  lifecycle-config-revision: 2\n"} {
+		t.Run(payload, func(t *testing.T) {
+			target, sent := newRedisCommandTestClient(t, func(args []string) string {
+				if strings.EqualFold(args[0], "GET") {
+					return fmt.Sprintf("$%d\r\n%s\r\n", len(payload), payload)
+				}
+				return balanceTestRedisReply(args)
+			})
+			source, commands := newRedisCommandTestClient(t, func(args []string) string {
+				if strings.EqualFold(args[0], "CLUSTER") {
+					return "$11\r\n{\"ok\":true}\r\n"
+				}
+				return balanceTestRedisReply(args)
+			})
+			enableBalanceTestClient(source)
+			source.membershipRevision = 1
+			source.testOperationTimeout = time.Second
+			instruction, errMarshal := json.Marshal(rebalanceInstruction{
+				ID: "config-preflight", Term: 1, Target: clusterNode{IP: target.homeCfg.Host, Port: target.homeCfg.Port},
+			})
+			if errMarshal != nil {
+				t.Fatal(errMarshal)
+			}
+			if errMove := source.executeClusterRebalance(t.Context(), instruction); errMove != nil {
+				t.Fatal(errMove)
+			}
+			if !source.DispatchReady() || source.RebalancePending() || sent.CountCommandKey("GET", redisKeyConfig) != 1 ||
+				len(findRedisCommand(sent.All(), "SUBSCRIBE")) != 0 || !reflect.DeepEqual(commands.Last(), []string{"CLUSTER", "BALANCE", "RESULT", "config-preflight", "failed"}) {
+				t.Fatalf("unsafe transition: source=%v target=%v", commands.All(), sent.All())
+			}
+		})
+	}
+}
+
 func TestClusterBalanceRollbackRecoveryAcrossLifetimes(t *testing.T) {
 	for _, failure := range []string{"GET", "SUBSCRIBE", "PING"} {
 		for _, sourceRecovers := range []bool{false, true} {
@@ -183,11 +218,16 @@ func TestClusterBalanceRollbackRecoveryAcrossLifetimes(t *testing.T) {
 						return balanceTestRedisReply(args)
 					}
 				})
+				var targetReads atomic.Int32
 				target, _ := newRedisCommandTestClient(t, func(args []string) string {
 					switch strings.ToUpper(args[0]) {
 					case "CLUSTER":
 						return "$22\r\n{\"ok\":true,\"nodes\":[]}\r\n"
 					case "GET":
+						// Preflight succeeds, then the target fails during cutover.
+						if targetReads.Add(1) == 1 {
+							return balanceTestRedisReply(args)
+						}
 						return "-TEST_TARGET_CONFIG_UNAVAILABLE\r\n"
 					default:
 						return balanceTestRedisReply(args)
@@ -241,7 +281,7 @@ func TestClusterBalanceRollbackRecoveryAcrossLifetimes(t *testing.T) {
 				if !errors.As(errTarget, &targetError) || targetError.Error() != "TEST_TARGET_CONFIG_UNAVAILABLE" {
 					t.Fatalf("target failure = %v", errTarget)
 				}
-				if client.homeCfg.Port != source.homeCfg.Port || !client.balance.returning || client.reconnectFailures != 1 {
+				if client.homeCfg.Port != source.homeCfg.Port || !client.balance.returning || !client.RebalanceRollback() || client.reconnectFailures != 1 {
 					t.Fatalf("failed target did not enter rollback: port=%d returning=%v failures=%d", client.homeCfg.Port, client.balance.returning, client.reconnectFailures)
 				}
 
@@ -253,6 +293,9 @@ func TestClusterBalanceRollbackRecoveryAcrossLifetimes(t *testing.T) {
 					client.Close()
 					client = client.NewLifetime()
 					client.SetManagedLifetime(true)
+					if client.RebalanceRollback() {
+						t.Fatal("source inherited an immediate rollback retry")
+					}
 					errRun := client.RunConfigSubscriberLifetime(context.Background(), apply, nil)
 					var sourceError redis.Error
 					if !errors.As(errRun, &sourceError) || sourceError.Error() != "TEST_SOURCE_UNAVAILABLE" {
@@ -277,12 +320,22 @@ func TestClusterBalanceRollbackRecoveryAcrossLifetimes(t *testing.T) {
 				client.Close()
 				client = client.NewLifetime()
 				client.SetManagedLifetime(true)
-				ctx, cancel := context.WithCancel(context.Background())
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				ready := false
 				errRecovered := client.RunConfigSubscriberLifetime(ctx, apply, func() {
 					ready = client.HeartbeatOK() && client.reconnectFailures == 0 &&
 						recoveryState(client.recoveryState.Load()) == recoveryStateStable
+					client.mu.Lock()
+					reporting := client.balance.reporting
+					client.mu.Unlock()
+					if reporting != nil {
+						select {
+						case <-reporting:
+						case <-ctx.Done():
+							t.Error("failed migration was not reported after recovery")
+						}
+					}
 					cancel()
 				})
 				if !ready || !errors.Is(errRecovered, context.Canceled) {

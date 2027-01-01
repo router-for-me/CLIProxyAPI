@@ -16,6 +16,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 )
 
+type plannedHomeDispatcher struct{ *home.Client }
+
+func (plannedHomeDispatcher) RebalancePending() bool { return true }
+
 func TestHomeHeartbeatGateSharesReconnectWaitWithSDK(t *testing.T) {
 	previous := home.Current()
 	t.Cleanup(func() { home.SetCurrent(previous) })
@@ -44,6 +48,7 @@ func TestHomeHeartbeatGateSharesReconnectWaitWithSDK(t *testing.T) {
 			c.Status(http.StatusOK)
 		})
 		router.GET("/v0/management", func(c *gin.Context) { c.Status(http.StatusOK) })
+		router.GET("/healthz", func(c *gin.Context) { c.Status(http.StatusOK) })
 		check := func(req *http.Request, wantStatus int, wantWait time.Duration) {
 			t.Helper()
 			rec := httptest.NewRecorder()
@@ -81,6 +86,16 @@ func TestHomeHeartbeatGateSharesReconnectWaitWithSDK(t *testing.T) {
 		check(httptest.NewRequest(http.MethodPost, path, nil), http.StatusServiceUnavailable, 300*time.Millisecond)
 		time.AfterFunc(120*time.Millisecond, publish)
 		check(httptest.NewRequest(http.MethodPost, path, nil), http.StatusOK, 120*time.Millisecond)
+		for _, req := range []*http.Request{
+			httptest.NewRequest(http.MethodPost, path, nil),
+			httptest.NewRequest(http.MethodGet, "/healthz", nil),
+		} {
+			manager.PublishManagedHomeDispatch(t.Context(), plannedHomeDispatcher{client}, registry, 1)
+			detach()
+			check(httptest.NewRequest(req.Method, req.URL.Path, nil), http.StatusServiceUnavailable, 2*time.Second)
+			time.AfterFunc(609*time.Millisecond, publish)
+			check(req, http.StatusOK, 609*time.Millisecond)
+		}
 		detach()
 		time.AfterFunc(200*time.Millisecond, publish)
 		req := httptest.NewRequest(http.MethodPost, path, nil)

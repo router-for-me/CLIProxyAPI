@@ -26,6 +26,10 @@ type homeSubscriberSupervisor struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
+	// Written between lifetimes, read by just the current config worker.
+	recoveryStarted time.Time
+	recoveryPlan    string
+
 	publisherMu   sync.Mutex
 	publisherDone <-chan struct{}
 	publishedAt   atomic.Pointer[time.Time]
@@ -494,7 +498,7 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 	}()
 
 	nextClient := home.New(homeCfg)
-	var retryBackoff homeSubscriberRetryBackoff
+	retryBackoff := homeSubscriberRetryBackoff{startupUntil: time.Now().Add(30 * time.Second)}
 	registry := executionregistry.New()
 	cancelBound := atomic.Int64{}
 	cancelBound.Store(int64(internalconfig.CredentialConcurrencyConfig{}.WithDefaults().CPACancelBound))
@@ -581,6 +585,13 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 			<-publisherDone
 		}
 
+		if published.Load() && homeCtx.Err() == nil {
+			supervisor.recoveryStarted = endedAt
+			supervisor.recoveryPlan = ""
+			if plannedRebalance {
+				supervisor.recoveryPlan = client.RebalancePlanID()
+			}
+		}
 		s.detachHomeSubscriberLifetime(client, registry)
 		retry := errRun != nil && homeCtx.Err() == nil
 		if retry {
@@ -607,6 +618,12 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 				client.EnableLegacyMembership()
 			}
 			mustDrain := client.AmbiguousDispatch() || home.IsMembershipTakeoverUnavailableError(errRun) || legacyProtocol || client.LegacyMembership()
+			// Keep the original admission budget for one safe return to the
+			// source. A failed return or a lost ownership claim ends the plan.
+			rollback := !mustDrain && !home.IsMembershipConflictError(errRun) && client.RebalanceRollback()
+			if s.coreManager != nil && (mustDrain || (!plannedRebalance && !rollback)) {
+				s.coreManager.AbortHomeRebalance(homeCtx, generation)
+			}
 			if mustDrain {
 				registry.SetReleaseSink(nil)
 				drainCtx, cancelDrain := context.WithTimeout(context.WithoutCancel(parentCtx), settleBound)
@@ -623,11 +640,16 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 				registry.SetReleaseSink(releaseFlusher.MarkDirty)
 			}
 			publishedAt := supervisor.publishedAt.Load()
-			retryDelay := retryBackoff.afterLifetime(client, errRun, mustDrain, publishedAt, endedAt, rand.Float64())
-			if plannedRebalance {
-				log.Info("home config subscription reconnecting for load balance")
+			var retryDelay time.Duration
+			if rollback {
+				log.Warnf("Home rebalance target unavailable, returning to source: plan=%q error=%v", supervisor.recoveryPlan, errRun)
 			} else {
-				log.Warnf("home config subscription lifetime ended; retrying in %s: %v", retryDelay, errRun)
+				retryDelay = retryBackoff.afterLifetime(client, errRun, mustDrain, publishedAt, endedAt, rand.Float64())
+				if plannedRebalance {
+					log.Info("home config subscription reconnecting for load balance")
+				} else {
+					log.Warnf("home config subscription lifetime ended; retrying in %s: %v", retryDelay, errRun)
+				}
 			}
 			// Only the first fast retry after a stable period may stay on the
 			// source. A short-lived recovery keeps the backoff above that tier.
@@ -770,6 +792,9 @@ func (s *Service) runHomeConfigWorkerWithSupervisor(lifetimeCtx, homeCtx context
 			return
 		}
 		if publish != nil {
+			if supervisor != nil && !supervisor.recoveryStarted.IsZero() {
+				log.Infof("Home dispatch restored: plan=%q elapsed=%s", supervisor.recoveryPlan, supervisor.publishedAt.Load().Sub(supervisor.recoveryStarted))
+			}
 			s.startHomeInFlightPublisher(lifetimeCtx, client, registry, supervisor)
 			s.startHomeUsageForwarder(lifetimeCtx, client)
 		}

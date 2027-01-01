@@ -8,9 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
-	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
@@ -18,8 +16,6 @@ import (
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )
-
-const homePluginStatusReportTimeout = 10 * time.Second
 
 type homePluginStatusWork struct {
 	cfg              *config.Config
@@ -137,22 +133,7 @@ func (s *Service) pushHomePluginStatusWithClient(ctx context.Context, cfg *confi
 	if client == nil {
 		return fmt.Errorf("home client is unavailable")
 	}
-	nodeID := strings.TrimSpace(cfg.Home.NodeID)
-	if nodeID == "" {
-		return fmt.Errorf("home node id is empty")
-	}
-	report.NodeID = nodeID
-	report.UpdatedAt = time.Now().UTC()
-	raw, errMarshal := json.Marshal(report)
-	if errMarshal != nil {
-		return fmt.Errorf("marshal home plugin status: %w", errMarshal)
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	reportCtx, cancel := context.WithTimeout(ctx, homePluginStatusReportTimeout)
-	defer cancel()
-	if errReport := client.RPushPluginStatus(reportCtx, raw); errReport != nil {
+	if errReport := home.ReportPluginStatus(ctx, client, cfg.Home.NodeID, report); errReport != nil {
 		return fmt.Errorf("push home plugin status: %w", errReport)
 	}
 	return nil

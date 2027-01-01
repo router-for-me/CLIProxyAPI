@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,6 +78,71 @@ func TestClusterBalanceRegistrationErrorsDoNotDisableCapability(t *testing.T) {
 	}
 	if client.balance.unsupported || client.balance.registered {
 		t.Fatal("membership failure disabled capability or registered client")
+	}
+}
+
+func TestPlannedRebalanceReportRetriesWithoutBlockingDispatch(t *testing.T) {
+	for _, action := range []string{"ENABLE", "RESULT"} {
+		t.Run(action, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			blocked, release := make(chan struct{}), make(chan struct{})
+			var attempts atomic.Int32
+			client, commands := newRedisCommandTestClient(t, func(args []string) string {
+				switch strings.ToUpper(args[0]) {
+				case "CLUSTER":
+					if args[2] == action && attempts.Add(1) == 1 {
+						close(blocked)
+						select {
+						case <-ctx.Done():
+							return ""
+						case <-release:
+							return "-ERR database busy\r\n"
+						}
+					}
+					return "$11\r\n{\"ok\":true}\r\n"
+				case "RPOP":
+					return "$2\r\n{}\r\n"
+				}
+				return balanceTestRedisReply(args)
+			})
+			enableBalanceTestClient(client)
+			client.testOperationTimeout = time.Second
+			client.balance.registered = false
+			client.balance.request.ID = "slow-plan"
+			client.balance.moving = true
+			var workers sync.WaitGroup
+			defer func() {
+				cancel()
+				workers.Wait()
+			}()
+			if errFinish := client.finishClusterRebalance(ctx, &workers); errFinish != nil {
+				t.Fatal(errFinish)
+			}
+			select {
+			case <-blocked:
+			case <-ctx.Done():
+				t.Fatal("background report did not start")
+			}
+			if errUpdate := client.handleSubscriptionPayload(ctx, redisChannelCluster, `{"ok":true,"nodes":[]}`, nil); errUpdate != nil {
+				t.Fatal(errUpdate)
+			}
+			if attempts.Load() != 1 {
+				t.Fatal("cluster broadcast duplicated an in-progress report")
+			}
+			if _, errDispatch := client.RPopAuth(ctx, "test-model", "", nil, 1); errDispatch != nil {
+				t.Fatalf("report blocked dispatch: %v", errDispatch)
+			}
+			close(release)
+			workers.Wait()
+			if ctx.Err() != nil || !client.DispatchReady() || !client.balance.registered ||
+				client.balance.result != "" || client.balance.request.ID != "" || attempts.Load() != 2 {
+				t.Fatalf("background %s retry did not complete: attempts=%d balance=%+v", action, attempts.Load(), client.balance)
+			}
+			if got := commands.CountCommandKey("CLUSTER", "BALANCE"); got != 3 {
+				t.Fatalf("expected one retry and no duplicate successful stages, got %d calls", got)
+			}
+		})
 	}
 }
 

@@ -304,6 +304,7 @@ type Manager struct {
 	// providerOffsets tracks per-model provider rotation state for multi-provider routing.
 	providerOffsets             map[string]int
 	homeDispatch                atomic.Pointer[homeDispatchState]
+	homeRebalanceWaiters        atomic.Int32
 	homeInFlightPublisherConfig atomic.Pointer[HomeInFlightPublisherConfig]
 
 	// Retry controls request retry behavior.

@@ -51,12 +51,13 @@ type HomeDispatchBundle struct {
 }
 
 // A single snapshot pairs the current bundle with the next publication.
-// The publishing goroutine alone closes nextPublication, after swapping in its successor.
+// Only the goroutine replacing a notification may close it, after the swap.
 type homeDispatchState struct {
 	bundle          *HomeDispatchBundle
 	generation      uint64
 	nextPublication chan struct{}
 	done            <-chan struct{}
+	planned         bool
 }
 
 // PublishHomeDispatch publishes the selectable Home lifetime as one atomic bundle.
@@ -95,9 +96,39 @@ func (m *Manager) ClearHomeDispatchBundle(bundle *HomeDispatchBundle) bool {
 	if state.nextPublication != nil {
 		// Preserve the same notification for requests arriving on either side
 		// of detach, without retaining the old client or registry.
-		detached = &homeDispatchState{generation: state.generation, nextPublication: state.nextPublication, done: state.done}
+		detached = &homeDispatchState{generation: state.generation, nextPublication: state.nextPublication, done: state.done, planned: state.plannedHandoff()}
 	}
 	return m.homeDispatch.CompareAndSwap(state, detached)
+}
+
+// A planned handoff starts before the old dispatcher is detached. Keep only
+// its admission policy while the supervisor is establishing the replacement.
+func (s *homeDispatchState) plannedHandoff() bool {
+	if s.bundle == nil {
+		return s.planned
+	}
+	return s.bundle.plannedHandoff()
+}
+
+func (b *HomeDispatchBundle) plannedHandoff() bool {
+	client, ok := b.client.(interface{ RebalancePending() bool })
+	return ok && client.RebalancePending()
+}
+
+// AbortHomeRebalance restores the normal outage budget on a failed handoff.
+// Wake existing waiters without extending their original request budgets.
+func (m *Manager) AbortHomeRebalance(supervisor context.Context, generation uint64) {
+	if m == nil || supervisor == nil {
+		return
+	}
+	state := m.homeDispatch.Load()
+	if state == nil || !state.planned || state.generation != generation || state.done != supervisor.Done() {
+		return
+	}
+	next := &homeDispatchState{generation: generation, nextPublication: make(chan struct{}), done: state.done}
+	if m.homeDispatch.CompareAndSwap(state, next) {
+		close(state.nextPublication)
+	}
 }
 
 // HomeDispatchBundle returns the active Home lifetime bundle.
@@ -126,7 +157,13 @@ func (s *homeDispatchState) ready() bool {
 	return s.bundle.client.HeartbeatOK()
 }
 
-const homeReconnectWait = 300 * time.Millisecond
+const (
+	homeReconnectWait = 300 * time.Millisecond
+	// An acknowledged plan can spend several database round trips handing
+	// off ownership. Bound both the extra wait and the number of long waiters.
+	homeRebalanceWait      = 2 * time.Second
+	homeRebalanceWaitLimit = 1024
+)
 
 // WaitForHomeDispatch waits only for a previously published supervisor to
 // reconnect. It neither acquires a credential nor registers a pending dispatch.
@@ -158,6 +195,15 @@ func (m *Manager) homeDispatchForRequest(ctx context.Context, wait bool) (*HomeD
 		start = time.Now()
 	}
 	deadline := start.Add(homeReconnectWait)
+	planned := state.plannedHandoff()
+	if planned {
+		if m.homeRebalanceWaiters.Add(1) > homeRebalanceWaitLimit {
+			m.homeRebalanceWaiters.Add(-1)
+			return nil, homeDispatchUnavailable(state)
+		}
+		defer m.homeRebalanceWaiters.Add(-1)
+		deadline = start.Add(homeRebalanceWait)
+	}
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	for time.Now().Before(deadline) {
@@ -181,6 +227,11 @@ func (m *Manager) homeDispatchForRequest(ctx context.Context, wait bool) (*HomeD
 		if state.ready() && time.Now().Before(deadline) {
 			return state.bundle, nil
 		}
+		if planned && !state.plannedHandoff() {
+			planned = false
+			deadline = start.Add(homeReconnectWait)
+			timer.Reset(time.Until(deadline))
+		}
 	}
 	return nil, homeDispatchUnavailable(state)
 }
@@ -191,6 +242,20 @@ func homeDispatchUnavailable(state *homeDispatchState) error {
 		message = "home control center unavailable"
 	}
 	return &Error{Code: "home_unavailable", Message: message, HTTPStatus: http.StatusServiceUnavailable}
+}
+
+func (b *HomeDispatchBundle) beginDispatch(decisions bool) (*executionregistry.PendingDispatch, error) {
+	if decisions {
+		capabilities, ok := b.client.(interface{ SupportsDecisions() bool })
+		if !ok || !capabilities.SupportsDecisions() {
+			return nil, &Error{Code: "unsupported_endpoint", Message: "Home does not support Decisions scheduling. Update CLIProxyAPIHome.", HTTPStatus: http.StatusBadGateway}
+		}
+	}
+	pending, errBegin := b.registry.BeginDispatch()
+	if errBegin != nil {
+		return nil, &Error{Code: "home_unavailable", Message: "home execution registry unavailable", Retryable: true, HTTPStatus: http.StatusServiceUnavailable}
+	}
+	return pending, nil
 }
 
 // AuthorizeHomeLocalExecutor uses the currently attached Home lifetime for the
@@ -1369,6 +1434,7 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 	// Only the first acquisition may wait. Never park a pending dispatch or
 	// replay a request already sent to Home during a lifetime transition.
 	first := retryRound == 0 && homeAuthCountFromMetadata(opts.Metadata) == 1
+	acquisitionStart := time.Now()
 	bundle, errDispatch := m.homeDispatchForRequest(ctx, first)
 	if errDispatch != nil {
 		return nil, errDispatch
@@ -1381,15 +1447,9 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		}
 	}
 	decisions := opts.SourceFormat == translator.FormatOpenAIDecisions
-	if decisions {
-		capabilities, ok := client.(interface{ SupportsDecisions() bool })
-		if !ok || !capabilities.SupportsDecisions() {
-			return nil, &Error{Code: "unsupported_endpoint", Message: "Home does not support Decisions scheduling. Update CLIProxyAPIHome.", HTTPStatus: http.StatusBadGateway}
-		}
-	}
-	pending, errBegin := registry.BeginDispatch()
+	pending, errBegin := bundle.beginDispatch(decisions)
 	if errBegin != nil {
-		return nil, &Error{Code: "home_unavailable", Message: "home execution registry unavailable", Retryable: true, HTTPStatus: http.StatusServiceUnavailable}
+		return nil, errBegin
 	}
 
 	if !isAntigravityKeepalive {
@@ -1668,6 +1728,27 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			pending.End()
 			return nil, &Error{Code: "home_unavailable", Message: "home dispatcher does not support credential policies", HTTPStatus: http.StatusServiceUnavailable}
 		}
+		// ErrDispatchFenced is returned only before sending RPOP. A plan may
+		// have fenced the source between admission and the connection probe.
+		// Release the pending token before waiting so takeover can proceed.
+		if first && errRPop == home.ErrDispatchFenced && bundle.plannedHandoff() {
+			first = false
+			pending.End()
+			next, errNext := m.homeDispatchForRequest(home.WithReconnectStart(ctx, acquisitionStart), true)
+			if errNext != nil {
+				return nil, errNext
+			}
+			if next == bundle || next.registry != registry {
+				return nil, homeDispatchUnavailable(nil)
+			}
+			pending, errBegin = next.beginDispatch(decisions)
+			if errBegin != nil {
+				return nil, errBegin
+			}
+			client = next.client
+			continue
+		}
+		first = false
 		if errRPop != nil {
 			if home.IsAmbiguousDispatchError(errRPop) {
 				client.AbortAmbiguousDispatch()
