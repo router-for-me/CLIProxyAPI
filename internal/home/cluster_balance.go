@@ -241,13 +241,13 @@ func (c *Client) failClusterRebalance() {
 }
 
 // chooseClusterNodeLocked only chooses bootstrap/fault-recovery targets, never active migrations.
-func (c *Client) chooseClusterNodeLocked(nodes []clusterNode, excludeCurrent bool, draw float64) (clusterNode, bool) {
+func (c *Client) chooseClusterNodeLocked(nodes []clusterNode, excluded map[string]bool, draw float64) (clusterNode, bool) {
 	var choices []clusterNode
 	for _, node := range nodes {
 		if node.IP == "" || node.Port <= 0 || node.Port > 65535 {
 			continue
 		}
-		if excludeCurrent && node.IP == strings.TrimSpace(c.homeCfg.Host) && node.Port == c.homeCfg.Port {
+		if excluded != nil && excluded[clusterNodeAddress(node)] {
 			continue
 		}
 		if len(choices) == 0 || node.ClientCount < choices[0].ClientCount {

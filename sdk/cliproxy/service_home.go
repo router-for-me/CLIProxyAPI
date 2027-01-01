@@ -603,7 +603,8 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 			if legacyProtocol {
 				client.EnableLegacyMembership()
 			}
-			if client.AmbiguousDispatch() || home.IsMembershipTakeoverUnavailableError(errRun) || legacyProtocol || client.LegacyMembership() {
+			mustDrain := client.AmbiguousDispatch() || home.IsMembershipTakeoverUnavailableError(errRun) || legacyProtocol || client.LegacyMembership()
+			if mustDrain {
 				registry.SetReleaseSink(nil)
 				drainCtx, cancelDrain := context.WithTimeout(context.WithoutCancel(parentCtx), settleBound)
 				errDrain := registry.Drain(drainCtx)
@@ -618,11 +619,7 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 				releaseFlusher = home.NewReleaseFlusher(nil, nil)
 				registry.SetReleaseSink(releaseFlusher.MarkDirty)
 			}
-			var healthyFor time.Duration
-			if publishedAt := supervisor.publishedAt.Load(); publishedAt != nil {
-				healthyFor = endedAt.Sub(*publishedAt)
-			}
-			retryDelay := retryBackoff.next(healthyFor, plannedRebalance, rand.Float64())
+			retryDelay := retryBackoff.afterLifetime(client, errRun, mustDrain, supervisor.publishedAt.Load(), endedAt, rand.Float64())
 			if plannedRebalance {
 				log.Info("home config subscription reconnecting for load balance")
 			} else {

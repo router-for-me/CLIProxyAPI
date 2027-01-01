@@ -7,6 +7,8 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -45,6 +47,7 @@ const (
 
 	homeReconnectInterval                     = time.Second
 	homeReconnectFailoverThreshold            = 3
+	homeFailoverFallbackTTL                   = time.Minute // Two Home discovery broadcasts.
 	homeRedisOperationTimeout                 = 3 * time.Second
 	homeRefreshOperationTimeout               = 35 * time.Second
 	homePluginSyncOperationTimeout            = 2 * time.Minute
@@ -128,6 +131,16 @@ func IsMembershipTakeoverUnavailableError(err error) bool {
 	}
 	message := strings.TrimSpace(strings.ToLower(err.Error()))
 	return message == "membership_takeover_unavailable" || message == "err membership_takeover_unavailable"
+}
+
+// IsMembershipConflictError reports a cluster-wide certificate ownership conflict.
+func IsMembershipConflictError(err error) bool {
+	if err == nil {
+		return false
+	}
+	const conflict = "CPA certificate is already owned by an active membership"
+	message := strings.TrimSpace(err.Error())
+	return message == conflict || message == "ERR "+conflict
 }
 
 // IsLegacyMembershipProtocolError reports whether Home rejected the secure subscription argument count.
@@ -215,7 +228,10 @@ type Client struct {
 	instanceID           string
 	legacyMembership     bool
 	clusterNodes         []clusterNode
+	previousHome         clusterNode
 	reconnectFailures    int
+	failedHomes          map[string]bool
+	fastFailover         bool
 	balance              clusterBalanceState
 	latency              *clusterLatencyHistory
 }
@@ -241,7 +257,9 @@ func (c *Client) NewLifetime() *Client {
 		seedHost:             c.seedHost,
 		seedPort:             c.seedPort,
 		clusterNodes:         append([]clusterNode(nil), c.clusterNodes...),
+		previousHome:         c.previousHome,
 		reconnectFailures:    c.reconnectFailures,
+		failedHomes:          maps.Clone(c.failedHomes),
 		testOperationTimeout: c.testOperationTimeout,
 		instanceID:           c.instanceID,
 		legacyMembership:     c.legacyMembership,
@@ -255,9 +273,7 @@ func (c *Client) NewLifetime() *Client {
 	if next.balance.moving {
 		next.homeCfg.Host = next.balance.target.IP
 		next.homeCfg.Port = next.balance.target.Port
-		if !next.recoveryState.CompareAndSwap(uint32(recoveryStateTakeoverEligible), uint32(recoveryStateSwitchingTakeover)) {
-			next.recoveryState.CompareAndSwap(uint32(recoveryStateStable), uint32(recoveryStateSwitching))
-		}
+		next.pinRecoveryTarget()
 	}
 	return next
 }
@@ -542,9 +558,23 @@ func (c *Client) ensureClients() error {
 		if errOptions != nil {
 			return errOptions
 		}
-		c.sub = redis.NewClient(options)
+		c.sub = newHomeSubscriptionClient(options)
 	}
 	return nil
+}
+
+// A Home membership belongs to one socket. go-redis otherwise redials the
+// failed address and resubscribes before returning a read error to the caller.
+func newHomeSubscriptionClient(options *redis.Options) *redis.Client {
+	dial := options.Dialer
+	var dialed atomic.Bool
+	options.Dialer = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if dialed.Swap(true) {
+			return nil, redis.ErrClosed
+		}
+		return dial(ctx, network, address)
+	}
+	return redis.NewClient(options)
 }
 
 func (c *Client) redisOptionsLocked(addr string) (*redis.Options, error) {
@@ -860,7 +890,7 @@ func (c *Client) refreshClusterNodes(ctx context.Context) (bool, error) {
 		c.balance.moving || c.balance.returning || c.heartbeatOK.Load() {
 		return false, nil
 	}
-	node, ok := c.chooseClusterNodeLocked(nodes, false, rand.Float64())
+	node, ok := c.chooseClusterNodeLocked(nodes, nil, rand.Float64())
 	return ok && c.switchToNodeLocked(node), nil
 }
 
@@ -922,74 +952,98 @@ func (c *Client) switchToNodeLocked(node clusterNode) bool {
 	c.decisions.Store(false)
 	c.homeCfg.Host = host
 	c.homeCfg.Port = node.Port
-	if !c.recoveryState.CompareAndSwap(uint32(recoveryStateStable), uint32(recoveryStateSwitching)) {
-		c.recoveryState.CompareAndSwap(uint32(recoveryStateTakeoverEligible), uint32(recoveryStateSwitchingTakeover))
-	}
+	c.pinRecoveryTarget()
 	c.closeClientsLocked()
 	return true
 }
 
-func (c *Client) markReconnectFailure(reason string) {
-	switched, addr := c.failoverAfterReconnectFailure()
-	if switched {
-		log.Warnf("home control center unavailable after repeated %s failures; switching to %s", reason, addr)
+// Keep bootstrap discovery from overriding the recovery target before ACK and probe.
+func (c *Client) pinRecoveryTarget() {
+	if !c.recoveryState.CompareAndSwap(uint32(recoveryStateStable), uint32(recoveryStateSwitching)) {
+		c.recoveryState.CompareAndSwap(uint32(recoveryStateTakeoverEligible), uint32(recoveryStateSwitchingTakeover))
 	}
 }
 
-func (c *Client) failoverAfterReconnectFailure() (bool, string) {
+// FastFailover reports whether this lifetime selected another Home after a
+// transport failure. A replacement must earn its own accelerated retry.
+func (c *Client) FastFailover() bool {
 	if c == nil {
-		return false, ""
+		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.fastFailover
+}
 
-	if !c.clusterDiscoveryEnabledLocked() {
+func (c *Client) markReconnectFailure(reason string, err error) {
+	from, _ := c.addr()
+	if switched, addr := c.failoverAfterReconnectFailure(err); switched {
+		log.Warnf("home %s failed at %s; switching to %s", reason, from, addr)
+	}
+}
+
+func (c *Client) failoverAfterReconnectFailure(err error) (bool, string) {
+	if c == nil {
+		return false, ""
+	}
+	var opErr *net.OpError
+	transport := isTimeoutError(err) || errors.As(err, &opErr) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fastFailover = false
+	if !c.clusterDiscoveryEnabledLocked() || c.ambiguousDispatch.Load() || errors.Is(err, net.ErrClosed) {
+		c.reconnectFailures = 0
+		return false, ""
+	}
+	// All Homes share the membership table. Switching away from a reachable
+	// peer cannot release a certificate and can send us back to a dead Home.
+	if IsMembershipConflictError(err) || IsMembershipTakeoverUnavailableError(err) {
+		c.pinRecoveryTarget()
 		c.reconnectFailures = 0
 		return false, ""
 	}
 	c.reconnectFailures++
-	if c.reconnectFailures < homeReconnectFailoverThreshold {
+	// A failed planned handoff rolls back to its own source.
+	if c.balance.moving || (!transport && c.reconnectFailures < homeReconnectFailoverThreshold) {
 		return false, ""
 	}
 	c.reconnectFailures = 0
-
-	return c.switchToNextNodeLocked()
+	return c.switchToNextNodeLocked(transport)
 }
 
-func (c *Client) failoverAfterSubscriptionTimeout() (bool, string) {
-	if c == nil {
+func (c *Client) switchToNextNodeLocked(transport bool) (bool, string) {
+	// A cached load snapshot can outlive several Homes. Try each address
+	// once before reconsidering a lower-load peer that already failed.
+	if c.failedHomes == nil {
+		c.failedHomes = make(map[string]bool)
+	}
+	current, _ := c.addrLocked()
+	c.failedHomes[current] = true
+	node, ok := c.chooseClusterNodeLocked(c.clusterNodes, c.failedHomes, rand.Float64())
+	if !ok && c.seedHost != "" && c.seedPort > 0 {
+		node = clusterNode{IP: c.seedHost, Port: c.seedPort}
+		ok = !c.failedHomes[clusterNodeAddress(node)]
+	}
+	// A rolling restart can finish before the next cluster broadcast. Only
+	// try the previous proven endpoint after live candidates and the seed.
+	if !ok && transport && time.Since(c.previousHome.LastSeenAt) < homeFailoverFallbackTTL {
+		node = c.previousHome
+		ok = !c.failedHomes[clusterNodeAddress(node)]
+	}
+	if !ok {
+		c.failedHomes = nil
 		return false, ""
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if !c.clusterDiscoveryEnabledLocked() {
-		c.reconnectFailures = 0
+	if transport && c.releaseReady && (c.homeCfg.Host != c.seedHost || c.homeCfg.Port != c.seedPort) {
+		c.previousHome = clusterNode{IP: c.homeCfg.Host, Port: c.homeCfg.Port, LastSeenAt: time.Now()}
+	}
+	if !c.switchToNodeLocked(node) {
 		return false, ""
 	}
-	c.reconnectFailures = 0
-	return c.switchToNextNodeLocked()
-}
-
-func (c *Client) switchToNextNodeLocked() (bool, string) {
-	currentHost := strings.TrimSpace(c.homeCfg.Host)
-	currentPort := c.homeCfg.Port
-	node, ok := c.chooseClusterNodeLocked(c.clusterNodes, true, rand.Float64())
-	if !ok && strings.TrimSpace(c.seedHost) != "" && c.seedPort > 0 && (c.seedHost != currentHost || c.seedPort != currentPort) {
-		node, ok = clusterNode{IP: c.seedHost, Port: c.seedPort}, true
-	}
-	if ok && c.switchToNodeLocked(node) {
-		addr, _ := c.addrLocked()
-		return true, addr
-	}
-	return false, ""
-}
-
-func (c *Client) markSubscriptionTimeout() {
-	switched, addr := c.failoverAfterSubscriptionTimeout()
-	if switched {
-		log.Warnf("home subscription heartbeat timeout; switching to %s", addr)
-	}
+	c.fastFailover = transport
+	return true, clusterNodeAddress(node)
 }
 
 func (c *Client) GetConfig(ctx context.Context) ([]byte, error) {
@@ -2160,6 +2214,8 @@ func (c *Client) activateSubscriptionLocked(sub *redis.Client) error {
 	c.releaseReady = true
 	c.recoveryState.Store(uint32(recoveryStateStable))
 	c.reconnectFailures = 0
+	c.failedHomes = nil
+	c.fastFailover = false
 	c.heartbeatOK.Store(true)
 	return nil
 }
@@ -2222,7 +2278,7 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 	c.closeBootstrapPools()
 	if errEnsure := c.ensureClients(); errEnsure != nil {
 		if ctx.Err() == nil {
-			c.markReconnectFailure("connect")
+			c.markReconnectFailure("connect", errEnsure)
 		}
 		return c.endConfigSubscriberLifetime(errEnsure)
 	}
@@ -2230,7 +2286,7 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 	raw, errGet := c.GetConfig(ctx)
 	if errGet != nil {
 		if ctx.Err() == nil {
-			c.markReconnectFailure("config fetch")
+			c.markReconnectFailure("config fetch", errGet)
 		}
 		return c.endConfigSubscriberLifetime(errGet)
 	}
@@ -2241,7 +2297,7 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 	sub, errSubClient := c.subscriptionClient()
 	if errSubClient != nil {
 		if ctx.Err() == nil {
-			c.markReconnectFailure("subscribe client")
+			c.markReconnectFailure("subscribe client", errSubClient)
 		}
 		return c.endConfigSubscriberLifetime(errSubClient)
 	}
@@ -2254,17 +2310,18 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		heartbeatPayload = clientHeartbeatV1
 		subscribeArgs = append(subscribeArgs, heartbeatPayload)
 	}
-	pubsub := sub.Subscribe(ctx, subscribeArgs...)
-	if pubsub == nil {
+	// Client.Subscribe discards the initial dial/write error when passed channels.
+	pubsub := sub.Subscribe(ctx)
+	if errSubscribe := pubsub.Subscribe(ctx, subscribeArgs...); errSubscribe != nil {
 		if ctx.Err() == nil {
-			c.markReconnectFailure("subscribe")
+			c.markReconnectFailure("subscribe", errSubscribe)
 		}
-		return c.endConfigSubscriberLifetime(ErrNotConnected)
+		return c.endConfigSubscriberLifetimeWithSubscription(errSubscribe, pubsub, "subscribe failure")
 	}
 
 	if errACK := receiveSubscriptionACKs(ctx, pubsub, receiveTimeout, args[:1]); errACK != nil {
 		if ctx.Err() == nil {
-			c.markReconnectFailure("subscribe")
+			c.markReconnectFailure("subscribe", errACK)
 		}
 		return c.endConfigSubscriberLifetimeWithSubscription(errACK, pubsub, "failed ACK")
 	}
@@ -2404,15 +2461,13 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 			err = cause
 		}
 		if ctx.Err() == nil {
+			c.dispatchFenced.Store(true)
+			c.releaseFenced.Store(true)
 			// Processing failures must preserve the committed membership before cleanup clears heartbeatOK.
 			if len(args) > 1 {
 				c.markMembershipTakeoverEligible()
 			}
-			if isTimeoutError(err) {
-				c.markSubscriptionTimeout()
-			} else {
-				c.markReconnectFailure("subscription")
-			}
+			c.markReconnectFailure("subscription", err)
 		}
 		return c.endConfigSubscriberLifetimeWithSubscription(err, pubsub, "subscription failure")
 	}
@@ -2433,7 +2488,7 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 	}
 	if errProbe != nil {
 		cancelReceive(errProbe)
-		c.markReconnectFailure("command probe")
+		c.markReconnectFailure("command probe", errProbe)
 		return c.endConfigSubscriberLifetimeWithSubscription(errProbe, pubsub, "fresh command probe failure")
 	}
 	workers.Go(func() {

@@ -487,7 +487,7 @@ func TestFailoverAfterReconnectFailureDisabledDoesNotSwitchToClusterNode(t *test
 	client.reconnectFailures = homeReconnectFailoverThreshold - 1
 	client.mu.Unlock()
 
-	switched, addr := client.failoverAfterReconnectFailure()
+	switched, addr := client.failoverAfterReconnectFailure(ErrNotConnected)
 	if switched {
 		t.Fatalf("failoverAfterReconnectFailure() switched to %s, want no switch", addr)
 	}
@@ -544,7 +544,7 @@ func TestNewLifetimePreservesClusterFailoverState(t *testing.T) {
 		t.Fatalf("reconnect failures = %d, want %d", failures, homeReconnectFailoverThreshold-1)
 	}
 
-	switched, addr := next.failoverAfterReconnectFailure()
+	switched, addr := next.failoverAfterReconnectFailure(ErrNotConnected)
 	if !switched || addr != "healthy.example.com:8327" {
 		t.Fatalf("failover = %t, %q, want true, healthy.example.com:8327", switched, addr)
 	}

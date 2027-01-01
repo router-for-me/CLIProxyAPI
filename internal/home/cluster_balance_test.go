@@ -255,7 +255,7 @@ func TestClusterBalanceBootstrapTieAndNormalization(t *testing.T) {
 		t.Fatalf("nodes = %#v", nodes)
 	}
 	for index, draw := range []float64{0, 0.9} {
-		node, ok := client.chooseClusterNodeLocked(nodes, false, draw)
+		node, ok := client.chooseClusterNodeLocked(nodes, nil, draw)
 		if !ok || node.IP != fmt.Sprintf("home-%d", index) {
 			t.Fatalf("choice = %#v", node)
 		}
