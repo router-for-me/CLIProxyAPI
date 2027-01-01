@@ -308,6 +308,9 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 		// thoughtSignature whose ownership lease has expired or was never recorded.
 		scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
 	}
+	if !isContinuationReq {
+		helps.StripAntigravityThinkingForUnsignedClaudePrefillDoc(selection.ID, doc)
+	}
 	ensureAntigravityGeminiBoundaryUserContentDoc(selection.ID, doc)
 	var replayRequestPayload []byte
 	if replayScope.valid() {
@@ -838,6 +841,8 @@ unaryLegLoop:
 	reporter.Publish(ctx, antiDetail)
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
 		converted = helps.EnsureResponsesUsageDetails(converted)
+	} else if responseFormat == sdktranslator.FormatOpenAI {
+		converted = helps.EnsureOpenAIChatPrefillPrefix(originalPayload, converted)
 	}
 	respHeaders := lastOKHeaders.Clone()
 	if respHeaders == nil && httpResp != nil {
@@ -1047,6 +1052,9 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 		// Scrub again after reasoning replay in case a cached replay entry restored a
 		// thoughtSignature whose ownership lease has expired or was never recorded.
 		scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
+	}
+	if !isContinuationReq {
+		helps.StripAntigravityThinkingForUnsignedClaudePrefillDoc(selection.ID, doc)
 	}
 	ensureAntigravityGeminiBoundaryUserContentDoc(selection.ID, doc)
 	var replayRequestPayload []byte
@@ -1679,6 +1687,8 @@ claudeLegLoop:
 	reporter.Publish(ctx, antiDetail)
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
 		converted = helps.EnsureResponsesUsageDetails(converted)
+	} else if responseFormat == sdktranslator.FormatOpenAI {
+		converted = helps.EnsureOpenAIChatPrefillPrefix(originalPayload, converted)
 	}
 	respHeaders := lastOKHeaders.Clone()
 	if respHeaders == nil && httpResp != nil {

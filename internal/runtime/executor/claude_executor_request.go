@@ -1295,24 +1295,41 @@ func disableThinkingIfToolChoiceForced(body []byte) []byte {
 func disableThinkingIfToolChoiceForcedDoc(doc *ojson.Doc) bool {
 	// "auto" is allowed with thinking, but "any" or "tool" (specific tool) are not
 	if claudeToolChoiceForcesToolUseDoc(doc) {
-		changed := false
-		// Remove thinking configuration entirely to avoid API error
-		if doc.Delete("thinking") == nil {
-			changed = true
-		}
-		// Adaptive thinking may also set output_config.effort; remove it to avoid
-		// leaking thinking controls when tool_choice forces tool use.
-		if doc.Delete("output_config.effort") == nil {
-			changed = true
-		}
-		if oc := doc.Get("output_config"); oc.Exists() && oc.IsObject() && len(oc.Map()) == 0 {
-			if doc.Delete("output_config") == nil {
-				changed = true
-			}
-		}
-		return changed
+		return removeClaudeThinkingControlsDoc(doc)
 	}
 	return false
+}
+
+// disableThinkingIfUnsignedAssistantPrefillDoc removes thinking controls when a
+// prefill-capable Claude model request ends on an assistant text prefill turn
+// that does not begin with a signed thinking or redacted_thinking block.
+func disableThinkingIfUnsignedAssistantPrefillDoc(modelName string, doc *ojson.Doc) bool {
+	if doc == nil || helps.ClaudeModelRejectsAssistantPrefill(modelName) {
+		return false
+	}
+	if !helps.HasUnsignedClaudeAssistantTextPrefillTailDoc(doc) {
+		return false
+	}
+	return removeClaudeThinkingControlsDoc(doc)
+}
+
+func removeClaudeThinkingControlsDoc(doc *ojson.Doc) bool {
+	changed := false
+	// Remove thinking configuration entirely to avoid API error
+	if doc.Get("thinking").Exists() && doc.Delete("thinking") == nil {
+		changed = true
+	}
+	// Adaptive thinking may also set output_config.effort; remove it to avoid
+	// leaking thinking controls when thinking cannot remain active.
+	if doc.Get("output_config.effort").Exists() && doc.Delete("output_config.effort") == nil {
+		changed = true
+	}
+	if oc := doc.Get("output_config"); oc.Exists() && oc.IsObject() && len(oc.Map()) == 0 {
+		if doc.Delete("output_config") == nil {
+			changed = true
+		}
+	}
+	return changed
 }
 
 // normalizeClaudeSamplingForUpstream keeps Anthropic message requests valid.

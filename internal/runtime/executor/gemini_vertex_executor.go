@@ -521,12 +521,12 @@ func (e *GeminiVertexExecutor) executeWithServiceAccount(ctx context.Context, au
 		internalsignature.SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
 	}
 
-	if action != "countTokens" || !isImagenModel(baseModel) {
-		helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
-	}
-	if action != "countTokens" {
-		helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "contents")
-		helps.EnsureGeminiTrailingUserContentDoc(doc, "contents")
+	if action == "countTokens" {
+		if !isImagenModel(baseModel) {
+			helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
+		}
+	} else {
+		helps.EnsureGeminiPrefillAwareBoundaryUserContentDoc(doc, "contents", helps.GeminiModelSupportsAssistantPrefill(baseModel))
 	}
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte
@@ -723,12 +723,12 @@ func (e *GeminiVertexExecutor) executeWithAPIKey(ctx context.Context, auth *clip
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
 
-	if action != "countTokens" || !isImagenModel(baseModel) {
-		helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
-	}
-	if action != "countTokens" {
-		helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "contents")
-		helps.EnsureGeminiTrailingUserContentDoc(doc, "contents")
+	if action == "countTokens" {
+		if !isImagenModel(baseModel) {
+			helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
+		}
+	} else {
+		helps.EnsureGeminiPrefillAwareBoundaryUserContentDoc(doc, "contents", helps.GeminiModelSupportsAssistantPrefill(baseModel))
 	}
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte
@@ -913,8 +913,7 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 
 	action := getVertexAction(baseModel, true)
 	if !isImagenModel(baseModel) {
-		helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "contents")
-		helps.EnsureGeminiBoundaryUserContentDoc(doc, "contents")
+		helps.EnsureGeminiPrefillAwareBoundaryUserContentDoc(doc, "contents", helps.GeminiModelSupportsAssistantPrefill(baseModel))
 	}
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte
@@ -1379,8 +1378,7 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 
 	action := getVertexAction(baseModel, true)
 	if !isImagenModel(baseModel) {
-		helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "contents")
-		helps.EnsureGeminiBoundaryUserContentDoc(doc, "contents")
+		helps.EnsureGeminiPrefillAwareBoundaryUserContentDoc(doc, "contents", helps.GeminiModelSupportsAssistantPrefill(baseModel))
 	}
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte

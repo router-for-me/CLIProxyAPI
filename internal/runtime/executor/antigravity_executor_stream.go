@@ -124,6 +124,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		// thoughtSignature whose ownership lease has expired or was never recorded.
 		scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
 	}
+	if !isContinuationReq {
+		helps.StripAntigravityThinkingForUnsignedClaudePrefillDoc(selection.ID, doc)
+	}
 	ensureAntigravityGeminiBoundaryUserContentDoc(selection.ID, doc)
 	var replayRequestPayload []byte
 	if replayScope.valid() {

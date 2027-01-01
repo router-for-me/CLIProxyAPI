@@ -189,9 +189,10 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			action = "countTokens"
 		}
 	}
-	helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
-	if action != "countTokens" {
-		helps.EnsureGeminiTrailingUserContentDoc(doc, "contents")
+	if action == "countTokens" {
+		helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
+	} else {
+		helps.EnsureGeminiPrefillAwareBoundaryUserContentDoc(doc, "contents", helps.GeminiModelSupportsAssistantPrefill(baseModel))
 	}
 	isCompactionSummary := isGeminiCompactionSummary(ctx)
 	if isCompactionSummary {
@@ -398,7 +399,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	capGeminiMaxOutputTokensDoc(doc, baseModel)
 	sanitizeGeminiThoughtSignaturesDocContext(ctx, auth, doc, "contents")
-	helps.EnsureGeminiBoundaryUserContentDoc(doc, "contents")
+	helps.EnsureGeminiPrefillAwareBoundaryUserContentDoc(doc, "contents", helps.GeminiModelSupportsAssistantPrefill(baseModel))
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte
 	if antigravityUsesReasoningReplayCache(baseModel) {

@@ -260,6 +260,9 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	helps.NormalizeClaudeToolPropertyNamesDoc(doc)
 	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
+	if disableThinkingIfUnsignedAssistantPrefillDoc(upstreamModel, doc) {
+		normalizeClaudeSamplingForUpstreamDoc(doc, confirmedClaudeCode)
+	}
 	if fp.ApplyCLIIdentity {
 		err = applyClaudeCLIIdentityDoc(doc, auth, apiKey, url, claudeSessionID, fp.SynthesizeIdentity)
 		if err != nil {
@@ -558,6 +561,8 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
+	} else if responseFormat == sdktranslator.FormatOpenAI {
+		out = helps.EnsureOpenAIChatPrefillPrefix(originalPayload, out)
 	}
 	if threadMessageID != "" {
 		var respHashes helps.ClaudeContinuityResponseLineageHashes
