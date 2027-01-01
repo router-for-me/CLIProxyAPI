@@ -3,7 +3,7 @@
 [English](README.md) | [中文](README_CN.md) | 日本語
 
 > [!WARNING]
-> CLIProxyAPI は **2027年1月1日 00:00 UTC（日本時間 09:00）** に `/v0/management` 配下の組み込み管理 API を廃止する予定です。それまでに該当する API の呼び出しを `/v8/management` に移行してください。**プラグインが定義する管理 API とプラグインのリソースパスは対象外です。**
+> CLIProxyAPI は **2027年1月1日 00:00 UTC（日本時間 09:00）** に `/v0/management` 配下の組み込み管理 API を廃止しました。[`/v8/management`](docs/management-api-v8.md) をご利用ください。プラグインの管理 API とリソースパスは引き続き利用できます。
 
 デスクトップで CLIProxyAPI を利用したい場合は、[EasyCLIProxyAPI](https://github.com/router-for-me/EasyCLIProxyAPI) デスクトップクライアントをおすすめします。グラフィカルな設定画面、自動更新、システムトレイ連携、CLIProxyAPI サービスのワンクリック起動/停止などの機能を提供します。
 
@@ -142,7 +142,7 @@ CLIProxyAPIガイド：[https://help.router-for.me/](https://help.router-for.me/
 
 ## 管理API
 
-[MANAGEMENT_API.md](https://help.router-for.me/management/api)を参照
+[v8 管理 API リファレンス](docs/management-api-v8.md)をご覧ください。
 
 ## 使用量統計
 

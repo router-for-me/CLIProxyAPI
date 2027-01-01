@@ -49,7 +49,7 @@ type apiCallResponse struct {
 //
 // Endpoint:
 //
-//	POST /v0/management/api-call
+//	POST /v8/management/requests/api-call
 //
 // Authentication:
 //
@@ -60,7 +60,7 @@ type apiCallResponse struct {
 //
 // Request JSON:
 //   - auth_index / authIndex / AuthIndex (optional):
-//     The credential "auth_index" from GET /v0/management/auth-files (or other endpoints returning it).
+//     The credential "auth_index" from GET /v8/management/credentials (or other endpoints returning it).
 //     If omitted, credential-specific proxy selection is skipped.
 //     If "$TOKEN$" is present and the credential or token cannot be resolved, the request fails with HTTP 400.
 //   - method (required): HTTP method, e.g. GET, POST, PUT, PATCH, DELETE.
@@ -89,13 +89,13 @@ type apiCallResponse struct {
 //
 // Example:
 //
-//	curl -sS -X POST "http://127.0.0.1:8317/v0/management/api-call" \
+//	curl -sS -X POST "http://127.0.0.1:8317/v8/management/requests/api-call" \
 //	  -H "Authorization: Bearer <MANAGEMENT_KEY>" \
 //	  -H "Content-Type: application/json" \
 //	  -d '{"auth_index":"<AUTH_INDEX>","method":"GET","url":"https://api.example.com/v1/ping","header":{"Authorization":"Bearer $TOKEN$"}}'
 //
-//	curl -sS -X POST "http://127.0.0.1:8317/v0/management/api-call" \
-//	  -H "Authorization: Bearer 831227" \
+//	curl -sS -X POST "http://127.0.0.1:8317/v8/management/requests/api-call" \
+//	  -H "Authorization: Bearer <MANAGEMENT_KEY>" \
 //	  -H "Content-Type: application/json" \
 //	  -d '{"auth_index":"<AUTH_INDEX>","method":"POST","url":"https://api.example.com/v1/fetchAvailableModels","header":{"Authorization":"Bearer $TOKEN$","Content-Type":"application/json","User-Agent":"cliproxyapi"},"data":"{}"}'
 func (h *Handler) APICall(c *gin.Context) {
@@ -138,8 +138,7 @@ func (h *Handler) APICall(c *gin.Context) {
 		reqHeaders = map[string]string{}
 	}
 
-	// /v0/management is deprecated and frozen to legacy Consumer OAuth semantics;
-	// Unified OAuth refresh and automatic Account-Track injection apply to /v8/management only.
+	// Direct SDK calls without the v8 context retain Consumer OAuth semantics.
 	isV8 := c.GetBool(ConfigV8ContextKey)
 	var hostOverride string
 	var token string
@@ -273,7 +272,7 @@ func tokenValueForAuth(auth *coreauth.Auth) string {
 	return ""
 }
 
-// resolveTokenForAuth preserves frozen /v0/management legacy Consumer refresh behavior.
+// resolveTokenForAuth uses the legacy Consumer refresh flow.
 func (h *Handler) resolveTokenForAuth(ctx context.Context, auth *coreauth.Auth, requestProxyURL string) (string, error) {
 	return h.resolveTokenForAuthWithOptions(ctx, auth, requestProxyURL, false)
 }
@@ -547,7 +546,7 @@ func xaiOAuthTokenNeedsRefresh(auth *coreauth.Auth) bool {
 	return !temp.HasValidAccessToken(now)
 }
 
-// refreshAntigravityOAuthAccessToken preserves frozen /v0/management legacy Consumer refresh behavior.
+// refreshAntigravityOAuthAccessToken uses the legacy Consumer refresh flow.
 func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *coreauth.Auth, requestProxyURL string) (string, error) {
 	return h.refreshAntigravityOAuthAccessTokenWithOptions(ctx, auth, requestProxyURL, false)
 }

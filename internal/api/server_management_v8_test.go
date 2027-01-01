@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -49,7 +50,7 @@ func TestManagementV8RoutesShareAccessControl(t *testing.T) {
 			s := &Server{cfg: cfg, engine: gin.New(), mgmt: h}
 			s.managementRoutesEnabled.Store(tc.enabled)
 			s.registerManagementRoutes()
-			for _, route := range []string{"/v0/management/config", "/v8/management/config", "/v0/management/plugins", "/v8/management/plugins"} {
+			for _, route := range []string{"/v8/management/config", "/v0/management/plugins", "/v8/management/plugins"} {
 				req := httptest.NewRequest(http.MethodGet, route, nil)
 				req.RemoteAddr = "127.0.0.1:1234"
 				if tc.authorized {
@@ -90,7 +91,6 @@ func TestManagementV8IndependentContract(t *testing.T) {
 		routes[route.Method+" "+route.Path] = true
 	}
 	for _, route := range []string{
-		"GET /v0/management/debug", "PUT /v0/management/request-retry", "GET /v0/management/auth-files",
 		"GET /v8/management/observability/logs", "GET /v8/management/observability/usage/queue",
 		"GET /v8/management/credentials", "POST /v8/management/credentials", "POST /v8/management/credentials/verify",
 		"GET /v8/management/oauth/auth-url", "POST /v8/management/oauth/auth-url", "POST /v8/management/oauth/import", "POST /v8/management/oauth/callback",
@@ -126,17 +126,17 @@ func TestManagementV8IndependentContract(t *testing.T) {
 	} {
 		prefix := tc.channel + "/"
 		v8Models := ojson.Get(request(http.MethodGet, "/v8/management/routing/model-definitions/"+tc.query, "", http.StatusOK), "models").Array()
-		v0Models := ojson.Get(request(http.MethodGet, "/v0/management/model-definitions/"+tc.channel, "", http.StatusOK), "models").Array()
-		if len(v8Models) == 0 || len(v8Models) != len(v0Models) {
-			t.Fatalf("%s catalog lengths: v8=%d v0=%d", tc.channel, len(v8Models), len(v0Models))
+		native := registry.GetStaticModelDefinitionsByChannel(tc.channel)
+		if len(v8Models) == 0 || len(v8Models) != len(native) {
+			t.Fatalf("%s catalog lengths: v8=%d native=%d", tc.channel, len(v8Models), len(native))
 		}
 		patterns := []string{"*/gpt-*", "*/claude-*", "*/gemini-*"}
 		matched := make(map[string]bool, len(patterns))
 		for i, entry := range v8Models {
-			nativeID := v0Models[i].Get("id").String()
+			nativeID := native[i].ID
 			id := entry.Get("id").String()
 			if nativeID == "" || strings.HasPrefix(nativeID, prefix) || id != prefix+nativeID {
-				t.Fatalf("%s catalog IDs: v8=%q v0=%q", tc.channel, id, nativeID)
+				t.Fatalf("%s catalog IDs: v8=%q native=%q", tc.channel, id, nativeID)
 			}
 			for _, pattern := range patterns {
 				matched[pattern] = matched[pattern] || modelconfig.MatchExcludedModelPattern(pattern, id)
@@ -172,7 +172,6 @@ func TestManagementV8IndependentContract(t *testing.T) {
 		{http.MethodPost, "/v8/management/oauth/import", `{"error":"provider is required"}`, http.StatusBadRequest},
 		{http.MethodPost, "/v8/management/oauth/import?provider=codex", `{"error":"provider_not_found"}`, http.StatusNotFound},
 		{http.MethodPost, "/v8/management/oauth/import?provider=vertex", `{"error":"file required"}`, http.StatusBadRequest},
-		{http.MethodPost, "/v0/management/vertex/import", `{"error":"file required"}`, http.StatusBadRequest},
 	} {
 		if got := request(tc.method, tc.url, "", tc.status); got != tc.body {
 			t.Fatalf("%s: body=%s, want %s", tc.url, got, tc.body)
@@ -181,8 +180,6 @@ func TestManagementV8IndependentContract(t *testing.T) {
 	for _, tc := range []struct{ url, provider string }{
 		{"/v8/management/oauth/auth-url?provider=codex", "codex"},
 		{"/v8/management/oauth/auth-url?provider=%20CLAUDE%20", "anthropic"},
-		{"/v0/management/codex-auth-url", "codex"},
-		{"/v0/management/anthropic-auth-url", "anthropic"},
 	} {
 		body := request(http.MethodGet, tc.url, "", http.StatusOK)
 		var login struct{ URL, State string }
@@ -211,9 +208,8 @@ func TestManagementV8IndependentContract(t *testing.T) {
 		t.Fatalf("reads or rejected writes migrated the file: %v", err)
 	}
 	request(http.MethodPut, "/v8/management/config/routing/retry/request-retry", `0`, http.StatusOK)
-	request(http.MethodPut, "/v0/management/request-retry", `{"value":2}`, http.StatusOK)
-	if got := request(http.MethodGet, "/v8/management/config/routing/retry/request-retry", "", http.StatusOK); got != "2" {
-		t.Fatalf("legacy write did not update the migrated field: %s", got)
+	if got := request(http.MethodGet, "/v8/management/config/routing/retry/request-retry", "", http.StatusOK); got != "0" {
+		t.Fatalf("v8 write did not update the migrated field: %s", got)
 	}
 }
 

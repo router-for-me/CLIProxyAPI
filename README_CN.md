@@ -3,7 +3,7 @@
 [English](README.md) | 中文 | [日本語](README_JA.md)
 
 > [!WARNING]
-> CLIProxyAPI 计划于 **2027 年 1 月 1 日 00:00 UTC（北京时间 08:00）** 正式下线 `/v0/management` 下的内置管理 API。请在此之前将对这些接口的调用迁移至 `/v8/management`。**插件自定义的管理接口和插件资源路径不受影响。**
+> CLIProxyAPI 已于 **2027 年 1 月 1 日 00:00 UTC（北京时间 08:00）** 移除 `/v0/management` 下的内置管理接口。请改用 [`/v8/management`](docs/management-api-v8.md)。插件管理接口和插件资源路径继续可用。
 
 如果您想在您的桌面使用 CLIProxyAPI，我们推荐您使用我们的 [EasyCLIProxyAPI](https://github.com/router-for-me/EasyCLIProxyAPI) 桌面客户端，该客户端提供了图形化的配置界面、自动更新、系统托盘集成、一键启动/关闭 CLIProxyAPI 服务等功能。
 
@@ -143,7 +143,7 @@ CLIProxyAPI 用户手册： [https://help.router-for.me/](https://help.router-fo
 
 ## 管理 API 文档
 
-请参见 [MANAGEMENT_API_CN.md](https://help.router-for.me/cn/management/api)
+请参阅 [V8 管理 API 文档](docs/management-api-v8.md)。
 
 ## 使用量统计
 

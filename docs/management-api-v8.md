@@ -1,19 +1,17 @@
 # v8 Management API
 
-The base path is `/v8/management`. Configuration endpoints follow the structure in
-[config.example.yaml](../config.example.yaml); operational endpoints are grouped
-by function. The existing `/v0/management` API remains supported. Its reference is
-available in the [management API guide](https://help.router-for.me/management/api).
+The built-in management API uses `/v8/management`. Configuration endpoints follow
+[config.example.yaml](../config.example.yaml). Operational endpoints are grouped
+by function. Only [plugin routes](#plugin-compatibility) remain under `/v0`.
 
 ## Access
 
-The v8 endpoints use the same management key and remote-access policy as v0.
 Send `Authorization: Bearer <management-key>` or `X-Management-Key: <management-key>`.
 OAuth callbacks validate a pending login state and do not require a management-key
-header. Home mode disables local management endpoints for both versions.
+header. Home mode disables local management endpoints, including plugin routes.
 
 Authenticated management responses include `X-CPA-SERVER-ID` when an identity
-is available, including on v0 routes that use the management key. Cross-origin
+is available, including on authenticated plugin routes. Cross-origin
 clients can read the header. Authentication failures, CORS preflights, OAuth
 callbacks without key authentication, and non-management routes do not expose it.
 
@@ -353,9 +351,8 @@ For Codex entries, `GET /credentials` includes these non-secret summary fields:
 | `recovery_hint` | optional string | Operator guidance explaining instance-scoped OAuth recovery when `requires_sign_in` is true. |
 | `renewal_event` | optional object | Deduplicated structured event (`renewal_sign_in_required`) for terminal renewal failures. |
 
-The v0 callback and credential-list contracts are unchanged. SIWC activation,
-unbinding, and standalone SIWC credential creation are not separate management
-operations in this release.
+SIWC activation, unbinding, and standalone SIWC credential creation are not
+separate management operations in this release.
 
 ## Session affinity release
 
@@ -391,26 +388,41 @@ Parameter rules and response semantics:
   binding; subsequent requests for released sessions re-select under current
   priorities.
 
-## v0 compatibility
+## Migrating built-in operations
 
-The `/v0/management` endpoints keep their original paths and payloads. In
-particular, `GET /v0/management/config` does not add `server-id` to its JSON.
-Existing contracts include
-provider-specific OAuth login URLs, callbacks, status queries, and cancellation.
-For example, `GET /v0/management/codex-auth-url` and
-`GET /v8/management/oauth/auth-url?provider=codex` start the same login flow.
+Retired built-in `/v0/management` endpoints return `404`. Update the path and
+request body together. A field update takes the JSON value directly. For
+example, send `true` to `PUT /v8/management/config/observability/logs/debug`.
 
-Legacy flat configuration endpoints such as `/debug`, `/request-retry`, and
-`/codex-api-key` exist under `/v0/management` only.
-`/v0/management/api-keys` continues to manage client authentication keys; the v8
-equivalent is `/v8/management/config/access/api-keys`.
+| Operation | Path under `/v8/management` |
+| --- | --- |
+| Manage client API keys | `/config/access/api-keys` |
+| Manage provider keys | `/config/api-keys/<provider>` |
+| Set the retry count | `/config/routing/retry/request-retry` |
+| List or upload credentials | `/credentials` |
+| Start a Codex login | `/oauth/auth-url?provider=codex` |
+| Submit a callback, check status, or cancel a login | `/oauth/callback`, `/oauth/status`, `/oauth/session` |
+| Read logs or pop usage records | `/observability/logs`, `/observability/usage/queue` |
 
-Legacy-only configuration files keep their layout until a successful v8
-configuration write. When both layouts specify a field, the new field takes
-precedence and its legacy equivalent is removed. V0 setters keep legacy-only
-files in their original layout; existing v8 files are saved in the latest v8
-layout. `PUT /v0/management/config.yaml` still replaces the complete file and
-accepts legacy, new, or mixed layouts, normalizing v8 documents on save.
+The generic v0 quota routes `/quota/providers`, `/quota/fetch`, and
+`/quota/reset` have been removed. For plugin quota operations, use
+`/v8/management/plugins/<id>/quota` or the existing plugin paths below.
 
-Plugin OAuth uses the shared v8 login endpoint. Other plugin-defined HTTP
-extensions retain their declared `/v0/management` routes.
+Existing legacy configuration files are still readable. A successful v8
+configuration write migrates the stored document to the current layout.
+
+## Plugin compatibility
+
+The following plugin paths retain their original contracts.
+
+- `/v0/management/plugins` and its plugin-specific configuration, enablement,
+  deletion, and quota operations
+- `/v0/management/plugin-store` and `/v0/management/plugin-store/:id/install`
+- Plugin-defined management routes under `/v0/management/` and browser resources
+  under `/v0/resource/plugins/<pluginID>/`
+
+Plugin login can still start at `/v0/management/<provider>-auth-url` for a
+plugin-provided identifier. The server supplies `/v8/management/oauth/callback`
+as the callback path. Poll `/v8/management/oauth/status` for completion or send
+`DELETE /v8/management/oauth/session` to cancel. Retired built-in method and
+path combinations remain reserved during plugin registration.

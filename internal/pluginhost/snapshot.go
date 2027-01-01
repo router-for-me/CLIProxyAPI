@@ -137,7 +137,7 @@ func (h *Host) registeredPluginRuntimeMetadataLocked(records []capabilityRecord)
 		if !exists || meta.fused || routeRecord.route.Handler == nil ||
 			!isScopedManagementMethodAllowed(routeRecord.route.Method) ||
 			isPluginAuthURLManagementPath(routeRecord.route.Path) ||
-			isReservedManagementRoute(h.reservedManagementRoutes, routeRecord.route.Method, routeRecord.route.Path) {
+			IsReservedManagementRoute(h.reservedManagementRoutes, routeRecord.route.Method, routeRecord.route.Path) {
 			continue
 		}
 		if meta.runtimeGeneration != 0 && routeRecord.runtimeGeneration != meta.runtimeGeneration {
