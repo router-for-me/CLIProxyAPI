@@ -456,119 +456,6 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 	c.JSON(200, respPayload)
 }
 
-func isIdentitylessOAuthProvider(provider string) bool {
-	trimmed := strings.ToLower(strings.TrimSpace(provider))
-	return trimmed == "kimi" || trimmed == "kimi-ai"
-}
-
-func matchesOAuthRecoveryTarget(target oauthRecoveryTarget, email, accountID, candidateFileName string) bool {
-	return matchesOAuthRecoveryTargetWithOrg(target, email, accountID, "", candidateFileName)
-}
-
-func matchesOAuthRecoveryTargetWithOrg(target oauthRecoveryTarget, email, accountID, organizationID, candidateFileName string) bool {
-	targetAccountID := strings.TrimSpace(target.AccountID)
-	targetEmail := strings.TrimSpace(target.Email)
-	targetOrgID := strings.TrimSpace(target.OrganizationID)
-	gotAccountID := strings.TrimSpace(accountID)
-	gotEmail := strings.TrimSpace(email)
-	gotOrgID := strings.TrimSpace(organizationID)
-
-	if targetOrgID != "" {
-		if gotOrgID == "" || !strings.EqualFold(gotOrgID, targetOrgID) {
-			return false
-		}
-	}
-
-	if strings.EqualFold(strings.TrimSpace(target.Provider), "xai") && (targetEmail != "" || targetAccountID != "") {
-		emailMatches := targetEmail != "" && gotEmail != "" && strings.EqualFold(targetEmail, gotEmail)
-		emailConflicts := targetEmail != "" && gotEmail != "" && !strings.EqualFold(targetEmail, gotEmail)
-		subjectMatches := targetAccountID != "" && gotAccountID != "" && targetAccountID == gotAccountID
-		subjectConflicts := targetAccountID != "" && gotAccountID != "" && targetAccountID != gotAccountID
-		return (emailMatches || subjectMatches) && !emailConflicts && !subjectConflicts
-	}
-
-	if targetAccountID != "" {
-		if gotAccountID == "" || !strings.EqualFold(gotAccountID, targetAccountID) {
-			return false
-		}
-	}
-	if targetEmail != "" {
-		if gotEmail == "" || !strings.EqualFold(gotEmail, targetEmail) {
-			return false
-		}
-	}
-	if targetAccountID == "" && targetEmail == "" {
-		if gotAccountID == "" && gotEmail == "" {
-			return isIdentitylessOAuthProvider(target.Provider)
-		}
-		if target.FileName != "" && candidateFileName != target.FileName && candidateFileName != target.AuthID {
-			return false
-		}
-	}
-	return true
-}
-
-func applyOAuthRecoveryTargetToRecord(target oauthRecoveryTarget, record *coreauth.Auth) bool {
-	if record == nil || strings.TrimSpace(target.AuthID) == "" {
-		return false
-	}
-	gotEmail, gotAccountID := authIdentityEmailAndAccountID(record)
-	gotOrgID := authIdentityOrganizationID(record)
-	candidateFileName := coreauth.EnsureAuthJSONFileName(firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID)))
-
-	if !matchesOAuthRecoveryTargetWithOrg(target, gotEmail, gotAccountID, gotOrgID, candidateFileName) {
-		return false
-	}
-
-	if strings.EqualFold(strings.TrimSpace(record.Provider), "xai") {
-		if gotEmail == "" && strings.TrimSpace(target.Email) != "" {
-			preservedEmail := strings.TrimSpace(target.Email)
-			if record.Metadata == nil {
-				record.Metadata = make(map[string]any)
-			}
-			record.Metadata["email"] = preservedEmail
-			if storage, ok := record.Storage.(*xaiauth.TokenStorage); ok && storage != nil {
-				storage.Email = preservedEmail
-			}
-			if record.Label == "" || record.Label == "xAI" {
-				record.Label = preservedEmail
-			}
-		}
-		if gotAccountID == "" && strings.TrimSpace(target.AccountID) != "" {
-			preservedSub := strings.TrimSpace(target.AccountID)
-			if record.Metadata == nil {
-				record.Metadata = make(map[string]any)
-			}
-			record.Metadata["sub"] = preservedSub
-			if storage, ok := record.Storage.(*xaiauth.TokenStorage); ok && storage != nil {
-				storage.Subject = preservedSub
-			}
-		}
-	}
-
-	record.ID = target.AuthID
-	targetFileName := strings.TrimSpace(target.FileName)
-	if targetFileName == "" {
-		targetFileName = target.AuthID
-	}
-	targetPath := strings.TrimSpace(target.Path)
-	if targetPath == "" && strings.ContainsAny(target.AuthID, "/\\") {
-		targetFileName = target.AuthID
-	}
-	record.FileName = targetFileName
-	if record.Attributes == nil {
-		record.Attributes = make(map[string]string)
-	}
-	if targetPath != "" {
-		record.Attributes[coreauth.AttributePath] = targetPath
-		record.Attributes[coreauth.AttributeSource] = targetPath
-	} else {
-		delete(record.Attributes, coreauth.AttributePath)
-		record.Attributes[coreauth.AttributeSource] = targetFileName
-	}
-	return true
-}
-
 func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, state, sessionProvider, sessionProxyURL string, record *coreauth.Auth, failSaveMessage string, alwaysTrackOutcome bool) (string, bool) {
 	if record == nil {
 		SetOAuthSessionError(state, failSaveMessage)
@@ -577,15 +464,9 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 	target, hasTarget := GetOAuthSessionTarget(state)
 	isTargeted := hasTarget && strings.TrimSpace(target.AuthID) != ""
 	if isTargeted {
-		if strings.TrimSpace(target.Provider) != "" && strings.TrimSpace(record.Provider) != "" &&
-			!h.oauthTargetProviderMatches(target.Provider, record.Provider) {
+		if errApply := target.Apply(record, h.oauthTargetProviderMatches); errApply != nil {
 			SetOAuthSessionError(state, "Authenticated account does not match target credential")
-			log.Warnf("%s OAuth recovery rejected for %s: provider %s does not match target provider %s", record.Provider, target.AuthID, record.Provider, target.Provider)
-			return "", false
-		}
-		if !applyOAuthRecoveryTargetToRecord(target, record) {
-			SetOAuthSessionError(state, "Authenticated account does not match target credential")
-			log.Warnf("%s OAuth recovery rejected for %s: authenticated account does not match target credential", record.Provider, target.AuthID)
+			log.WithError(errApply).Warnf("%s OAuth recovery rejected for %s", record.Provider, target.AuthID)
 			return "", false
 		}
 		ctx = withTargetedOAuthSave(ctx)
@@ -1587,7 +1468,7 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 				target, hasTarget := GetOAuthSessionTarget(state)
 				isTargeted := hasTarget && strings.TrimSpace(target.AuthID) != ""
 				if isTargeted {
-					if !applyPluginOAuthRecoveryTarget(target, provider, records) {
+					if errApply := target.ApplyPlugin(provider, records); errApply != nil {
 						FailOAuthSessionCommit(state, "Authenticated account does not match target credential")
 						c.JSON(http.StatusOK, gin.H{"status": "error", "error": "Authenticated account does not match target credential"})
 						return
@@ -1826,151 +1707,6 @@ func pluginLoginPollAuthsWithProvider(host *pluginhost.Host, provider string, re
 		records = append(records, record)
 	}
 	return records
-}
-
-var authIdentityAccountIDKeys = []string{"account_id", "account_uuid", "sub", "user_id", "user_name"}
-
-func authIdentityEmailAndAccountID(auth *coreauth.Auth) (email string, accountID string) {
-	if auth == nil {
-		return "", ""
-	}
-	if auth.Metadata != nil {
-		for _, key := range authIdentityAccountIDKeys {
-			if raw, ok := auth.Metadata[key].(string); ok {
-				if trimmed := strings.TrimSpace(raw); trimmed != "" {
-					accountID = trimmed
-					break
-				}
-			}
-		}
-	}
-	if accountID == "" && auth.Attributes != nil {
-		for _, key := range authIdentityAccountIDKeys {
-			if trimmed := strings.TrimSpace(auth.Attributes[key]); trimmed != "" {
-				accountID = trimmed
-				break
-			}
-		}
-	}
-	email = strings.TrimSpace(authEmail(auth))
-	if auth.Storage != nil {
-		switch storage := auth.Storage.(type) {
-		case *codex.CodexTokenStorage:
-			if storage != nil {
-				if accountID == "" {
-					accountID = strings.TrimSpace(storage.AccountID)
-				}
-				if email == "" {
-					email = strings.TrimSpace(storage.Email)
-				}
-			}
-		case *claude.ClaudeTokenStorage:
-			if storage != nil {
-				if accountID == "" {
-					accountID = strings.TrimSpace(storage.AccountUUID)
-				}
-				if email == "" {
-					email = strings.TrimSpace(storage.Email)
-				}
-			}
-		case *xaiauth.TokenStorage:
-			if storage != nil {
-				if accountID == "" {
-					accountID = strings.TrimSpace(storage.Subject)
-				}
-				if email == "" {
-					email = strings.TrimSpace(storage.Email)
-				}
-			}
-		case *metaauth.MetaTokenStorage:
-			if storage != nil && email == "" {
-				email = strings.TrimSpace(storage.Email)
-			}
-		}
-	}
-	if (accountID == "" || email == "") && auth.Storage != nil {
-		if rawer, ok := auth.Storage.(interface{ RawJSON() []byte }); ok {
-			if raw := rawer.RawJSON(); len(raw) > 0 {
-				var rawMap map[string]any
-				if json.Unmarshal(raw, &rawMap) == nil {
-					if accountID == "" {
-						for _, key := range authIdentityAccountIDKeys {
-							if rawAcc, okAcc := rawMap[key].(string); okAcc {
-								if trimmed := strings.TrimSpace(rawAcc); trimmed != "" {
-									accountID = trimmed
-									break
-								}
-							}
-						}
-					}
-					if email == "" {
-						rawEmail, _ := rawMap["email"].(string)
-						email = strings.TrimSpace(rawEmail)
-					}
-				}
-			}
-		}
-	}
-	return email, accountID
-}
-
-func authIdentityOrganizationID(auth *coreauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Metadata != nil {
-		if raw, ok := auth.Metadata["organization_uuid"].(string); ok {
-			if trimmed := strings.TrimSpace(raw); trimmed != "" {
-				return trimmed
-			}
-		}
-	}
-	if auth.Attributes != nil {
-		if trimmed := strings.TrimSpace(auth.Attributes["organization_uuid"]); trimmed != "" {
-			return trimmed
-		}
-	}
-	if storage, ok := auth.Storage.(*claude.ClaudeTokenStorage); ok && storage != nil {
-		if trimmed := strings.TrimSpace(storage.OrganizationUUID); trimmed != "" {
-			return trimmed
-		}
-	}
-	if auth.Storage != nil {
-		if rawer, ok := auth.Storage.(interface{ RawJSON() []byte }); ok {
-			if raw := rawer.RawJSON(); len(raw) > 0 {
-				var rawMap map[string]any
-				if json.Unmarshal(raw, &rawMap) == nil {
-					if rawOrg, okOrg := rawMap["organization_uuid"].(string); okOrg {
-						if trimmed := strings.TrimSpace(rawOrg); trimmed != "" {
-							return trimmed
-						}
-					}
-				}
-			}
-		}
-	}
-	return ""
-}
-
-func applyPluginOAuthRecoveryTarget(target oauthRecoveryTarget, provider string, records []*coreauth.Auth) bool {
-	if len(records) != 1 || records[0] == nil {
-		return false
-	}
-	record := records[0]
-	if !applyOAuthRecoveryTargetToRecord(target, record) {
-		return false
-	}
-	if trimmedProvider := strings.ToLower(strings.TrimSpace(provider)); trimmedProvider != "" {
-		if record.Metadata == nil {
-			record.Metadata = make(map[string]any)
-		}
-		record.Metadata["oauth_provider"] = trimmedProvider
-		record.Attributes["oauth_provider"] = trimmedProvider
-		if setter, ok := record.Storage.(interface{ SetMetadata(map[string]any) }); ok {
-			setter.SetMetadata(record.Metadata)
-		}
-	}
-	return true
 }
 
 type savedPluginRecordRollback struct {

@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -883,14 +884,18 @@ func TestV8PluginReloginPreservesSubdirTargetAndRollsBackOverwriteSafely(t *test
 			Metadata:    map[string]any{"type": "zcode"},
 		}, "", "other-id.json"),
 	}
-	if !applyPluginOAuthRecoveryTarget(oauthRecoveryTarget{
-		AuthID:   "team/account.json",
-		FileName: "account.json",
-		Path:     teamFile,
-		Provider: "zcode",
-		Email:    "user@example.com",
-	}, "zcode-zai", records) {
-		t.Fatal("applyPluginOAuthRecoveryTarget rejected matching email stored only in StorageJSON")
+	target, errTarget := sdkAuth.PrepareOAuthReauthorization(&coreauth.Auth{
+		ID:         "team/account.json",
+		FileName:   "account.json",
+		Attributes: map[string]string{coreauth.AttributePath: teamFile},
+		Provider:   "zcode",
+		Metadata:   map[string]any{"email": "user@example.com"},
+	}, sdkAuth.OAuthFileCompatibility)
+	if errTarget != nil {
+		t.Fatal(errTarget)
+	}
+	if errApply := target.ApplyPlugin("zcode-zai", records); errApply != nil {
+		t.Fatalf("plugin login rejected matching email stored only in StorageJSON: %v", errApply)
 	}
 
 	// 6. When the existing target credential itself only stores email in StorageJSON (omitted from Metadata),

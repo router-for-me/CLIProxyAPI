@@ -110,6 +110,10 @@ PackyCodeは当ソフトウェアのユーザーに特別割引を提供して�
 <td width="180"><a href="https://crab-ai.net/r/CLIPROXYAPI"><img src="./assets/crab.jpeg" alt="Crab AI" width="150"></a></td>
 <td><a href="https://crab-ai.net/r/CLIPROXYAPI">Crab AI</a> は、AIモデルのAPI中継とサブスクリプション自動チャージを一元提供するプラットフォームです。1つのAPIキーでGPT・Claude・Gemini・DeepSeekなどの主要モデルにシームレス接続。正規モデル・低価格・透明なレートを徹底し、主要AIサブスクの自動チャージにも対応しています（<strong>Plus 月額115元〜</strong>、多様な決済方法に対応）。<br>👉 専用リンク：<a href="https://crab-ai.net/r/CLIPROXYAPI">新規ユーザー初回チャージ 10% OFF</a></td>
 </tr>
+<tr>
+<td width="180"><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR"><img src="./assets/vmcard.png" alt="VMcard" width="150"></a></td>
+<td><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR">VMcard · AI サブスクリプション契約代行専用バーチャルカード</a> は、AI サブスクリプションの契約代行業者や API 中継サービスの運営者向けに、ChatGPT Plus/Pro、Claude、Gemini、Cursor などの契約や一括契約代行に対応しています。複数地域の Visa/Mastercard のカード番号帯（BIN）を提供し、USDT でのチャージ、一括発行、API による管理の自動化が可能です。発行手数料は1枚あたり1ドル、チャージ手数料は1%です。取引実績を添えて<a href="https://t.me/Vmcardio_yuki">営業担当者</a>にご連絡いただくと、優遇料率を申請できます。</td>
+</tr>
 </tbody>
 </table>
 

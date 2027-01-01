@@ -115,6 +115,10 @@ PackyCode provides special discounts for our software users: register using <a h
 <td width="180"><a href="https://crab-ai.net/r/CLIPROXYAPI"><img src="./assets/crab.jpeg" alt="Crab AI" width="150"></a></td>
 <td><a href="https://crab-ai.net/r/CLIPROXYAPI">Crab AI</a> is an all-in-one AI API relay and automated subscription top-up platform. Access GPT, Claude, Gemini, DeepSeek, and other leading models seamlessly with a single API key—genuine models, transparent low rates, and no hidden markups. Automated top-ups for major AI subscriptions are also supported, with Plus starting from CNY 115/mo and flexible payment options.<br>👉 Exclusive Link: <a href="https://crab-ai.net/r/CLIPROXYAPI">Get 10% off your first top-up as a new user</a></td>
 </tr>
+<tr>
+<td width="180"><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR"><img src="./assets/vmcard.png" alt="VMcard" width="150"></a></td>
+<td><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR">VMcard · Virtual Cards for AI Subscription Resellers</a> serves AI subscription resellers and API relay operators who manage subscriptions for clients, including bulk purchases of ChatGPT Plus/Pro, Claude, Gemini, Cursor, and more. VMcard offers Visa and Mastercard BINs from multiple regions, USDT top-ups, bulk card issuance, and automated management via API. Cards cost $1 each, and the top-up fee is 1%. Share your transaction history with the <a href="https://t.me/Vmcardio_yuki">business manager</a> to apply for custom rates.</td>
+</tr>
 </tbody>
 </table>
 

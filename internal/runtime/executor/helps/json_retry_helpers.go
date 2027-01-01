@@ -117,17 +117,7 @@ func MaxRetryDelayWithHeaders(headers http.Header, errorBody []byte, now time.Ti
 	}
 
 	observeMessageDurations := func(message string) {
-		if message == "" {
-			return
-		}
-		for _, matches := range reGoogleMessageRetryDuration.FindAllStringSubmatch(message, -1) {
-			if len(matches) < 2 || matches[1] == "" {
-				continue
-			}
-			if duration, errParse := time.ParseDuration(strings.ToLower(matches[1])); errParse == nil {
-				observe(duration)
-			}
-		}
+		observeGoogleMessageRetryDurations(message, observe)
 	}
 
 	observePartialRaw := func(raw string) {
@@ -191,6 +181,54 @@ func MaxRetryDelayWithHeaders(headers http.Header, errorBody []byte, now time.Ti
 		observe(*delay)
 	}
 	return maxDelay
+}
+
+// MaxAntigravityNotFoundRetryDelayWithHeaders returns the largest valid retry
+// delay observed across headers and every element of an Antigravity 404 error
+// envelope (including sibling array details), without changing non-404
+// error-object precedence in MaxRetryDelayWithHeaders.
+func MaxAntigravityNotFoundRetryDelayWithHeaders(headers http.Header, errorBody []byte, now time.Time) *time.Duration {
+	maxDelay := MaxRetryDelayWithHeaders(headers, errorBody, now)
+	observe := func(d time.Duration) {
+		if d < 0 {
+			return
+		}
+		if maxDelay == nil || d > *maxDelay {
+			val := d
+			maxDelay = &val
+		}
+	}
+	for _, detail := range collectGoogleErrorDetailItems(errorBody) {
+		switch strings.TrimSpace(detail.Get("@type").String()) {
+		case "type.googleapis.com/google.rpc.RetryInfo":
+			if duration, ok := parseStructuredRetryDelayField(detail, true, "retryDelay", "retry_delay"); ok {
+				observe(duration)
+			}
+		case "type.googleapis.com/google.rpc.ErrorInfo":
+			if duration, ok := parseStructuredRetryDelayField(detail, true, "metadata.quotaResetDelay", "metadata.quota_reset_delay"); ok {
+				observe(duration)
+			}
+		case "type.googleapis.com/google.rpc.LocalizedMessage":
+			if msgRes := detail.Get("message"); msgRes.Type == ojson.String {
+				observeGoogleMessageRetryDurations(strings.TrimSpace(msgRes.String()), observe)
+			}
+		}
+	}
+	return maxDelay
+}
+
+func observeGoogleMessageRetryDurations(message string, observe func(time.Duration)) {
+	if message == "" {
+		return
+	}
+	for _, matches := range reGoogleMessageRetryDuration.FindAllStringSubmatch(message, -1) {
+		if len(matches) < 2 || matches[1] == "" {
+			continue
+		}
+		if duration, errParse := time.ParseDuration(strings.ToLower(matches[1])); errParse == nil {
+			observe(duration)
+		}
+	}
 }
 
 func isJSONWhitespace(b byte) bool {
@@ -369,6 +407,47 @@ func parseStructuredRetryDelayField(detail ojson.Result, allowZero bool, paths .
 		}
 	}
 	return 0, false
+}
+
+func collectGoogleErrorDetailItems(errorBody []byte) []ojson.Result {
+	trimmed := bytes.TrimSpace(errorBody)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	collectFromValid := func(raw []byte) []ojson.Result {
+		if !ojson.ValidBytes(raw) {
+			return nil
+		}
+		var items []ojson.Result
+		appendFromObj := func(obj ojson.Result) {
+			if !obj.IsObject() {
+				return
+			}
+			for _, path := range []string{"details", "error.details", "response.details", "response.error.details"} {
+				candidate := obj.Get(path)
+				if candidate.Exists() && candidate.IsArray() {
+					items = append(items, candidate.Array()...)
+				}
+			}
+		}
+		root := ojson.ParseBytes(raw)
+		if root.IsArray() {
+			for _, elem := range root.Array() {
+				appendFromObj(elem)
+			}
+		} else {
+			appendFromObj(root)
+		}
+		return items
+	}
+	if items := collectFromValid(trimmed); len(items) > 0 {
+		return items
+	}
+	unwrapped := UnwrapGoogleRPCErrorObjectBytes(trimmed)
+	if len(unwrapped) == 0 {
+		return nil
+	}
+	return collectFromValid(unwrapped)
 }
 
 func parseLastGoogleStructuredRetryDelay(errorBody []byte, allowZero bool) *time.Duration {

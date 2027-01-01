@@ -327,10 +327,7 @@ func TestClaudeThreadBetasSharedAcrossScopedCopiesAndIsolated(t *testing.T) {
 					otherAuth.Attributes["base_url"] = "https://other.example.com"
 				}
 				_, errExecute := second.Execute(ctx, otherAuth, request, otherOpts)
-				var requestErr cliproxyexecutor.RequestScopedError
-				if errExecute == nil || !errors.As(errExecute, &requestErr) || !requestErr.IsRequestScoped() {
-					t.Errorf("%s isolation error = %v, want request-scoped missing Thread", isolated, errExecute)
-				}
+				assertClaudeThreadNotFoundError(t, errExecute)
 			}
 			if calls != 2 {
 				t.Fatalf("upstream requests = %d, want no sends for foreign Thread state", calls)
@@ -374,8 +371,9 @@ func TestClaudeThreadRejectsChangedBetaPolicy(t *testing.T) {
 			request.Payload = []byte(`{"model":"claude-opus-5","thread":{"type":"continue","previous_message_id":"msg_thread_1"},"messages":[{"role":"user","content":"second"}]}`)
 			_, errExecute := executor.WithConfig(cfg).Execute(ctx, auth, request, opts)
 			var requestErr cliproxyexecutor.RequestScopedError
-			if errExecute == nil || !errors.As(errExecute, &requestErr) || !requestErr.IsRequestScoped() {
-				t.Fatalf("changed beta policy error = %v, want request-scoped replay requirement", errExecute)
+			var statusErr interface{ StatusCode() int }
+			if errExecute == nil || !errors.As(errExecute, &requestErr) || !requestErr.IsRequestScoped() || !errors.As(errExecute, &statusErr) || statusErr.StatusCode() != http.StatusConflict {
+				t.Fatalf("changed beta policy error = %v, want request-scoped 409 conflict", errExecute)
 			}
 			if calls != 1 {
 				t.Fatalf("sent %d requests, want no send that violates configured beta policy", calls)

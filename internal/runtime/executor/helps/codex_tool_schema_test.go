@@ -973,7 +973,7 @@ func TestNormalizeCodexToolIntegerTypes_CodexClientToolFieldTypes(t *testing.T) 
 	})
 
 	t.Run("codex user agent normalizes specified fields", func(t *testing.T) {
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0 (Mac OS 26.5.2; arm64)"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0 (Mac OS 26.5.2; arm64)"}}
 		out := NormalizeCodexToolIntegerTypes(input, headers)
 
 		toolMap := make(map[string]ojson.Result)
@@ -1035,7 +1035,7 @@ func TestNormalizeCodexToolIntegerTypes_CodexClientToolFieldTypes(t *testing.T) 
 				}
 			]
 		}`)
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 		out := NormalizeCodexToolIntegerTypes(dupInput, headers)
 		arr := ojson.GetBytes(out, "tools.0.parameters.properties.duration_ms.type").Array()
 		if len(arr) != 2 || arr[0].String() != "integer" || arr[1].String() != "null" {
@@ -1058,7 +1058,7 @@ func TestNormalizeCodexToolIntegerTypes_CodexClientToolFieldTypes(t *testing.T) 
 				}
 			]
 		}`)
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 		out := NormalizeCodexToolIntegerTypes(claudeInput, headers)
 		if got := ojson.GetBytes(out, "tools.0.input_schema.properties.yield_time_ms.type").String(); got != "integer" {
 			t.Errorf("claude tool yield_time_ms type = %q, want integer", got)
@@ -1114,7 +1114,7 @@ func TestNormalizeCodexToolIntegerTypes_CodexClientToolFieldTypes(t *testing.T) 
 				}
 			]
 		}`)
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 		out := NormalizeCodexToolIntegerTypes(schemaInput, headers)
 		if !ojson.GetBytes(out, "tools.0.parameters.properties.regex_field.pattern").Exists() {
 			t.Errorf("NormalizeCodexToolIntegerTypes should not strip pattern")
@@ -1180,7 +1180,7 @@ func TestNormalizeCodexToolIntegerTypes_CodexClientToolFieldTypes(t *testing.T) 
 				}
 			]
 		}`)
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 		out := NormalizeCodexToolIntegerTypes(mcpInput, headers)
 		toolMap := make(map[string]ojson.Result)
 		for _, tool := range ojson.GetBytes(out, "tools").Array() {

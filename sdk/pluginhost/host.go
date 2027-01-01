@@ -349,6 +349,15 @@ func (h *Host) RegisteredPlugins() []RegisteredPluginInfo {
 	return h.inner.RegisteredPlugins()
 }
 
+// PluginStatus reports whether plugin id is active in the current runtime snapshot
+// and whether it is currently fused.
+func (h *Host) PluginStatus(id string) (registered bool, fused bool) {
+	if h == nil || h.inner == nil {
+		return false, false
+	}
+	return h.inner.PluginStatus(id)
+}
+
 func runtimeConfigToInternalConfig(cfg RuntimeConfig) *internalconfig.Config {
 	out := &internalconfig.Config{
 		SDKConfig: internalconfig.SDKConfig{

@@ -3223,12 +3223,17 @@ func (resolver claudeMCPAliasResolver) resolve(name string) (string, bool, error
 // using the per-request map produced by remapOAuthToolNames. Names outside the
 // request-local generated MCP server are passed through unchanged.
 func reverseRemapOAuthToolNames(body []byte, reverseMap map[string]string) ([]byte, error) {
-	if len(reverseMap) == 0 {
-		return body, nil
+	updated, _, err := reverseRemapOAuthToolNamesAtPath(body, "content", reverseMap)
+	return updated, err
+}
+
+func reverseRemapOAuthToolNamesAtPath(body []byte, contentPath string, reverseMap map[string]string) ([]byte, bool, error) {
+	if len(reverseMap) == 0 || contentPath == "" {
+		return body, false, nil
 	}
-	content := ojson.GetBytesNoCopy(body, "content")
+	content := ojson.GetBytesNoCopy(body, contentPath)
 	if !content.Exists() || !content.IsArray() {
-		return body, nil
+		return body, false, nil
 	}
 	resolver := newClaudeMCPAliasResolver(reverseMap)
 	var doc *ojson.Doc
@@ -3253,7 +3258,7 @@ func reverseRemapOAuthToolNames(body []byte, reverseMap map[string]string) ([]by
 				return false
 			}
 			if matched {
-				path := fmt.Sprintf("content.%d.name", index.Int())
+				path := fmt.Sprintf("%s.%d.name", contentPath, index.Int())
 				setField(path, origName)
 			}
 		case "tool_reference":
@@ -3264,7 +3269,7 @@ func reverseRemapOAuthToolNames(body []byte, reverseMap map[string]string) ([]by
 				return false
 			}
 			if matched {
-				path := fmt.Sprintf("content.%d.tool_name", index.Int())
+				path := fmt.Sprintf("%s.%d.tool_name", contentPath, index.Int())
 				setField(path, origName)
 			}
 		case "tool_result":
@@ -3281,7 +3286,7 @@ func reverseRemapOAuthToolNames(body []byte, reverseMap map[string]string) ([]by
 						return false
 					}
 					if matched {
-						path := fmt.Sprintf("content.%d.content.%d.tool_name", index.Int(), nestedIndex.Int())
+						path := fmt.Sprintf("%s.%d.content.%d.tool_name", contentPath, index.Int(), nestedIndex.Int())
 						setField(path, origName)
 					}
 					return true
@@ -3301,7 +3306,7 @@ func reverseRemapOAuthToolNames(body []byte, reverseMap map[string]string) ([]by
 						return false
 					}
 					if matched {
-						path := fmt.Sprintf("content.%d.content.tool_references.%d.tool_name", index.Int(), refIndex.Int())
+						path := fmt.Sprintf("%s.%d.content.tool_references.%d.tool_name", contentPath, index.Int(), refIndex.Int())
 						setField(path, origName)
 					}
 					return true
@@ -3311,12 +3316,12 @@ func reverseRemapOAuthToolNames(body []byte, reverseMap map[string]string) ([]by
 		return resolveErr == nil
 	})
 	if resolveErr != nil {
-		return body, resolveErr
+		return body, false, resolveErr
 	}
 	if !changed || doc == nil {
-		return body, nil
+		return body, false, nil
 	}
-	return doc.Bytes(), nil
+	return doc.Bytes(), true, nil
 }
 
 // reverseRemapOAuthToolNamesFromStreamLine reverses the tool name mapping for SSE
@@ -3330,9 +3335,33 @@ func reverseRemapOAuthToolNamesFromStreamLine(line []byte, reverseMap map[string
 		return line, nil
 	}
 
+	trimmedLine := bytes.TrimSpace(line)
+	hasDataPrefix := bytes.HasPrefix(trimmedLine, []byte("data:"))
 	contentBlock := ojson.GetBytesNoCopy(payload, "content_block")
 	if !contentBlock.Exists() {
-		return line, nil
+		var contentPath string
+		switch ojson.GetBytesNoCopy(payload, "type").String() {
+		case "message_start":
+			contentPath = "message.content"
+		case "message":
+			if hasDataPrefix {
+				return line, nil
+			}
+			contentPath = "content"
+		default:
+			return line, nil
+		}
+		updatedPayload, changed, errAtPath := reverseRemapOAuthToolNamesAtPath(payload, contentPath, reverseMap)
+		if errAtPath != nil {
+			return line, errAtPath
+		}
+		if !changed {
+			return line, nil
+		}
+		if hasDataPrefix {
+			return append([]byte("data: "), updatedPayload...), nil
+		}
+		return updatedPayload, nil
 	}
 
 	resolver := newClaudeMCPAliasResolver(reverseMap)
@@ -3414,6 +3443,80 @@ func reverseRemapOAuthToolNamesFromStreamLine(line []byte, reverseMap map[string
 		return append([]byte("data: "), updated...), nil
 	}
 	return updated, nil
+}
+
+// restoreClaudeOAuthToolNamesFromSSEEvent restores OAuth MCP tool aliases once
+// per complete SSE event (single-line or multi-line data:) or raw JSON message
+// (single-line or multi-line). Callers must invoke this instead of running
+// line-by-line restoration beforehand to avoid double-unmapping or corrupting
+// interior lines of multi-line tool_use inputs.
+func restoreClaudeOAuthToolNamesFromSSEEvent(rawEvent []byte, reverseMap map[string]string) ([]byte, error) {
+	if len(reverseMap) == 0 || len(rawEvent) == 0 {
+		return rawEvent, nil
+	}
+	lines := bytes.Split(rawEvent, []byte("\n"))
+	var dataLines [][]byte
+	for _, line := range lines {
+		trimmed := bytes.TrimSpace(line)
+		if !bytes.HasPrefix(trimmed, []byte("data:")) {
+			continue
+		}
+		payload := bytes.TrimSpace(trimmed[len("data:"):])
+		if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
+			dataLines = append(dataLines, payload)
+		}
+	}
+	if len(dataLines) == 0 {
+		trimmed := bytes.TrimSpace(rawEvent)
+		if !bytes.HasPrefix(trimmed, []byte("{")) || !ojson.ValidBytes(trimmed) {
+			return rawEvent, nil
+		}
+		restored, errRestore := reverseRemapOAuthToolNamesFromStreamLine(trimmed, reverseMap)
+		if errRestore != nil {
+			return rawEvent, errRestore
+		}
+		if bytes.Equal(restored, trimmed) {
+			return rawEvent, nil
+		}
+		return append(restored, '\n'), nil
+	}
+	joined := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+	if len(joined) == 0 || !ojson.ValidBytes(joined) {
+		return rawEvent, nil
+	}
+	prefixed := append([]byte("data: "), joined...)
+	restoredPrefixed, errRestore := reverseRemapOAuthToolNamesFromStreamLine(prefixed, reverseMap)
+	if errRestore != nil {
+		return rawEvent, errRestore
+	}
+	if bytes.Equal(restoredPrefixed, prefixed) {
+		return rawEvent, nil
+	}
+	restored := bytes.TrimSpace(bytes.TrimPrefix(restoredPrefixed, []byte("data:")))
+	var rebuilt bytes.Buffer
+	wroteData := false
+	for _, line := range lines {
+		trimmed := bytes.TrimSpace(line)
+		if bytes.HasPrefix(trimmed, []byte("data:")) {
+			if !wroteData {
+				for _, rLine := range bytes.Split(restored, []byte("\n")) {
+					rebuilt.WriteString("data: ")
+					rebuilt.Write(bytes.TrimRight(rLine, "\r"))
+					rebuilt.WriteByte('\n')
+				}
+				wroteData = true
+			}
+			continue
+		}
+		cleanLine := bytes.TrimRight(line, "\r")
+		if len(cleanLine) == 0 {
+			continue
+		}
+		rebuilt.Write(cleanLine)
+		rebuilt.WriteByte('\n')
+	}
+	rebuilt.WriteByte('\n')
+	return rebuilt.Bytes(), nil
 }
 
 func applyClaudeToolPrefix(body []byte, prefix string) []byte {

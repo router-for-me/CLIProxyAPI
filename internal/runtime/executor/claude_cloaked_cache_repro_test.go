@@ -255,7 +255,11 @@ func TestClaudeCloakedMultiTurnPrefixStability(t *testing.T) {
 		}
 		capturedBodies = append(capturedBodies, body)
 		call++
-		response := fmt.Sprintf(`{"id":"msg_%d","type":"message","model":"claude-opus-5","role":"assistant","content":[{"type":"text","text":"Understood."}],"usage":{"input_tokens":10,"output_tokens":2}}`, call)
+		responseText := "Understood."
+		if call == 3 {
+			responseText = "Here is the answer to question 2."
+		}
+		response := fmt.Sprintf(`{"id":"msg_%d","type":"message","model":"claude-opus-5","role":"assistant","content":[{"type":"text","text":%q}],"usage":{"input_tokens":10,"output_tokens":2}}`, call, responseText)
 		header := make(http.Header)
 		header.Set("Content-Type", "application/json")
 		header.Set("request-id", fmt.Sprintf("req_upstream_%d", call))
