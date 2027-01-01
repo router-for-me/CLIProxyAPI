@@ -132,22 +132,26 @@ func claudeCompactionSummaryStateFromContext(ctx context.Context) *claudeCompact
 }
 
 func validateAndExtractClaudeCompactionSummary(payload []byte) (string, error) {
-	stopReasonNode := ojson.GetBytesNoCopy(payload, "stop_reason")
-	stopReason := ""
-	if stopReasonNode.Type == ojson.String {
-		stopReason = strings.ToLower(strings.TrimSpace(stopReasonNode.String()))
+	if !ojson.ValidBytes(payload) {
+		return "", fmt.Errorf("compaction summary is not valid JSON")
 	}
-	switch stopReason {
-	case "end_turn", "stop_sequence":
+	if ojson.GetBytesNoCopy(payload, "error").Type != ojson.Null || ojson.GetBytesNoCopy(payload, "type").Str == "error" {
+		return "", fmt.Errorf("compaction summary contains an upstream error")
+	}
+	stopReasonNode := ojson.GetBytesNoCopy(payload, "stop_reason")
+	// Gateways may omit stop_reason, but an explicit null or non-string is invalid.
+	if stopReasonNode.Exists() && stopReasonNode.Type != ojson.String {
+		return "", fmt.Errorf("compaction summary stop_reason must be a string")
+	}
+	switch stopReason := strings.ToLower(strings.TrimSpace(stopReasonNode.Str)); stopReason {
+	case "", "end_turn", "stop_sequence":
 	default:
-		if stopReason == "" {
-			stopReason = "missing"
-		}
 		return "", fmt.Errorf("compaction summary stop_reason is %q, want \"end_turn\" or \"stop_sequence\"", stopReason)
 	}
+	// A Claude content array is authoritative, even when empty or invalid.
 	content := ojson.GetBytesNoCopy(payload, "content")
 	if !content.IsArray() {
-		return "", fmt.Errorf("extract summary: no summary text found in upstream response")
+		return helps.ExtractGatewayCompactionSummary(payload)
 	}
 	var textParts []string
 	for _, block := range content.Array() {

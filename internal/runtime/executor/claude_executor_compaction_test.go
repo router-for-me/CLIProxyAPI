@@ -22,6 +22,81 @@ const (
 	claudeCompactionSummaryText   = "Sealed summary of the build."
 )
 
+func TestClaudeCompactionSummaryFormats_Issue9465(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{"claude without stop_reason", `{"id":"msg_1","model":"claude-opus-5-6","type":"message","role":"assistant","content":[{"type":"text","text":"Summary."}]}`},
+		{"openai chat", `{"choices":[{"message":{"role":"assistant","content":"Summary."},"finish_reason":"stop"}]}`},
+		{"openai responses", `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Summary."}]}]}`},
+		{"gemini", `{"candidates":[{"content":{"parts":[{"text":"Summary."}]},"finishReason":"STOP"}]}`},
+		{"claude empty stop_reason", `{"content":[{"type":"text","text":"Summary."}],"stop_reason":""}`},
+		{"chat without finish_reason", `{"choices":[{"message":{"content":"Summary."}}]}`},
+		{"responses without status", `{"output":[{"type":"reasoning"},{"type":"message","content":"Summary."}]}`},
+		{"gemini without finishReason", `{"candidates":[{"content":{"parts":[{"thought":true,"text":"Thought."},{"text":"Summary."}]}}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			defer server.Close()
+
+			auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL}}
+			resp, _, errRun := runCompactionMode(t.Context(), NewClaudeExecutor(&config.Config{}), auth, "claude-opus-5-6", false, "responses/compact")
+			if errRun != nil {
+				t.Fatalf("Execute() error = %v", errRun)
+			}
+			capsule := ojson.GetBytesNoCopy(resp.Payload, "output.0.encrypted_content").String()
+			if got, err := helps.UnsealAntigravityCompaction(capsule); err != nil || got != "Summary." {
+				t.Fatalf("unsealed summary = (%q, %v), want (Summary., nil)", got, err)
+			}
+		})
+	}
+}
+
+func TestClaudeCompactionRejectsInvalidSummaries_Issue9465(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{"claude max_tokens", `{"stop_reason":"max_tokens","content":[{"type":"text","text":"Partial"}]}`},
+		{"claude tool_use", `{"content":[{"type":"text","text":"Partial"},{"type":"tool_use","name":"read"}]}`},
+		{"claude blank", `{"content":[{"type":"text","text":" \n "}]}`},
+		{"claude stop_reason overrides chat", `{"stop_reason":"refusal","choices":[{"message":{"content":"Partial"}}]}`},
+		{"claude empty content overrides chat", `{"content":[],"choices":[{"message":{"content":"Partial"}}]}`},
+		{"chat length", `{"choices":[{"message":{"content":"Partial"},"finish_reason":"length"}]}`},
+		{"chat content_filter", `{"choices":[{"message":{"content":"Partial"},"finish_reason":"content_filter"}]}`},
+		{"chat tool_calls", `{"choices":[{"message":{"content":"Partial","tool_calls":[{"type":"function"}]},"finish_reason":"stop"}]}`},
+		{"chat function_call", `{"choices":[{"message":{"content":"Partial","function_call":{"name":"read"}}}]}`},
+		{"chat blank", `{"choices":[{"message":{"content":" \t "}}]}`},
+		{"responses incomplete", `{"status":"incomplete","output":[{"type":"message","content":"Partial"}]}`},
+		{"responses failed", `{"status":"failed","output":[{"type":"message","content":"Partial"}]}`},
+		{"responses cancelled", `{"status":"cancelled","output":[{"type":"message","content":"Partial"}]}`},
+		{"responses function_call", `{"status":"completed","output":[{"type":"message","content":"Partial"},{"type":"function_call"}]}`},
+		{"responses tool without status", `{"output":[{"type":"custom_tool_call"},{"type":"message","content":"Partial"}]}`},
+		{"responses incomplete item", `{"output":[{"type":"message","status":"incomplete","content":"Partial"}]}`},
+		{"responses blank", `{"status":"completed","output":[{"type":"message","content":" "}]}`},
+		{"gemini MAX_TOKENS", `{"candidates":[{"content":{"parts":[{"text":"Partial"}]},"finishReason":"MAX_TOKENS"}]}`},
+		{"gemini SAFETY", `{"candidates":[{"content":{"parts":[{"text":"Partial"}]},"finishReason":"SAFETY"}]}`},
+		{"gemini functionCall", `{"candidates":[{"content":{"parts":[{"text":"Partial"},{"functionCall":{"name":"read"}}]},"finishReason":"STOP"}]}`},
+		{"gemini blank", `{"candidates":[{"content":{"parts":[{"text":" "}]}}]}`},
+		{"empty", ""},
+		{"whitespace", " \n "},
+		{"unrecognized", `{"message":"Partial"}`},
+		{"error", `{"error":{"message":"failed"}}`},
+		{"error with text", `{"error":{"message":"failed"},"choices":[{"message":{"content":"Partial"}}]}`},
+		{"truncated JSON", `{"content":[{"type":"text","text":"Partial"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := validateAndExtractClaudeCompactionSummary([]byte(tc.reply)); err == nil || got != "" {
+				t.Fatalf("summary = (%q, %v), want empty text and an error", got, err)
+			}
+		})
+	}
+}
+
 func TestClaudeExecutor_CompactionTriggerReturnsSingleCompactionItem(t *testing.T) {
 	var seen []byte
 	server := httptest.NewServer(claudeCompactionUpstream(t, &seen))
