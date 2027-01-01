@@ -39,7 +39,20 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 	}
 	_, targetHadOAuthProvider := target.Metadata["oauth_provider"]
 	_, targetHadPortal := target.Metadata["portal"]
+	// Resolve the incoming owner before copying any existing fields. CLI
+	// logins carry the new account on storage, browser logins also in metadata.
+	codexLogin := IsCodexAuthRecord(target)
+	sameCodexOwner := false
+	if codexLogin {
+		if storage, ok := target.Storage.(*codex.CodexTokenStorage); ok && storage != nil && strings.TrimSpace(storage.AccountID) != "" {
+			target.Metadata["account_id"] = storage.AccountID
+		}
+		sameCodexOwner = codex.SameDaybreakOwner(target.Metadata, existingMap)
+	}
 	for k, v := range existingMap {
+		if codexLogin && (k == "account_id" || k == "email" || (k == "daybreak_blue" && !sameCodexOwner)) {
+			continue
+		}
 		if IsAuthTokenPayloadKey(k) {
 			continue
 		}

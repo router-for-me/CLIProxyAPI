@@ -47,6 +47,114 @@ func pauseAuthSnapshot(t *testing.T, w *Watcher, force bool) func() {
 	return finish
 }
 
+func TestPersistedAuthRelativeDirPluginReload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const dir = "./auths"
+	if errMkdir := os.MkdirAll(filepath.Join(dir, "nested"), 0o700); errMkdir != nil {
+		t.Fatal(errMkdir)
+	}
+	parser := &fileDeleteTestParser{}
+	w := &Watcher{authDir: dir, config: &config.Config{AuthDir: dir}, pluginAuthParser: parser, authQueue: make(chan AuthUpdate, 4)}
+	for id, name := range map[string]string{"old": "account.json", "neighbor": "other.json", "nested": "nested/account.json"} {
+		path := filepath.Join(dir, name)
+		if errWrite := os.WriteFile(path, []byte(`{"type":"codex","ids":["`+id+`"]}`), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		auths, errSnapshot := w.SnapshotAuthFile(path)
+		if errSnapshot != nil || len(auths) != 1 {
+			t.Fatalf("snapshot %s: got %d auths, err=%v", name, len(auths), errSnapshot)
+		}
+		w.DispatchPersistedAuthUpdate(AuthUpdate{Action: AuthUpdateActionAdd, Auth: auths[0]})
+		update, ok := takeQueuedAuthUpdate(w, id)
+		if !ok || update.Auth == nil || !filepath.IsAbs(update.Auth.Attributes[coreauth.AttributePath]) || !update.Auth.SameFileSnapshot(auths[0]) {
+			t.Fatalf("persisted update lost identity or snapshot for %s", id)
+		}
+	}
+
+	event := fsnotify.Event{Name: filepath.Join(dir, "account.json"), Op: fsnotify.Write}
+	parser.err = os.ErrPermission
+	w.handleEvent(event)
+	if update, ok := takeQueuedAuthUpdate(w, "old"); !ok || update.Action != AuthUpdateActionDelete || w.currentAuths["old"] != nil {
+		t.Fatal("failed plugin read left the persisted login active")
+	}
+	parser.err = nil
+	if errWrite := os.WriteFile(event.Name, []byte(`{"type":"codex","ids":["new"]}`), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	w.handleEvent(event)
+	if len(w.currentAuths) != 3 || w.currentAuths["new"] == nil || w.currentAuths["neighbor"] == nil || w.currentAuths["nested"] == nil {
+		t.Fatal("recovery must replace only the affected login")
+	}
+}
+
+func TestPersistedAuthSupersedesFailedPluginRead(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "account.json")
+	if errWrite := os.WriteFile(path, []byte(`{"type":"codex"}`), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	w := &Watcher{authDir: dir, config: &config.Config{AuthDir: dir}, authQueue: make(chan AuthUpdate, 1)}
+	// Finish an upload after the watcher read the old file but before its parser returns.
+	w.SetPluginAuthParser(snapshotTestPluginParser(func(context.Context, pluginapi.AuthParseRequest) (*coreauth.Auth, bool, error) {
+		if errWrite := os.WriteFile(path, []byte(`{"type":"codex","prefix":"latest"}`), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		w.SetPluginAuthParser(nil)
+		auths, errSnapshot := w.SnapshotAuthFile(path)
+		if errSnapshot != nil || len(auths) != 1 {
+			t.Fatalf("upload snapshot: got %d auths, err=%v", len(auths), errSnapshot)
+		}
+		w.DispatchPersistedAuthUpdate(AuthUpdate{Action: AuthUpdateActionAdd, Auth: auths[0]})
+		return nil, true, os.ErrPermission
+	}))
+	w.handleEvent(fsnotify.Event{Name: path, Op: fsnotify.Write})
+	update, ok := takeQueuedAuthUpdate(w, "account.json")
+	if !ok || update.Action != AuthUpdateActionAdd || update.Auth == nil || update.Auth.Prefix != "latest" || w.currentAuths["account.json"] == nil {
+		t.Fatal("older plugin error displaced the newer upload")
+	}
+}
+
+func TestPersistedAuthSupersedesFailedScanReread(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const dir = "./auths"
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "account.json")
+	w := &Watcher{authDir: dir, config: &config.Config{AuthDir: dir}, authQueue: make(chan AuthUpdate, 1)}
+	write := func(prefix string) {
+		if err := os.WriteFile(path, []byte(`{"type":"codex","prefix":"`+prefix+`"}`), 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	upload := func(prefix string) {
+		write(prefix)
+		auths, err := w.SnapshotAuthFile(path)
+		if err != nil || len(auths) != 1 {
+			t.Errorf("snapshot: got %d auths, err=%v", len(auths), err)
+			return
+		}
+		w.DispatchPersistedAuthUpdate(AuthUpdate{Action: AuthUpdateActionAdd, Auth: auths[0]})
+	}
+	write("original")
+	w.addOrUpdateClient(path)
+	finish := pauseAuthSnapshot(t, w, false)
+	upload("intermediate")
+	var reread string
+	w.SetPluginAuthParser(snapshotTestPluginParser(func(_ context.Context, req pluginapi.AuthParseRequest) (*coreauth.Auth, bool, error) {
+		reread = req.Path
+		w.SetPluginAuthParser(nil)
+		upload("original")
+		return nil, true, os.ErrPermission
+	}))
+	finish()
+	update, ok := takeQueuedAuthUpdate(w, "account.json")
+	current := w.currentAuths["account.json"]
+	if !filepath.IsAbs(reread) || !ok || update.Auth == nil || update.Auth.Prefix != "original" || current == nil || current.Prefix != "original" {
+		t.Fatalf("scan reread %q lost the latest upload", reread)
+	}
+}
+
 func TestRefreshAuthStatePreservesConcurrentFileLifecycle(t *testing.T) {
 	for _, action := range []string{"add", "delete", "persisted"} {
 		t.Run(action, func(t *testing.T) {

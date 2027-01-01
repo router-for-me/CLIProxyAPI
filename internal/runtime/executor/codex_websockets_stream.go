@@ -93,6 +93,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		}
 	}
 
+	sess.discardStaleGrant(auth)
 	prepared, err := e.prepareCodexWebsocketStream(ctx, auth, req, opts, sess)
 	if err != nil {
 		unlockStreamSession()
@@ -164,7 +165,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	}
 	var upstreamHeaders http.Header
 	if respHS != nil {
-		upstreamHeaders = respHS.Header.Clone()
+		upstreamHeaders = helps.CodexResponseHeaders(respHS.Header)
 		if !cliproxyexecutor.DownstreamWebsocket(ctx) {
 			stripWebsocketUpgradeResponseHeaders(upstreamHeaders)
 		}
@@ -175,7 +176,8 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			return nil, codexWebsocketTurnEventID(errDial, originalPayload)
 		}
 		bodyErr := recordWebsocketDialFailure(ctx, e.cfg, wsReqLog, respHS, errDial)
-		if opts.ExecutionLifecycle == nil && !cliproxyexecutor.DownstreamWebsocket(ctx) && shouldFallbackCodexHTTPOnDialFailure(respHS) {
+		stop := cliproxyauth.CodexPolicyStopCode(statusErr{msg: string(bodyErr)}) != ""
+		if !stop && opts.ExecutionLifecycle == nil && !cliproxyexecutor.DownstreamWebsocket(ctx) && shouldFallbackCodexHTTPOnDialFailure(respHS) {
 			fellBackToHTTP = true
 			unlockStreamSession()
 			return e.CodexExecutor.ExecuteStream(ctx, auth, req, opts)
@@ -184,7 +186,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			cliproxyexecutor.MarkUpstreamAttempt(ctx)
 			reporter.Upstream.ObserveWebsocket(wsURL)
 		}
-		if respHS != nil && respHS.StatusCode == http.StatusUpgradeRequired {
+		if !stop && respHS != nil && respHS.StatusCode == http.StatusUpgradeRequired {
 			unlockStreamSession()
 			return nil, statusErr{code: respHS.StatusCode, msg: string(bodyErr)}
 		}
@@ -223,6 +225,14 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			unlockStreamSession()
 			return nil, codexWebsocketTurnEventID(errLoss, originalPayload)
 		}
+	}
+	if errAccess := prepared.binding.validate(ctx, wsHeaders, sess); errAccess != nil {
+		sess.clearActive(conn, readCh)
+		if isEphemeralSession {
+			closeCodexWebsocketSession(sess, "model_access_changed")
+		}
+		unlockStreamSession()
+		return nil, errAccess
 	}
 	effortUpdate := sess.inheritEffort(reporter, clientBody)
 	prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)
@@ -270,7 +280,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			// Retry once with a new websocket connection for the same execution session.
 			connRetry, closerRetry, respHSRetry, errDialRetry := e.ensureUpstreamConnWithSIWC(ctx, auth, sess, authID, wsURL, wsHeaders, useSIWC)
 			if errDialRetry != nil || connRetry == nil {
-				_ = recordWebsocketDialRetryFailure(ctx, e.cfg, wsReqLog, respHSRetry, errDialRetry)
+				errDialRetry = codexWebsocketRedialError(ctx, e.cfg, wsReqLog, respHSRetry, errDialRetry)
 				sess.clearActive(conn, readCh)
 				sess.reqMu.Unlock()
 				return nil, errDialRetry
@@ -302,6 +312,11 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			})
 			recordAPIWebsocketHandshake(ctx, e.cfg, respHSRetry)
 			reporter.StartResponseTTFT()
+			if errAccess := prepared.binding.validate(ctx, wsHeaders, sess); errAccess != nil {
+				sess.clearActive(conn, readCh)
+				unlockStreamSession()
+				return nil, errAccess
+			}
 			prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)
 			cliproxyexecutor.MarkUpstreamAttempt(ctx)
 			if errSendRetry := writeCodexWebsocketMessage(sess, conn, wsReqBody); errSendRetry != nil {
@@ -441,7 +456,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				continue
 			}
 
-			payload = bytes.TrimSpace(payload)
+			payload = sanitizeCodexChallenge(bytes.TrimSpace(payload))
 			if len(payload) == 0 {
 				if !windowOpen {
 					break
@@ -776,7 +791,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				continue
 			}
 
-			payload = bytes.TrimSpace(payload)
+			payload = sanitizeCodexChallenge(bytes.TrimSpace(payload))
 			if len(payload) == 0 {
 				continue
 			}
@@ -937,6 +952,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 // codexWebsocketPrepared contains the request pipeline output shared by the
 // ordinary per-response stream and subsequent creates on a duplex connection.
 type codexWebsocketPrepared struct {
+	binding              *codexCatalogBinding
 	from                 sdktranslator.Format
 	responseFormat       sdktranslator.Format
 	to                   sdktranslator.Format
@@ -1101,7 +1117,7 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if err = persistent.Apply(ctx, doc, req, opts, false); err != nil {
 		return nil, err
 	}
-	helps.FinalizePayloadDoc(ctx, doc)
+	binding := finalizeCodexRequest(ctx, doc, req.Payload, auth, useSIWC)
 	body := doc.Bytes()
 	if errMarker := helps.ValidateCodexSessionInstructionMarker(body, from); errMarker != nil {
 		return nil, errMarker
@@ -1112,12 +1128,17 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	upstreamModel := strings.TrimSpace(doc.Get("model").String())
 	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, preserveNativeOutput, opts.Headers)
 	applyCodexRoutingHint(ctx, wsHeaders, auth, upstreamModel, body, opts.Headers)
-	applyModelHeaderOverrides(wsHeaders, upstreamModel)
+	reusable := sess.matchingTarget(ctx, e.cfg, auth, wsURL, useSIWC)
+	applyCodexModelHeaders(ctx, auth, wsHeaders, upstreamModel, reusable)
+	if errAccess := binding.validate(ctx, wsHeaders, reusable); errAccess != nil {
+		return nil, errAccess
+	}
 	if errValidate := helps.ValidateCodexHostedImageGenerationDoc(ojson.NewDoc(body), wsHeaders, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
 		return nil, errValidate
 	}
 
 	return &codexWebsocketPrepared{
+		binding:              binding,
 		from:                 from,
 		responseFormat:       responseFormat,
 		to:                   to,

@@ -13,59 +13,66 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-const copilotCatalogRetryDelay = 5 * time.Minute
-const copilotCatalogWorkers = 4
+const catalogRetryDelay = 5 * time.Minute
+const catalogWorkers = 4
 
 var errCopilotCatalogSuperseded = errors.New("copilot: catalog refresh superseded")
 
 // Discovery has a separate worker pool. A stalled directory request
 // cannot consume the shared credential refresh pool or delay lifecycle hooks.
-type copilotCatalogRefresher struct {
+type catalogRefresher struct {
 	coreauth.NoopHook
+	provider   string
 	service    *Service
 	cancel     context.CancelFunc
 	done       chan struct{}
 	wake       chan struct{}
-	jobs       chan *copilotCatalogJob
-	results    chan *copilotCatalogJob
+	jobs       chan *catalogJob
+	results    chan *catalogJob
 	removeHook func()
 	pending    sync.Map // Auth IDs dirtied by lifecycle hooks.
 	// Only the scheduler goroutine accesses the following state.
-	waiting  []*copilotCatalogJob
-	states   map[string]*copilotCatalogState
-	inFlight map[string]*copilotCatalogJob
+	waiting  []*catalogJob
+	states   map[string]*catalogState
+	inFlight map[string]*catalogJob
 }
 
-type copilotCatalogIdentity struct {
-	epoch, credentialVersion           uint64
-	account, base, token, grant, proxy string
+type catalogIdentity struct {
+	epoch, credentialVersion                     uint64
+	account, base, token, grant, proxy, endpoint string
 }
 
-func copilotCatalogIdentityFor(auth *coreauth.Auth) copilotCatalogIdentity {
+func catalogIdentityFor(auth *coreauth.Auth) catalogIdentity {
 	account, _ := auth.Metadata["account_id"].(string)
 	base, _ := auth.Metadata["base_url"].(string)
 	token, _ := auth.Metadata["access_token"].(string)
 	grant, _ := auth.Metadata["refresh_token"].(string)
-	return copilotCatalogIdentity{auth.RegistrationEpoch, auth.CredentialVersion, account, base, token, grant, auth.ProxyURL}
+	identity := catalogIdentity{auth.RegistrationEpoch, auth.CredentialVersion, account, base, token, grant, auth.ProxyURL, auth.Attributes["base_url"]}
+	if auth.Provider == "codex" {
+		// The catalog belongs to the outer login, independently of SIWC.
+		identity.credentialVersion, identity.grant = 0, auth.CodexGrantFingerprint(false)
+	}
+	return identity
 }
 
-type copilotCatalogState struct {
-	identity copilotCatalogIdentity
+type catalogState struct {
+	identity catalogIdentity
 	catalog  *copilot.Catalog
+	codex    *coreauth.CodexCatalog
 	disabled bool
 	refresh  bool
 	retryAt  time.Time
 }
 
-type copilotCatalogJob struct {
+type catalogJob struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	auth      *coreauth.Auth
-	identity  copilotCatalogIdentity
+	identity  catalogIdentity
 	retryMeta bool
 }
 
-func (s *Service) startCopilotCatalogRefresh(ctx context.Context) *copilotCatalogRefresher {
+func (s *Service) startCopilotCatalogRefresh(ctx context.Context) *catalogRefresher {
 	if s == nil || s.coreManager == nil {
 		return nil
 	}
@@ -74,27 +81,32 @@ func (s *Service) startCopilotCatalogRefresh(ctx context.Context) *copilotCatalo
 	if s.copilotCatalogs != nil {
 		return s.copilotCatalogs
 	}
+	s.copilotCatalogs = s.startCatalogRefresh(ctx, copilot.Provider)
+	return s.copilotCatalogs
+}
+
+// Each provider has its own bounded worker pool and cancellation lifecycle.
+func (s *Service) startCatalogRefresh(ctx context.Context, provider string) *catalogRefresher {
 	ctx, cancel := context.WithCancel(ctx)
-	r := &copilotCatalogRefresher{
-		service: s, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1),
-		jobs: make(chan *copilotCatalogJob, 1), results: make(chan *copilotCatalogJob, 1),
-		states: make(map[string]*copilotCatalogState), inFlight: make(map[string]*copilotCatalogJob),
+	r := &catalogRefresher{
+		provider: provider, service: s, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1),
+		jobs: make(chan *catalogJob, 1), results: make(chan *catalogJob, 1),
+		states: make(map[string]*catalogState), inFlight: make(map[string]*catalogJob),
 	}
 	r.removeHook = s.coreManager.AddHook(r)
-	s.copilotCatalogs = r
 	go r.run(ctx)
 	return r
 }
 
 // The catalog refresher observes credential changes only.
-func (*copilotCatalogRefresher) NeedsOriginalRequestOnResult() bool { return false }
+func (*catalogRefresher) NeedsOriginalRequestOnResult() bool { return false }
 
-func (r *copilotCatalogRefresher) OnAuthRegistered(ctx context.Context, auth *coreauth.Auth) {
+func (r *catalogRefresher) OnAuthRegistered(ctx context.Context, auth *coreauth.Auth) {
 	r.OnAuthUpdated(ctx, auth)
 }
 
-func (r *copilotCatalogRefresher) OnAuthUpdated(_ context.Context, auth *coreauth.Auth) {
-	if auth == nil || auth.Provider != copilot.Provider {
+func (r *catalogRefresher) OnAuthUpdated(_ context.Context, auth *coreauth.Auth) {
+	if auth == nil || auth.Provider != r.provider {
 		return
 	}
 	r.pending.Store(auth.ID, struct{}{})
@@ -104,9 +116,9 @@ func (r *copilotCatalogRefresher) OnAuthUpdated(_ context.Context, auth *coreaut
 	}
 }
 
-func (r *copilotCatalogRefresher) run(ctx context.Context) {
+func (r *catalogRefresher) run(ctx context.Context) {
 	var workers sync.WaitGroup
-	for range copilotCatalogWorkers {
+	for range catalogWorkers {
 		workers.Go(func() {
 			for {
 				select {
@@ -136,8 +148,8 @@ func (r *copilotCatalogRefresher) run(ctx context.Context) {
 	defer ticker.Stop()
 	r.reconcile(ctx, time.Now())
 	for {
-		var jobs chan *copilotCatalogJob
-		var next *copilotCatalogJob
+		var jobs chan *catalogJob
+		var next *catalogJob
 		if len(r.waiting) != 0 {
 			jobs, next = r.jobs, r.waiting[0]
 		}
@@ -163,18 +175,18 @@ func (r *copilotCatalogRefresher) run(ctx context.Context) {
 	}
 }
 
-func (r *copilotCatalogRefresher) finish(job *copilotCatalogJob, now time.Time) {
+func (r *catalogRefresher) finish(job *catalogJob, now time.Time) {
 	if r.inFlight[job.auth.ID] != job {
 		return
 	}
 	delete(r.inFlight, job.auth.ID)
-	if state := r.states[job.auth.ID]; state != nil && state.identity == job.identity {
-		state.retryAt = now.Add(copilotCatalogRetryDelay)
+	if state := r.states[job.auth.ID]; state != nil && state.identity == job.identity && !state.refresh {
+		state.retryAt = now.Add(catalogRetryDelay)
 		state.refresh = state.refresh || job.retryMeta
 	}
 }
 
-func (r *copilotCatalogRefresher) cancelJob(id string) {
+func (r *catalogRefresher) cancelJob(id string) {
 	job := r.inFlight[id]
 	if job == nil {
 		return
@@ -187,9 +199,9 @@ func (r *copilotCatalogRefresher) cancelJob(id string) {
 	// Dispatched jobs stay tracked until the worker reports completion.
 }
 
-func (r *copilotCatalogRefresher) reconcile(ctx context.Context, now time.Time) {
+func (r *catalogRefresher) reconcile(ctx context.Context, now time.Time) {
 	seen := make(map[string]bool)
-	for _, id := range r.service.coreManager.IDsByProvider(copilot.Provider) {
+	for _, id := range r.service.coreManager.IDsByProvider(r.provider) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -204,42 +216,53 @@ func (r *copilotCatalogRefresher) reconcile(ctx context.Context, now time.Time) 
 	}
 }
 
-func (r *copilotCatalogRefresher) reconcileID(ctx context.Context, id string, now time.Time) {
+func (r *catalogRefresher) reconcileID(ctx context.Context, id string, now time.Time) {
 	auth, found := r.service.coreManager.GetByID(id)
-	if !found || auth.Provider != copilot.Provider || r.service.copilotPluginExecutes() {
+	if !found || auth.Provider != r.provider || (r.provider == copilot.Provider && r.service.copilotPluginExecutes()) {
 		delete(r.states, id)
 		r.cancelJob(id)
 		return
 	}
-	identity := copilotCatalogIdentityFor(auth)
+	identity := catalogIdentityFor(auth)
 	disabled := auth.Disabled || auth.Status == coreauth.StatusDisabled
-	catalog := auth.ActiveCopilotCatalog(now)
 	state := r.states[auth.ID]
-	publish := state == nil || state.identity.epoch != identity.epoch || state.disabled != disabled || !state.catalog.SameModels(catalog)
+	publish := state == nil || state.identity.epoch != identity.epoch || state.disabled != disabled
 	if state == nil {
-		state = &copilotCatalogState{identity: identity}
+		state = &catalogState{identity: identity}
 		r.states[auth.ID] = state
-	} else if state.identity != identity {
+	} else if state.identity != identity || (r.provider == "codex" && state.disabled != disabled) {
 		state.identity, state.refresh, state.retryAt = identity, true, time.Time{}
 	}
-	state.catalog, state.disabled = catalog, disabled
+	state.disabled = disabled
+	var due time.Time
+	var eligible bool
+	if r.provider == "codex" {
+		catalog := auth.ActiveCodexCatalog(now)
+		publish = state.codex != catalog
+		state.codex = catalog
+		eligible = auth.CanDiscoverCodexModels(now)
+		due = catalog.RefreshAt()
+	} else {
+		catalog := auth.ActiveCopilotCatalog(now)
+		publish = publish || !state.catalog.SameModels(catalog)
+		state.catalog = catalog
+		eligible = !disabled && auth.HasValidAccessToken(now) && copilot.TrustedAPI(identity.base)
+		due = catalog.ExpiresAt().Add(-copilot.CatalogMaxAge / 2)
+	}
 	if publish {
 		r.service.refreshModelRegistrationForAuthWithContext(ctx, auth, nil)
 	}
 	if job := r.inFlight[auth.ID]; job != nil {
-		if disabled || identity != job.identity {
+		if disabled || identity != job.identity || (r.provider == "codex" && !eligible) {
 			job.cancel()
 		}
 		return
 	}
-	if disabled || !auth.HasValidAccessToken(now) || !copilot.TrustedAPI(identity.base) || now.Before(state.retryAt) {
-		return
-	}
-	if !state.refresh && now.Before(catalog.ExpiresAt().Add(-copilot.CatalogMaxAge/2)) {
+	if !eligible || now.Before(state.retryAt) || (!state.refresh && now.Before(due)) {
 		return
 	}
 	jobCtx, cancel := context.WithCancel(ctx)
-	job := &copilotCatalogJob{ctx: jobCtx, cancel: cancel, auth: auth, identity: identity}
+	job := &catalogJob{ctx: jobCtx, cancel: cancel, auth: auth, identity: identity}
 	select {
 	case r.jobs <- job:
 	default:
@@ -250,9 +273,12 @@ func (r *copilotCatalogRefresher) reconcileID(ctx context.Context, id string, no
 
 }
 
-func (r *copilotCatalogRefresher) fetch(job *copilotCatalogJob) error {
+func (r *catalogRefresher) fetch(job *catalogJob) error {
 	if err := job.ctx.Err(); err != nil {
 		return err
+	}
+	if r.provider == "codex" {
+		return r.service.fetchCodexCatalog(job.ctx, job.auth)
 	}
 	ctx := r.service.coreManager.WithAuthTransport(job.ctx, job.auth)
 	client := helps.NewProxyAwareHTTPClient(ctx, r.service.currentConfig(), job.auth, 0)
@@ -280,7 +306,7 @@ func (r *copilotCatalogRefresher) fetch(job *copilotCatalogJob) error {
 		}
 	}
 	_, _, errCommit := r.service.coreManager.Modify(coreauth.WithSkipPersist(job.ctx), job.auth.ID, job.identity.epoch, func(current *coreauth.Auth) error {
-		if current.Provider != copilot.Provider || current.Disabled || current.Status == coreauth.StatusDisabled || copilotCatalogIdentityFor(current) != job.identity || current.CopilotCatalog != job.auth.CopilotCatalog {
+		if current.Provider != copilot.Provider || current.Disabled || current.Status == coreauth.StatusDisabled || catalogIdentityFor(current) != job.identity || current.CopilotCatalog != job.auth.CopilotCatalog {
 			return errCopilotCatalogSuperseded
 		}
 		if current.CopilotCatalog == catalog {

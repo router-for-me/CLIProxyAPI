@@ -456,8 +456,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			nextOpts.OriginalRequest = payload
 			nextOpts.Headers = turnHeaders
 			turnBaseModel := thinking.ParseSuffix(nextReq.Model).ModelName
-			if turnIsCompat := e.resolveCodexModelIsCompat(auth, nextReq, turnBaseModel); e.shouldCompactCompatResponsesTrigger(turnIsCompat, nextReq, nextOpts) {
-				if _, errExpand := e.expandCodexResponsesCompaction(streamCtx, auth, &nextReq, &nextOpts, turnBaseModel); errExpand != nil {
+			turnAuth, okGrant := cliproxyauth.CurrentCodexExecutionAuth(streamCtx, auth, nextReq.Model, turnHeaders)
+			if !okGrant {
+				fail(fmt.Errorf("Codex credential or model access changed. Reconnect and retry."))
+				return false
+			}
+			if turnIsCompat := e.resolveCodexModelIsCompat(turnAuth, nextReq, turnBaseModel); e.shouldCompactCompatResponsesTrigger(turnIsCompat, nextReq, nextOpts) {
+				if _, errExpand := e.expandCodexResponsesCompaction(streamCtx, turnAuth, &nextReq, &nextOpts, turnBaseModel); errExpand != nil {
 					expandStatus := http.StatusBadRequest
 					var statusHolder interface{ StatusCode() int }
 					if errors.As(errExpand, &statusHolder) && statusHolder.StatusCode() > 0 {
@@ -507,7 +512,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Lock()
 				localCompactionDeliveredAny = false
 				metadataMu.Unlock()
-				compactionResp, errCompact := e.CodexExecutor.executeCodexResponsesCompaction(writerFollowupCtx, auth, nextReq, nextOpts)
+				compactionResp, errCompact := e.CodexExecutor.executeCodexResponsesCompaction(writerFollowupCtx, turnAuth, nextReq, nextOpts)
 				if errCompact != nil {
 					if streamCtx.Err() != nil {
 						return false
@@ -584,7 +589,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				consumedPayload = nil
 				return true
 			}
-			prepared, errPrepare := e.prepareCodexWebsocketStream(streamCtx, auth, nextReq, nextOpts, sess)
+			prepared, errPrepare := e.prepareCodexWebsocketStream(streamCtx, turnAuth, nextReq, nextOpts, sess)
 			if errPrepare != nil {
 				if cliproxyexecutor.IsUpstreamWebsocketTurnError(errPrepare) {
 					return rejectPreviousResponseNotFound(eventID)
@@ -611,7 +616,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			if errConn := prepared.sessionInstructions.OnConnection(conn); errConn != nil {
 				return rejectPreviousResponseNotFound(eventID)
 			}
-			if prepared.wsURL != initial.wsURL {
+			if prepared.wsURL != initial.wsURL || prepared.useSIWC != initial.useSIWC {
 				fail(cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError())
 				return false
 			}
@@ -631,6 +636,10 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			}
 			if !cliproxyexecutor.WebsocketAuthEnabled(streamCtx, auth.ID) {
 				fail(fmt.Errorf("websocket credential is no longer enabled"))
+				return false
+			}
+			if errAccess := prepared.binding.validate(streamCtx, prepared.wsHeaders, sess); errAccess != nil {
+				fail(errAccess)
 				return false
 			}
 			helps.RecordAPIWebsocketRequest(streamCtx, e.cfg, helps.UpstreamRequestLog{
@@ -683,7 +692,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					fail(message.Err)
 					return
 				}
-				if !cliproxyexecutor.WebsocketAuthEnabled(streamCtx, auth.ID) {
+				if _, okGrant := cliproxyauth.CurrentCodexExecutionAuth(streamCtx, auth, req.Model, opts.Headers); !okGrant || !cliproxyexecutor.WebsocketAuthEnabled(streamCtx, auth.ID) {
 					// A fresh client connection can select an enabled credential. Do not send
 					// this frame on a disabled account or replay it on a different socket.
 					fail(fmt.Errorf("websocket credential is no longer enabled"))
@@ -939,7 +948,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			if kind != websocket.TextMessage {
 				continue
 			}
-			payload = bytes.TrimSpace(payload)
+			payload = sanitizeCodexChallenge(bytes.TrimSpace(payload))
 			eventType := helps.CodexResponseEventType(payload)
 			if eventType == "error" && strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String()) == "" {
 				doc := ojson.NewDoc(payload)
@@ -1079,7 +1088,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					credentialErr = streamErr
 				}
 				var status interface{ StatusCode() int }
-				if errors.As(credentialErr, &status) && (status.StatusCode() == http.StatusUnauthorized || status.StatusCode() == http.StatusForbidden || status.StatusCode() == http.StatusTooManyRequests) {
+				challenge := cliproxyauth.IsDaybreakHardwareKeyError(credentialErr)
+				if challenge ||
+					(errors.As(credentialErr, &status) && (status.StatusCode() == http.StatusUnauthorized || status.StatusCode() == http.StatusForbidden || status.StatusCode() == http.StatusTooManyRequests)) {
 					// Account health is independent of which queued request failed.
 					// The conductor records the original classification without replaying
 					// this already-started stream on another credential.

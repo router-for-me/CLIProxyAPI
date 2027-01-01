@@ -1,14 +1,69 @@
 package auth
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"reflect"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
+
+// ErrCodexCredentialChanged rejects a stale edit before it can overwrite a new login.
+var ErrCodexCredentialChanged = errors.New("Codex credential changed during save")
+
+type daybreakPreferenceEditKey struct{}
+
+// WithDaybreakPreferenceEdit requires a durable, same-owner save of the entire
+// settings patch. Background credential updates keep their usual save policy.
+func WithDaybreakPreferenceEdit(ctx context.Context, before map[string]any) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, daybreakPreferenceEditKey{}, CloneMetadata(daybreakSettings(before)))
+}
+
+func isDaybreakPreferenceEdit(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(daybreakPreferenceEditKey{}) != nil
+}
+
+// Compare the editor's starting settings with the locked file. Token rotations
+// are allowed, but a concurrent disable or routing change must win over the edit.
+func daybreakSettings(metadata map[string]any) map[string]any {
+	settings := maps.Clone(metadata)
+	NormalizeCredentialMetadata(settings)
+	for key := range settings {
+		if codex.IsCodexCredentialKey(key) && key != "use_siwc" {
+			delete(settings, key)
+		}
+	}
+	if settings["disabled"] == false {
+		delete(settings, "disabled")
+	}
+	return settings
+}
+
+// Check settings under the credential lock, before merging newer tokens.
+// Compare the persisted JSON values, including typed numbers and slices.
+func checkDaybreakEdit(ctx context.Context, auth *Auth, disk map[string]any) error {
+	if !IsCodexAuthRecord(&Auth{Metadata: disk}) || !codex.SameDaybreakOwner(auth.Metadata, disk) {
+		return ErrCodexCredentialChanged
+	}
+	raw, err := json.Marshal(ctx.Value(daybreakPreferenceEditKey{}))
+	if err != nil {
+		return fmt.Errorf("encode original Codex settings: %w", err)
+	}
+	before, err := decodeCodexAuthFile(raw)
+	if err != nil || !reflect.DeepEqual(before, daybreakSettings(disk)) {
+		return ErrCodexCredentialChanged
+	}
+	return nil
+}
 
 // IsCodexAuthRecord reports whether auth represents a Codex credential record.
 func IsCodexAuthRecord(auth *Auth) bool {
@@ -62,8 +117,6 @@ func decodeCodexAuthFile(data []byte) (map[string]any, error) {
 	return metadata, nil
 }
 
-// StageCodexAuthFile writes a local mirror without acknowledging a pending
-// rotation. Remote stores must call CommitCodexRefresh after committing it.
 // ErrCodexAuthKindConflict is returned when persisting a Codex auth record
 // conflicts with the current auth_kind or credential baseline on disk.
 var ErrCodexAuthKindConflict = codex.ErrAuthKindMismatch
@@ -150,7 +203,8 @@ func pendingCodexRefreshPatch(auth *Auth) *codex.CredentialRefreshPatch {
 	return nil
 }
 
-func persistCodexMetadataLocked(ctx context.Context, path string, before, auth *Auth) error {
+func persistCodexMetadataLocked(ctx context.Context, path string, before, auth *Auth, commit func([]byte) error) error {
+	editing := isDaybreakPreferenceEdit(ctx)
 	auth.Metadata["disabled"] = auth.Disabled
 	pendingPatch := pendingCodexRefreshPatch(auth)
 	if auth.CodexRefreshPatch == nil && pendingPatch != nil {
@@ -162,6 +216,11 @@ func persistCodexMetadataLocked(ctx context.Context, path string, before, auth *
 			diskMap, errDecode := decodeCodexAuthFile(existing)
 			if errDecode != nil {
 				return errDecode
+			}
+			if editing {
+				if errCheck := checkDaybreakEdit(ctx, auth, diskMap); errCheck != nil {
+					return errCheck
+				}
 			}
 			if !HasAuthCreationIntent(ctx) {
 				if errKind := validateCodexDiskAuthKind(ctx, auth.ID, diskMap, auth.Metadata); errKind != nil {
@@ -180,24 +239,52 @@ func persistCodexMetadataLocked(ctx context.Context, path string, before, auth *
 					}
 				}
 				mergeOpts := resolveCodexDiskMergeOptions(ctx, before, effectiveDisk, auth.Metadata)
+				mergeOpts.DaybreakPreferenceEdit = editing
 				auth.Metadata = codex.MergeCodexCredentialsFromDiskWithOptions(effectiveDisk, auth.Metadata, mergeOpts)
 			}
 			NormalizeCredentialMetadata(auth.Metadata)
+			if commit != nil {
+				return codex.CommitJSONFileAtomic(path, auth.Metadata, commit)
+			}
 			raw, errMarshal := json.Marshal(auth.Metadata)
 			if errMarshal != nil {
 				return fmt.Errorf("auth filestore: encode Codex credentials: %w", errMarshal)
 			}
-			if string(existing) == string(raw) {
+			if bytes.Equal(existing, raw) {
 				return nil
 			}
 		} else if !os.IsNotExist(errRead) {
 			return fmt.Errorf("auth filestore: read existing failed: %w", errRead)
+		} else if editing {
+			return ErrCodexCredentialChanged
 		}
 		return codex.WriteJSONFileAtomic(path, auth.Metadata)
 	})
 }
 
+// StageCodexAuthFile writes a local mirror without acknowledging a pending
+// rotation. Remote stores must call CommitCodexRefresh after committing it.
 func StageCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, error) {
+	return stageCodexAuthFile(ctx, path, auth, nil)
+}
+
+// SaveRemoteDaybreakEdit commits a settings edit before replacing the watched
+// credential. An empty path and nil error leave ordinary saves to the store.
+func SaveRemoteDaybreakEdit(ctx context.Context, path string, auth *Auth, commit func([]byte) error) (string, error) {
+	if !isDaybreakPreferenceEdit(ctx) {
+		return "", nil
+	}
+	if _, err := stageCodexAuthFile(ctx, path, auth, commit); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func stageCodexAuthFile(ctx context.Context, path string, auth *Auth, commit func([]byte) error) (bool, error) {
+	editing := isDaybreakPreferenceEdit(ctx)
+	if editing && (!IsCodexAuthRecord(auth) || auth.Metadata == nil) {
+		return true, ErrCodexCredentialChanged
+	}
 	if !IsCodexAuthRecord(auth) {
 		return false, nil
 	}
@@ -213,11 +300,13 @@ func StageCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, err
 	hasPendingPatch := pendingCodexRefreshPatch(auth) != nil
 
 	switch {
-	case explicitMetadataPatch || (hasFieldPatchIntent && hasPendingPatch):
-		if errLock := persistCodexMetadataLocked(ctx, path, before, auth); errLock != nil {
+	case editing && hasPendingPatch:
+		return true, errors.New("Codex refresh persistence is pending")
+	case editing || explicitMetadataPatch || (hasFieldPatchIntent && hasPendingPatch):
+		if errLock := persistCodexMetadataLocked(ctx, path, before, auth, commit); errLock != nil {
 			return true, errLock
 		}
-		if explicitMetadataPatch && auth.CodexRefreshPatch == nil {
+		if (editing || explicitMetadataPatch) && auth.CodexRefreshPatch == nil {
 			auth.Storage = nil
 		}
 		reconcileCodexPersistedLastRefresh(before, auth)
@@ -302,13 +391,21 @@ func StageCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, err
 		if errDecode != nil {
 			return true, errDecode
 		}
-		auth.Metadata = codex.MergeCodexCredentialsFromDiskWithOptions(diskMap, auth.Metadata, resolveCodexDiskMergeOptions(ctx, before, diskMap, auth.Metadata))
+		if HasAuthCreationIntent(ctx) {
+			// A login may have read older settings before the file lock.
+			auth.Metadata = diskMap
+			if disabled, ok := diskMap["disabled"].(bool); ok {
+				auth.Disabled = disabled
+			}
+		} else {
+			auth.Metadata = codex.MergeCodexCredentialsFromDiskWithOptions(diskMap, auth.Metadata, resolveCodexDiskMergeOptions(ctx, before, diskMap, auth.Metadata))
+		}
 		NormalizeCredentialMetadata(auth.Metadata)
 		reconcileCodexPersistedLastRefresh(before, auth)
 		return true, nil
 
 	case auth.Metadata != nil:
-		if errLock := persistCodexMetadataLocked(ctx, path, before, auth); errLock != nil {
+		if errLock := persistCodexMetadataLocked(ctx, path, before, auth, nil); errLock != nil {
 			return true, errLock
 		}
 		reconcileCodexPersistedLastRefresh(before, auth)

@@ -264,11 +264,21 @@ func (m *Manager) reconcileAdoptedCredentialsAfterPersistLocked(before, auth *Au
 	auth.CredentialVersion = max(auth.CredentialVersion, before.CredentialVersion, 1) + 1
 	auth.Generation = max(auth.Generation, before.Generation) + 1
 	cooldownChanged := m.reconcileAdoptedAuthGrantStateLocked(before, auth, now)
+	renewal := m.adoptingCodexRenewal(before, auth)
+	if reconcileCodexGrant(before, auth, renewal, false, now) {
+		cooldownChanged = true
+	}
 	if m.deferredRefreshLog != nil && auth.ID != "" {
 		delete(m.deferredRefreshLog, auth.ID)
 	}
 	if auth.ID != "" && m.auths[auth.ID] == auth {
 		m.notifyAuthChangeLocked(auth.ID)
+		// Runtime saves adopt in place. Replacements close sessions after publication.
+		if before.Provider == "codex" && codexLoginChanged(before, auth, renewal) {
+			m.mu.Unlock()
+			m.closeCodexCredentialSessions(auth.ID)
+			m.mu.Lock()
+		}
 	}
 	return true, cooldownChanged
 }
@@ -629,6 +639,7 @@ func (m *Manager) PersistMetadataEntry(ctx context.Context, id string, expectedE
 		return false, false
 	}
 	mergeAuthSaveDelta(updated, existingBeforeSave, current, false)
+	loginChanged := false
 	if adopted {
 		if current.CredentialVersion >= updated.CredentialVersion {
 			updated.CredentialVersion = current.CredentialVersion + 1
@@ -636,9 +647,13 @@ func (m *Manager) PersistMetadataEntry(ctx context.Context, id string, expectedE
 		if current.Generation >= updated.Generation {
 			updated.Generation = current.Generation + 1
 		}
-		if m.reconcileAdoptedAuthGrantStateLocked(current, updated, time.Now()) {
+		now := time.Now()
+		if m.reconcileAdoptedAuthGrantStateLocked(current, updated, now) {
 			adoptedCooldown = true
 		}
+		renewal := m.adoptingCodexRenewal(current, updated)
+		loginChanged = current.Provider == "codex" && codexLoginChanged(current, updated, renewal)
+		adoptedCooldown = reconcileCodexGrant(current, updated, renewal, false, now) || adoptedCooldown
 	} else {
 		preserveManagerOwnedRuntimeState(updated, current)
 	}
@@ -649,6 +664,9 @@ func (m *Manager) PersistMetadataEntry(ctx context.Context, id string, expectedE
 	m.mu.Unlock()
 	releaseSaveGate()
 	releaseMutation()
+	if loginChanged {
+		m.closeCodexCredentialSessions(id)
+	}
 	if adopted {
 		m.RefreshSchedulerEntry(id)
 		m.queueRefreshReschedule(id)

@@ -17,6 +17,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -273,6 +274,15 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 		return "", fmt.Errorf("postgres store: create auth directory: %w", err)
 	}
 
+	if saved, errEdit := cliproxyauth.SaveRemoteDaybreakEdit(ctx, path, auth, func(data []byte) error {
+		relID, errRel := s.relativeAuthID(path)
+		if errRel != nil {
+			return errRel
+		}
+		return s.persistAuth(ctx, relID, data)
+	}); saved != "" || errEdit != nil {
+		return saved, errEdit
+	}
 	if handled, errCodex := cliproxyauth.StageCodexAuthFile(ctx, path, auth); handled {
 		if errCodex != nil {
 			return "", errCodex
@@ -422,13 +432,9 @@ func (s *PostgresStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error) 
 			LastRefreshedAt:  lastRefreshedAt,
 			NextRefreshAfter: time.Time{},
 		}
-		if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
-			auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
-		}
-		cliproxyauth.ApplyCustomHeadersFromMetadata(auth)
-		if disabled, ok := metadata["disabled"].(bool); ok && disabled {
-			auth.Disabled = true
-			auth.Status = cliproxyauth.StatusDisabled
+		if errApply := sdkauth.ApplyStoredAuthMetadata(auth, []byte(payload)); errApply != nil {
+			log.WithError(errApply).Warn("postgres store: skipping invalid credential")
+			continue
 		}
 		auth.RecordCodexOuterBaseline()
 		auths = append(auths, auth)

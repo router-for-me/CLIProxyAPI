@@ -3192,6 +3192,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		effect.stale = true
 		return effect
 	}
+	if !result.Success && result.Error != nil && auth.Provider == "codex" &&
+		(result.daybreakHardwareKey || IsDaybreakHardwareKeyError(result.Error)) && auth.usesOuterCodexGrant(ctx, result) {
+		// A step-up challenge affects this grant only. Keep ordinary traffic
+		// usable and leave the provider's policy error terminal for this turn.
+		auth.DaybreakKeyRequired = true
+	}
 	wasDisabled := auth.Disabled
 	wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
 	var modelExecution, observed, reset time.Time
@@ -4111,6 +4117,9 @@ func (m *Manager) recordExecutionResult(ctx context.Context, result Result, auth
 		}
 		if result.RefreshToken == "" {
 			result.RefreshToken = authRefreshToken(auth)
+		}
+		if result.daybreakHardwareKey && auth.usesOuterCodexGrant(ctx, result) {
+			result.daybreakGrant = auth.CodexGrantFingerprint(false)
 		}
 	}
 	if !ephemeral {
@@ -6371,6 +6380,9 @@ func isResponsesCompactRequestFaultError(opts cliproxyexecutor.Options, err erro
 
 func isResponsesCompactAvailabilityNeutralError(opts cliproxyexecutor.Options, err error, resultErr *Error) bool {
 	if !isResponsesCompactRequest(opts) {
+		return false
+	}
+	if IsDaybreakHardwareKeyError(err) {
 		return false
 	}
 	if resultErr != nil && resultErr.Code == ErrorCodeForceCooldown {

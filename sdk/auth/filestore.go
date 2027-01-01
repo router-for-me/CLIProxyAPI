@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -18,6 +19,10 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
+
+// ErrCodexPluginParse keeps failed ownership checks out of native discovery
+// without exposing the plugin's error text in storage or watcher logs.
+var ErrCodexPluginParse = errors.New("plugin failed to parse Codex credential")
 
 // PluginAuthParser parses auth JSON owned by plugin providers.
 type PluginAuthParser interface {
@@ -321,6 +326,9 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 			FileName: s.idFor(path, baseDir),
 			RawJSON:  data,
 		})
+		if errParse != nil && strings.EqualFold(provider, "codex") {
+			return nil, ErrCodexPluginParse
+		}
 		if errParse == nil && handled {
 			auths = compactPluginAuths(auths)
 			if len(auths) == 0 {
@@ -331,6 +339,7 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 				if auth == nil {
 					continue
 				}
+				auth.PluginFileType = provider
 				cliproxyauth.NormalizeCredentialMetadata(auth.Metadata)
 				if len(auths) > 1 {
 					cliproxyauth.MarkPluginVirtualAuth(auth, path, index)
@@ -392,11 +401,6 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 		return nil, fmt.Errorf("stat file: %w", errStat)
 	}
 	id := s.idFor(path, baseDir)
-	disabled, _ := metadata["disabled"].(bool)
-	status := cliproxyauth.StatusActive
-	if disabled {
-		status = cliproxyauth.StatusDisabled
-	}
 	proxyURL := ""
 	if p, ok := metadata["proxy_url"].(string); ok {
 		proxyURL = strings.TrimSpace(p)
@@ -409,8 +413,7 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 		Label:    s.labelFor(metadata),
 		Prefix:   credentialPrefix(metadata, false),
 		ProxyURL: proxyURL,
-		Status:   status,
-		Disabled: disabled,
+		Status:   cliproxyauth.StatusActive,
 		Attributes: map[string]string{
 			cliproxyauth.AttributePath:          path,
 			cliproxyauth.AttributeSource:        path,
@@ -422,15 +425,53 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 		LastRefreshedAt:  lastRefreshedAt,
 		NextRefreshAfter: time.Time{},
 	}
-	if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
-		auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
-	}
 	if email, ok := metadata["email"].(string); ok && email != "" {
 		auth.Attributes["email"] = email
 	}
-	cliproxyauth.ApplyCustomHeadersFromMetadata(auth)
+	if errApply := ApplyStoredAuthMetadata(auth, nil); errApply != nil {
+		return nil, errApply
+	}
 	auth.RecordCodexOuterBaseline()
 	return []*cliproxyauth.Auth{auth}, nil
+}
+
+// ApplyStoredAuthMetadata initializes a native credential before the watcher
+// starts. Codex discovery already needs the same routing rules as file reloads.
+func ApplyStoredAuthMetadata(auth *cliproxyauth.Auth, raw []byte) error {
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
+		auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
+	}
+	if strings.EqualFold(auth.Provider, "codex") {
+		// Remote stores load before the watcher. Give the registered parser
+		// the same opportunity to claim the file before native discovery.
+		if parser := currentPluginAuthParser(); raw != nil && parser != nil {
+			path := auth.Attributes[cliproxyauth.AttributePath]
+			_, handled, err := parsePluginAuthFile(parser, pluginapi.AuthParseRequest{
+				Provider: auth.Provider, Path: path, FileName: filepath.Base(path), RawJSON: raw,
+			})
+			if err != nil {
+				return ErrCodexPluginParse
+			}
+			if handled {
+				auth.Attributes[cliproxyauth.AttributePluginOwned] = "true"
+			}
+		}
+		if err := ApplyOAuthFileMetadata(auth, auth.Metadata, false); err != nil {
+			return err
+		}
+		excluded, _ := ExtractExcludedModelsFromMetadata(auth.Metadata)
+		ApplyAuthExcludedModelsMeta(auth, excluded, cliproxyauth.ResolveFileAuthKind(auth))
+		return nil
+	}
+	cliproxyauth.ApplyCustomHeadersFromMetadata(auth)
+	if auth.Metadata["disabled"] == true {
+		auth.Disabled = true
+		auth.Status = cliproxyauth.StatusDisabled
+	}
+	return nil
 }
 
 func (s *FileTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Auth, error) {

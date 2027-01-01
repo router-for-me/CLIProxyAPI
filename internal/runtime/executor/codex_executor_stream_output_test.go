@@ -562,6 +562,11 @@ func TestCodexTerminalFailureErrClassifiesStatus(t *testing.T) {
 			wantStatus: http.StatusBadRequest,
 		},
 		{
+			name:       "untyped cyberPolicy without a hardware-key challenge",
+			event:      `{"type":"response.failed","response":{"error":{"code":"cyberPolicy","message":"Refused"}}}`,
+			wantStatus: http.StatusBadGateway,
+		},
+		{
 			name:       "bio policy",
 			event:      `{"type":"error","error":{"code":"bio_policy","message":"This content was flagged for possible biological risk.","param":null,"type":"invalid_request"},"sequence_number":7}`,
 			wantStatus: http.StatusBadRequest,

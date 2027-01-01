@@ -1408,6 +1408,13 @@ func TestResponsesHandlerSendKeepAliveBeforeFT(t *testing.T) {
 	})
 }
 
+func TestResponsesSSEPayloadErrorMessage_UntypedCyberPolicy(t *testing.T) {
+	payload := []byte(`{"type":"response.failed","response":{"error":{"code":"cyberPolicy","message":"Refused"}}}`)
+	if got := responsesSSEPayloadErrorMessage(payload).StatusCode; got != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", got)
+	}
+}
+
 func TestResponsesSSEPayloadErrorMessage_ImageGenerationUserErrorMapsToBadRequest(t *testing.T) {
 	payloads := [][]byte{
 		[]byte(`{"type":"response.failed","response":{"status":"failed","error":{"type":"image_generation_user_error","code":"invalid_value","message":"Complexity 'medium' is not supported for this image model.","param":"complexity"}}}`),

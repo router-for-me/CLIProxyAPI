@@ -70,6 +70,12 @@ var syncTempCredentialFile = func(tmpFile *os.File) error {
 
 // WriteJSONFileAtomic writes data as JSON to authFilePath atomically via a temporary file in the same directory.
 func WriteJSONFileAtomic(authFilePath string, data map[string]any) error {
+	return CommitJSONFileAtomic(authFilePath, data, nil)
+}
+
+// CommitJSONFileAtomic prepares the local file before committing the same bytes
+// remotely. Only a successful commit makes the new file visible to the watcher.
+func CommitJSONFileAtomic(authFilePath string, data map[string]any, commit func([]byte) error) error {
 	dir := filepath.Dir(authFilePath)
 	tmpFile, errTmp := os.CreateTemp(dir, filepath.Base(authFilePath)+".tmp.*")
 	if errTmp != nil {
@@ -105,6 +111,11 @@ func WriteJSONFileAtomic(authFilePath string, data map[string]any) error {
 	if errClose := tmpFile.Close(); errClose != nil {
 		log.Errorf("codex token storage: close temp token file error: %v", errClose)
 		return fmt.Errorf("failed to close temp credential file: %w", errClose)
+	}
+	if commit != nil {
+		if errCommit := commit(raw); errCommit != nil {
+			return errCommit
+		}
 	}
 	if errRename := os.Rename(tmpPath, authFilePath); errRename != nil {
 		return fmt.Errorf("failed to replace credential file: %w", errRename)
@@ -157,13 +168,7 @@ func ReplaceOuterCredentialsFromDisk(dst, disk map[string]any) {
 	if val, exists := disk["type"]; exists {
 		dst["type"] = val
 	}
-	for _, key := range codexOuterCredentialKeys {
-		if val, exists := disk[key]; exists {
-			dst[key] = val
-		} else {
-			delete(dst, key)
-		}
-	}
+	ReplaceOuterCredentials(dst, disk)
 }
 
 // IsCodexOuterCredentialKey reports whether key is an outer Codex credential,
@@ -218,7 +223,7 @@ func MergeWithDiskMap(diskMap, incomingMap map[string]any) map[string]any {
 		merged = make(map[string]any)
 	}
 	for key, value := range incomingMap {
-		if value == nil {
+		if value == nil || key == "daybreak_blue" {
 			continue
 		}
 		if key == "siwc" || key == "use_siwc" {
@@ -233,12 +238,8 @@ func MergeWithDiskMap(diskMap, incomingMap map[string]any) map[string]any {
 		}
 		merged[key] = value
 	}
-	for _, key := range codexOuterCredentialKeys {
-		if value, exists := diskMap[key]; exists {
-			merged[key] = value
-		} else if len(diskMap) > 0 {
-			delete(merged, key)
-		}
+	if len(diskMap) > 0 {
+		ReplaceOuterCredentials(merged, diskMap)
 	}
 	if _, exists := diskMap["siwc"]; !exists && len(diskMap) > 0 {
 		delete(merged, "siwc")
@@ -246,9 +247,24 @@ func MergeWithDiskMap(diskMap, incomingMap map[string]any) map[string]any {
 	return merged
 }
 
+// ReplaceOuterCredentials adopts a complete disk grant. A field absent from
+// the replacement must never be restored from the previous login.
+func ReplaceOuterCredentials(target, disk map[string]any) {
+	for _, key := range codexOuterCredentialKeys {
+		if value, exists := disk[key]; exists {
+			target[key] = value
+		} else {
+			delete(target, key)
+		}
+	}
+}
+
 // CodexDiskMergeOptions customizes how MergeCodexCredentialsFromDiskWithOptions
 // arbitrates between on-disk and incoming outer credentials.
 type CodexDiskMergeOptions struct {
+	// DaybreakPreferenceEdit keeps the verified incoming preference and treats
+	// missing credentials on disk as removals, even for access-only grants.
+	DaybreakPreferenceEdit bool
 	// ProtectBareAccessToken treats a non-empty access_token on disk as authoritative
 	// even when disk has neither refresh_token nor a valid last_refresh timestamp.
 	ProtectBareAccessToken bool
@@ -314,6 +330,45 @@ func hasDiskOAuthOuter(diskMap, incomingMetadata map[string]any, protectBareAcce
 	return false
 }
 
+// OwnerChanged checks known workspace and member identities across grants.
+// Renewal may supply a previously unknown workspace, never replace a known one.
+func OwnerChanged(settings, credentials map[string]any, renewal bool) bool {
+	// Workspace members can share an account ID.
+	email, _ := settings["email"].(string)
+	other, _ := credentials["email"].(string)
+	email, other = strings.TrimSpace(email), strings.TrimSpace(other)
+	from, _ := settings["account_id"].(string)
+	to, _ := credentials["account_id"].(string)
+	from, to = strings.TrimSpace(from), strings.TrimSpace(to)
+	return from != to && (!renewal || from != "") ||
+		email != "" && other != "" && !strings.EqualFold(email, other)
+}
+
+// SameDaybreakOwner permits rotation for a known workspace member. If either
+// identity is incomplete, only the original grant may keep the preference.
+func SameDaybreakOwner(settings, credentials map[string]any) bool {
+	if OwnerChanged(settings, credentials, false) {
+		return false
+	}
+	account, _ := settings["account_id"].(string)
+	member, _ := settings["email"].(string)
+	other, _ := credentials["email"].(string)
+	if strings.TrimSpace(account) != "" && strings.TrimSpace(member) != "" && strings.TrimSpace(other) != "" {
+		return true
+	}
+	token, _ := settings["access_token"].(string)
+	return strings.TrimSpace(token) != "" && sameCredentialVersion(settings, credentials)
+}
+
+// An ordinary save can race a preference edit from another proxy. Only the
+// latest locked setting belonging to the resulting login may survive.
+func preserveDaybreakPreference(merged, owner, disk map[string]any) {
+	delete(merged, "daybreak_blue")
+	if enabled, ok := disk["daybreak_blue"]; ok && SameDaybreakOwner(owner, disk) {
+		merged["daybreak_blue"] = enabled
+	}
+}
+
 // MergeCodexCredentialsFromDisk protects disk credentials during configuration
 // saves while allowing intentional changes or deletions of non-credential settings.
 func MergeCodexCredentialsFromDisk(diskMap, incomingMetadata map[string]any) map[string]any {
@@ -336,15 +391,10 @@ func MergeCodexCredentialsFromDiskWithOptions(diskMap, incomingMetadata map[stri
 	if IsAPIKeyOnlyMetadata(diskMap) {
 		return merged
 	}
+	authoritative := opts.DaybreakPreferenceEdit || hasDiskOAuthOuter(diskMap, incomingMetadata, opts.ProtectBareAccessToken)
 	if !opts.PreserveIncomingOuter {
-		if hasDiskOAuthOuter(diskMap, incomingMetadata, opts.ProtectBareAccessToken) {
-			for _, key := range codexOuterCredentialKeys {
-				if value, exists := diskMap[key]; exists {
-					merged[key] = value
-				} else {
-					delete(merged, key)
-				}
-			}
+		if authoritative {
+			ReplaceOuterCredentials(merged, diskMap)
 		} else {
 			for _, key := range codexOuterCredentialKeys {
 				if isCodexRefreshTimestampKey(key) {
@@ -360,7 +410,7 @@ func MergeCodexCredentialsFromDiskWithOptions(diskMap, incomingMetadata map[stri
 				}
 			}
 		}
-	} else if len(opts.ExplicitIncomingOuterKeys) > 0 && hasDiskOAuthOuter(diskMap, incomingMetadata, opts.ProtectBareAccessToken) {
+	} else if len(opts.ExplicitIncomingOuterKeys) > 0 && authoritative {
 		tokenIdentityChanged := !SameOuterCredentialVersion(diskMap, incomingMetadata)
 		for _, key := range codexOuterCredentialKeys {
 			if _, explicit := opts.ExplicitIncomingOuterKeys[key]; explicit {
@@ -376,12 +426,17 @@ func MergeCodexCredentialsFromDiskWithOptions(diskMap, incomingMetadata map[stri
 			}
 		}
 	}
+	if !opts.DaybreakPreferenceEdit {
+		preserveDaybreakPreference(merged, merged, diskMap)
+	}
 	if value, exists := diskMap["siwc"]; exists {
 		if siwcMap, ok := value.(map[string]any); ok {
 			merged["siwc"] = cloneStringAnyMap(siwcMap)
 		} else {
 			merged["siwc"] = value
 		}
+	} else if opts.DaybreakPreferenceEdit {
+		delete(merged, "siwc")
 	}
 	if value, exists := diskMap["use_siwc"]; exists {
 		if _, specified := incomingMetadata["use_siwc"]; !specified {
@@ -420,6 +475,8 @@ type CodexTokenStorage struct {
 
 	// ReplaceCredentials permits an explicit login to replace existing outer tokens.
 	ReplaceCredentials bool `json:"-"`
+	// ValidateLoginTarget binds a recovery login to the selected credential.
+	ValidateLoginTarget func(map[string]any) bool `json:"-"`
 	// RefreshPatch updates only refreshed partitions during a direct storage save.
 	RefreshPatch *CredentialRefreshPatch `json:"-"`
 
@@ -449,11 +506,16 @@ func (ts *CodexTokenStorage) SaveTokenToFile(authFilePath string) error {
 		if errRead != nil && !os.IsNotExist(errRead) {
 			return fmt.Errorf("failed to read existing credentials: %w", errRead)
 		}
+		var diskMap map[string]any
 		if errRead == nil {
-			var diskMap map[string]any
 			if errUnmarshal := json.Unmarshal(existingBytes, &diskMap); errUnmarshal != nil || diskMap == nil {
 				return fmt.Errorf("invalid existing credential JSON")
 			}
+		}
+		if ts.ReplaceCredentials && ts.ValidateLoginTarget != nil && !ts.ValidateLoginTarget(diskMap) {
+			return fmt.Errorf("Codex recovery target changed during login")
+		}
+		if diskMap != nil {
 			if ts.RefreshPatch != nil {
 				return WriteJSONFileAtomic(authFilePath, ts.RefreshPatch.Apply(diskMap))
 			}
@@ -462,6 +524,11 @@ func (ts *CodexTokenStorage) SaveTokenToFile(authFilePath string) error {
 			}
 			merged := MergeWithDiskMap(diskMap, data)
 			if ts.ReplaceCredentials {
+				if ts.ValidateLoginTarget != nil {
+					// A targeted recovery cannot undo a concurrent disable.
+					merged["disabled"], _ = parseCodexBoolAny(diskMap["disabled"])
+				}
+				preserveDaybreakPreference(merged, data, diskMap)
 				for _, key := range codexOuterCredentialKeys {
 					if value, exists := data[key]; exists {
 						merged[key] = value

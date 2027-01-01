@@ -116,6 +116,9 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 			FileName: defaultFileName,
 			RawJSON:  data,
 		}, ctx.AuthDir)
+		if errParse != nil && provider == "codex" {
+			return nil, false, sdkauth.ErrCodexPluginParse
+		}
 		if errParse != nil && ctx.StrictFileParsing {
 			return nil, false, fmt.Errorf("parse plugin auth file: %w", errParse)
 		}

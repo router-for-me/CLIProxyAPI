@@ -534,6 +534,29 @@ func (m *Manager) finishRefreshJob(job *authRefreshJob, retryAt time.Time, queue
 type authRefreshLock struct {
 	gate    chan struct{}
 	waiters atomic.Int32
+	renewal atomic.Pointer[codex.CredentialRefreshPatch]
+}
+
+// WriteCodexRefresh makes the exact rotation visible to any save that reads
+// the file before the manager publishes the refresh. The caller holds the file lock.
+func (a *Auth) WriteCodexRefresh(ctx context.Context, path string, merged map[string]any) error {
+	if ctx != nil {
+		meta, _ := ctx.Value(executionAuthRefreshMetaContextKey{}).(executionAuthRefreshMeta)
+		if meta.manager != nil && !meta.ephemeral {
+			if lock, ok := meta.manager.refreshLocks.Load(a.ID); ok {
+				lock.(*authRefreshLock).renewal.Store(a.CodexRefreshPatch)
+			}
+		}
+	}
+	return codex.WriteJSONFileAtomic(path, merged)
+}
+
+func (m *Manager) adoptingCodexRenewal(before, saved *Auth) bool {
+	if before.Provider != "codex" || sameCodexOuterGrant(before, saved) {
+		return false
+	}
+	lock, ok := m.refreshLocks.Load(before.ID)
+	return ok && lock.(*authRefreshLock).renewal.Load().RenewedOuterGrant(before.Metadata, saved.Metadata)
 }
 
 // lockRefreshContext acquires the per-credential refresh lock while honoring ctx cancellation
@@ -567,6 +590,7 @@ func (m *Manager) lockRefreshContext(ctx context.Context, id string) (func(), er
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			lock.renewal.Store(nil)
 			<-lock.gate
 		})
 	}, nil
@@ -657,6 +681,9 @@ func authHasRefreshCredential(auth *Auth) bool {
 func CredentialsChanged(existing, incoming *Auth) bool {
 	if existing == nil || incoming == nil {
 		return false
+	}
+	if codexAccountChanged(existing, incoming, false) {
+		return true
 	}
 	if secretGrantChanged(existing, incoming) {
 		return true
@@ -1909,6 +1936,16 @@ func isTerminalUnauthorizedError(err error) bool {
 func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, execErr error, alreadyTried bool, clientHeaders ...http.Header) (*Auth, bool) {
 	refreshed, ok, _ := m.refreshAfterUnauthorizedForRequest(ctx, auth, execErr, alreadyTried, clientHeaders...)
 	return refreshed, ok
+}
+
+// A refreshed grant can lose access to a specialist model. Never replay a
+// previously prepared attempt until the new grant's directory confirms it.
+func (m *Manager) refreshAfterUnauthorizedForModel(ctx context.Context, auth *Auth, model string, execErr error, alreadyTried bool, headers http.Header) (*Auth, bool, error) {
+	refreshed, retry, err := m.refreshAfterUnauthorizedForRequest(ctx, auth, execErr, alreadyTried, headers)
+	if retry && !m.codexModelAllowed(ctx, refreshed, model, time.Now(), headers) {
+		return refreshed, false, wrapRequestStopError(&Error{Code: ErrorCodeRequestScoped, HTTPStatus: http.StatusConflict, Message: "Codex model access must be confirmed again after sign-in. Retry after the model list refreshes."})
+	}
+	return refreshed, retry, err
 }
 
 func (m *Manager) refreshAfterUnauthorizedForRequest(ctx context.Context, auth *Auth, execErr error, alreadyTried bool, clientHeaders ...http.Header) (*Auth, bool, error) {

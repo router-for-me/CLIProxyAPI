@@ -265,8 +265,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 	if strings.TrimSpace(currentAuthDir) != "" {
 		authEventPath = filepath.Join(currentAuthDir, filepath.Base(normalizedName))
 	}
-	normalizedAuthPath := w.normalizeAuthPath(authEventPath)
-	w.observeAuthFile(authEventPath)
+	normalizedAuthPath, _ := w.observeAuthFile(authEventPath)
 
 	if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
 		if w.shouldDebounceRemove(normalizedAuthPath, now) {
@@ -324,17 +323,24 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 	}
 }
 
+// authFileKeyLocked matches uploads and scan rereads to the event path without
+// changing the path supplied to the file reader or plugin.
+func (w *Watcher) authFileKeyLocked(path string) string {
+	normalized := w.normalizeAuthPath(path)
+	if dir := w.currentAuthDirLocked(); w.isPathInAuthDir(normalized, dir) {
+		return w.normalizeAuthPath(filepath.Join(dir, filepath.Base(normalized)))
+	}
+	return normalized
+}
+
 // observeAuthFile invalidates in-flight scans even if hash or content deduplication
 // suppresses an update. It must not invalidate an otherwise valid queued auth event.
-func (w *Watcher) observeAuthFile(path string) {
-	normalized := w.normalizeAuthPath(path)
-	if normalized == "" {
-		return
-	}
+func (w *Watcher) observeAuthFile(path string) (string, uint64) {
 	w.clientsMutex.Lock()
 	defer w.clientsMutex.Unlock()
-	if !w.isPathInCurrentAuthDirLocked(normalized) {
-		return
+	normalized := w.authFileKeyLocked(path)
+	if normalized == "" || !w.isPathInCurrentAuthDirLocked(normalized) {
+		return normalized, 0
 	}
 	if w.fileObservations == nil {
 		w.fileObservations = make(map[string]uint64)
@@ -347,6 +353,7 @@ func (w *Watcher) observeAuthFile(path string) {
 			w.lastAuthHashes[normalized] = ""
 		}
 	}
+	return normalized, w.fileObservations[normalized]
 }
 
 func (w *Watcher) authFileUnchanged(path string) (bool, error) {
@@ -360,8 +367,8 @@ func (w *Watcher) authFileUnchanged(path string) (bool, error) {
 	sum := sha256.Sum256(data)
 	curHash := hex.EncodeToString(sum[:])
 
-	normalized := w.normalizeAuthPath(path)
 	w.clientsMutex.RLock()
+	normalized := w.authFileKeyLocked(path)
 	prevHash, ok := w.lastAuthHashes[normalized]
 	w.clientsMutex.RUnlock()
 	if ok && prevHash == curHash {
@@ -371,8 +378,8 @@ func (w *Watcher) authFileUnchanged(path string) (bool, error) {
 }
 
 func (w *Watcher) isKnownAuthFile(path string) bool {
-	normalized := w.normalizeAuthPath(path)
 	w.clientsMutex.RLock()
+	normalized := w.authFileKeyLocked(path)
 	defer w.clientsMutex.RUnlock()
 	_, ok := w.lastAuthHashes[normalized]
 	return ok

@@ -31,11 +31,11 @@ type copilotCatalogTransport func(*http.Request) (*http.Response, error)
 
 func (f copilotCatalogTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-func newCopilotCatalogTestRefresher(t *testing.T, manager *coreauth.Manager, cfg *config.Config) *copilotCatalogRefresher {
+func newCopilotCatalogTestRefresher(t *testing.T, manager *coreauth.Manager, cfg *config.Config) *catalogRefresher {
 	t.Helper()
-	r := &copilotCatalogRefresher{
-		service: &Service{cfg: cfg, coreManager: manager}, wake: make(chan struct{}, 1),
-		jobs: make(chan *copilotCatalogJob, 16), states: make(map[string]*copilotCatalogState), inFlight: make(map[string]*copilotCatalogJob),
+	r := &catalogRefresher{
+		provider: copilot.Provider, service: &Service{cfg: cfg, coreManager: manager}, wake: make(chan struct{}, 1),
+		jobs: make(chan *catalogJob, 16), states: make(map[string]*catalogState), inFlight: make(map[string]*catalogJob),
 	}
 	t.Cleanup(manager.AddHook(r))
 	t.Cleanup(func() {
@@ -919,7 +919,7 @@ func TestCopilotCatalogClocksAndExpiryAreIndependent(t *testing.T) {
 	if len(r.jobs) != 0 {
 		t.Fatal("failed discovery did not back off")
 	}
-	r.reconcile(t.Context(), due.Add(copilotCatalogRetryDelay))
+	r.reconcile(t.Context(), due.Add(catalogRetryDelay))
 	if len(r.jobs) != 1 {
 		t.Fatal("directory retry waited for token expiration")
 	}

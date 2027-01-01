@@ -2,6 +2,7 @@ package cliproxy
 
 import (
 	"context"
+	"errors"
 	"os"
 	"runtime"
 	"strings"
@@ -253,6 +254,10 @@ func (s *Service) shouldSkipFileAuthDelete(path, id string) bool {
 	// A file can return with only a subset of its previous plugin auth IDs.
 	// Read just this file so another file with the same ID cannot retain the auth.
 	auths, errSnapshotAuthFile := s.currentWatcher().SnapshotAuthFile(path)
+	if errors.Is(errSnapshotAuthFile, sdkAuth.ErrCodexPluginParse) {
+		// The watcher already dropped this file's IDs. Do not retain the displaced login.
+		return false
+	}
 	if errSnapshotAuthFile != nil || len(auths) == 0 {
 		log.Debugf("skipping auth delete for %s: file auth snapshot is uncertain (err=%v)", id, errSnapshotAuthFile)
 		return true

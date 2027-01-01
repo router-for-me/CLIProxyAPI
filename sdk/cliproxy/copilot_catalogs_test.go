@@ -69,7 +69,7 @@ func copilotTestPublisher(t *testing.T) func([]*registry.ModelInfo) {
 func TestCopilotCatalogQueueCoalescesAndReplacesRotatedCredentials(t *testing.T) {
 	m := coreauth.NewManager(nil, nil, nil)
 	r := newCopilotCatalogTestRefresher(t, m, &config.Config{})
-	r.jobs = make(chan *copilotCatalogJob, 1)
+	r.jobs = make(chan *catalogJob, 1)
 	now := time.Now()
 	a := registerCopilotCatalogTestAuth(t, m, now.Add(-copilot.CatalogMaxAge*3/4))
 	for range 20 {
@@ -117,9 +117,9 @@ func TestCopilotCatalogRemovedQueuedAccountsAreReleased(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			m := coreauth.NewManager(nil, nil, nil)
 			r := newCopilotCatalogTestRefresher(t, m, &config.Config{})
-			r.jobs = make(chan *copilotCatalogJob, 1)
+			r.jobs = make(chan *catalogJob, 1)
 			now := time.Now()
-			register := func(id string) *copilotCatalogJob {
+			register := func(id string) *catalogJob {
 				t.Helper()
 				_, err := m.Register(t.Context(), &coreauth.Auth{
 					ID: id, Provider: copilot.Provider,
@@ -148,7 +148,7 @@ func TestCopilotCatalogRemovedQueuedAccountsAreReleased(t *testing.T) {
 
 			// With no workers draining the dispatch channel, queued work stays blocked.
 			dispatched := register(t.Name() + "-dispatched")
-			var removed []*copilotCatalogJob
+			var removed []*catalogJob
 			for i := range 20 {
 				removed = append(removed, register(fmt.Sprintf("%s-removed-%d", t.Name(), i)))
 			}
@@ -380,7 +380,7 @@ func TestCopilotColdDiscoveryOutcomes(t *testing.T) {
 			if !GlobalModelRegistry().ClientSupportsModel(a.ID, "copilot/gpt-6.2-sol") {
 				t.Fatal("cold route was not published")
 			}
-			var job *copilotCatalogJob
+			var job *catalogJob
 			select {
 			case job = <-r.jobs:
 			default:
@@ -477,18 +477,18 @@ func TestCopilotAutoMetadataRefresh(t *testing.T) {
 			if current.ActiveCopilotCatalog(old.ExpiresAt()).HasTier(copilot.Balance) {
 				t.Fatal("a metadata failure extended the original entitlement")
 			}
-			r.reconcileID(t.Context(), a.ID, now.Add(copilotCatalogRetryDelay-time.Second))
+			r.reconcileID(t.Context(), a.ID, now.Add(catalogRetryDelay-time.Second))
 			if len(r.jobs) != 0 {
 				t.Fatal("retried before the backoff elapsed")
 			}
-			at := now.Add(copilotCatalogRetryDelay)
+			at := now.Add(catalogRetryDelay)
 			if tc.retry {
 				refresh(at)
 				current, _ = m.GetByID(a.ID)
 				if current.ActiveCopilotCatalog(at).HasTier(copilot.Balance) != wantAuto || current.ActiveCopilotCatalog(old.ExpiresAt()).HasTier(copilot.Balance) {
 					t.Fatal("a second metadata failure changed the original entitlement deadline")
 				}
-				at = at.Add(copilotCatalogRetryDelay)
+				at = at.Add(catalogRetryDelay)
 				status, metaBody = 200, `{"auto":`+meta+`}`
 				refresh(at)
 				r.reconcileID(t.Context(), a.ID, at)

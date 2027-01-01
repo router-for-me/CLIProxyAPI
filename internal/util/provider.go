@@ -219,6 +219,7 @@ func MaskAuthorizationHeader(value string) string {
 // MaskSensitiveHeaderValue masks sensitive header values while preserving expected formats.
 //
 // Behavior by header key (case-insensitive):
+//   - Copilot session tokens and ChatGPT account identifiers are fully redacted.
 //   - "Authorization": Preserve the auth type prefix (e.g., "Bearer ") and mask only the credential part.
 //   - Headers containing "api-key", "apikey", "token", "secret", or "cookie": Mask the entire value using HideAPIKey.
 //   - Others: Return the original value unchanged.
@@ -232,7 +233,7 @@ func MaskAuthorizationHeader(value string) string {
 func MaskSensitiveHeaderValue(key, value string) string {
 	lowerKey := strings.ToLower(strings.TrimSpace(key))
 	switch {
-	case lowerKey == "copilot-session-token":
+	case lowerKey == "copilot-session-token", lowerKey == "chatgpt-account-id":
 		return "[REDACTED]"
 	case strings.Contains(lowerKey, "authorization"):
 		return MaskAuthorizationHeader(value)

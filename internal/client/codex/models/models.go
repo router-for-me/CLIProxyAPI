@@ -277,6 +277,9 @@ func loadCodexClientModelTemplatesSnapshot(raw []byte, revision uint64) (map[str
 			// Route-dependent Pi capability flags must not be supplied by templates.
 			delete(model, "supports_decisions")
 			delete(model, "supports_openai_grammar_tools")
+			// This catalog can route to several accounts. Neither a named
+			// template nor the fallback knows the selected account's enrollment.
+			delete(model, "available_access_programs")
 			templates[slug] = cloneCodexClientModelMap(model)
 			if defaultTemplate == nil || slug == "gpt-5.5" {
 				defaultTemplate = cloneCodexClientModelMap(model)

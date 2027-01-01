@@ -24,7 +24,8 @@ func defaultWatcherFactory(configPath, authDir string, reload func(*config.Confi
 		setConfig: func(cfg *config.Config) {
 			w.SetConfig(cfg)
 		},
-		snapshotAuths: func() []*coreauth.Auth { return w.SnapshotCoreAuths() },
+		seedCodexAuths: w.SeedCodexAuths,
+		snapshotAuths:  func() []*coreauth.Auth { return w.SnapshotCoreAuths() },
 		snapshotAuthFile: func(path string) ([]*coreauth.Auth, error) {
 			return w.SnapshotAuthFile(path)
 		},

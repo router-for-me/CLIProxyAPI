@@ -700,6 +700,7 @@ type websocketAuthCaptureExecutor struct {
 type websocketPinnedFailoverExecutor struct {
 	mu         sync.Mutex
 	failStatus int
+	daybreak   bool
 	authIDs    []string
 	calls      map[string]int
 	payloads   map[string][][]byte
@@ -1068,7 +1069,12 @@ func (e *websocketAuthCaptureExecutor) AuthIDs() []string {
 	return append([]string(nil), e.authIDs...)
 }
 
-func (e *websocketPinnedFailoverExecutor) Identifier() string { return "xai" }
+func (e *websocketPinnedFailoverExecutor) Identifier() string {
+	if e.daybreak {
+		return "codex"
+	}
+	return "xai"
+}
 
 func (e *websocketPinnedFailoverExecutor) Execute(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
 	return coreexecutor.Response{}, errors.New("not implemented")
@@ -1095,9 +1101,13 @@ func (e *websocketPinnedFailoverExecutor) ExecuteStream(_ context.Context, auth 
 
 	if authID == "auth-a" && call == 2 {
 		chunks := make(chan coreexecutor.StreamChunk, 1)
+		message := fmt.Sprintf(`{"error":{"message":"credential failed","status":%d}}`, e.failStatus)
+		if e.daybreak {
+			message = `{"error":{"code":"cyber_policy","message":"Daybreak Blue requires you to re-authenticate with your hardware key."}}`
+		}
 		chunks <- coreexecutor.StreamChunk{Err: websocketPinnedFailoverStatusError{
 			status: e.failStatus,
-			msg:    fmt.Sprintf(`{"error":{"message":"credential failed","status":%d}}`, e.failStatus),
+			msg:    message,
 		}}
 		close(chunks)
 		return &coreexecutor.StreamResult{Chunks: chunks}, nil
@@ -6542,7 +6552,11 @@ func TestResponsesWebsocketReplaysImmediatelyAfterPinnedAuthFailure(t *testing.T
 		name            string
 		status          int
 		backupWebsocket bool
+		daybreak        bool
+		full            bool
 	}{
+		{name: "daybreak continuation", status: http.StatusUnauthorized, backupWebsocket: true, daybreak: true},
+		{name: "daybreak full", status: http.StatusUnauthorized, backupWebsocket: true, daybreak: true, full: true},
 		{name: "unauthorized to websocket", status: http.StatusUnauthorized, backupWebsocket: true},
 		{name: "unauthorized to http", status: http.StatusUnauthorized, backupWebsocket: false},
 		{name: "rate limit to websocket", status: http.StatusTooManyRequests, backupWebsocket: true},
@@ -6552,7 +6566,7 @@ func TestResponsesWebsocketReplaysImmediatelyAfterPinnedAuthFailure(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			modelName := fmt.Sprintf("credential-failure-%d-%t-model", tc.status, tc.backupWebsocket)
 			selector := &orderedWebsocketSelector{order: []string{"auth-a", "auth-b"}}
-			executor := &websocketPinnedFailoverExecutor{failStatus: tc.status}
+			executor := &websocketPinnedFailoverExecutor{failStatus: tc.status, daybreak: tc.daybreak}
 			manager := coreauth.NewManager(nil, selector, nil)
 			manager.RegisterExecutor(executor)
 
@@ -6606,8 +6620,21 @@ func TestResponsesWebsocketReplaysImmediatelyAfterPinnedAuthFailure(t *testing.T
 			}
 
 			secondRequest := `{"type":"response.create","previous_response_id":"resp-auth-a-1","input":[{"type":"message","id":"msg-2"}]}`
+			if tc.full {
+				secondRequest = fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-2"}]}`, modelName)
+			}
 			if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(secondRequest)); errWrite != nil {
 				t.Fatalf("write second websocket message: %v", errWrite)
+			}
+			if tc.daybreak {
+				_, payload, errRead := conn.ReadMessage()
+				if errRead != nil || !bytes.Contains(payload, []byte("hardware key")) || !bytes.Contains(payload, []byte("cyber_policy")) {
+					t.Errorf("expected hardware-key guidance without replay, got %s, err=%v", payload, errRead)
+				}
+				if got := executor.AuthIDs(); !slices.Equal(got, []string{"auth-a", "auth-a"}) {
+					t.Errorf("replayed rejected turn: %v", got)
+				}
+				return
 			}
 			_, _, errReadClose := conn.ReadMessage()
 			var replayClose *websocket.CloseError

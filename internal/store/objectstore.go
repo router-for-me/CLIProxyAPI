@@ -18,6 +18,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -209,6 +210,15 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 		return "", fmt.Errorf("object store: create auth directory: %w", err)
 	}
 
+	if saved, errEdit := cliproxyauth.SaveRemoteDaybreakEdit(ctx, path, auth, func(data []byte) error {
+		rel, errRel := filepath.Rel(s.authDir, path)
+		if errRel != nil {
+			return errRel
+		}
+		return s.putObject(ctx, objectStoreAuthPrefix+"/"+filepath.ToSlash(rel), data, "application/json")
+	}); saved != "" || errEdit != nil {
+		return saved, errEdit
+	}
 	if handled, errCodex := cliproxyauth.StageCodexAuthFile(ctx, path, auth); handled {
 		if errCodex != nil {
 			return "", errCodex
@@ -703,13 +713,8 @@ func (s *ObjectTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Aut
 		LastRefreshedAt:  lastRefreshedAt,
 		NextRefreshAfter: time.Time{},
 	}
-	if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
-		auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
-	}
-	cliproxyauth.ApplyCustomHeadersFromMetadata(auth)
-	if disabled, ok := metadata["disabled"].(bool); ok && disabled {
-		auth.Disabled = true
-		auth.Status = cliproxyauth.StatusDisabled
+	if errApply := sdkauth.ApplyStoredAuthMetadata(auth, data); errApply != nil {
+		return nil, errApply
 	}
 	auth.RecordCodexOuterBaseline()
 	return auth, nil

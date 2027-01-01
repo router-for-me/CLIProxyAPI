@@ -1,6 +1,7 @@
 package cliproxy
 
 import (
+	"context"
 	"maps"
 	"strings"
 
@@ -64,6 +65,7 @@ type modelRegistrationFence struct {
 	disabled                  bool
 	authKind                  string
 	attributes                map[string]string
+	codexCatalog              *coreauth.CodexCatalog
 }
 
 func newModelRegistrationFence(a *coreauth.Auth, cfg *config.Config) modelRegistrationFence {
@@ -92,6 +94,7 @@ func newModelRegistrationFence(a *coreauth.Auth, cfg *config.Config) modelRegist
 		disabled:          a.Disabled || a.Status == coreauth.StatusDisabled,
 		authKind:          a.AuthKind(),
 		attributes:        maps.Clone(a.Attributes),
+		codexCatalog:      a.CodexCatalog,
 	}
 }
 
@@ -167,6 +170,11 @@ func (f modelRegistrationFence) publishIfCurrent(s *Service, authID string, publ
 	}
 	if s == nil || s.coreManager == nil {
 		return publishWithConfig()
+	}
+	if f.provider == "codex" && f.authKind == coreauth.AuthKindOAuth {
+		return s.coreManager.PublishIfRegistrationCurrentContext(context.Background(), authID, f.registrationEpoch, f.prefix, f.provider, f.disabled, f.authKind, f.attributes, func(current *coreauth.Auth) bool {
+			return current.CodexCatalog == f.codexCatalog && publishWithConfig()
+		})
 	}
 	return s.coreManager.PublishIfRegistrationCurrent(authID, f.registrationEpoch, f.prefix, f.provider, f.disabled, f.authKind, f.attributes, publishWithConfig)
 }

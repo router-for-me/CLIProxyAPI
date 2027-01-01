@@ -456,6 +456,24 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 	c.JSON(200, respPayload)
 }
 
+type codexRecoveryOwner struct {
+	email, accountID, grantHash string
+}
+
+func codexOwnerOnDisk(disk map[string]any) codexRecoveryOwner {
+	if !strings.EqualFold(metadataStringValue(disk, "type"), "codex") {
+		return codexRecoveryOwner{}
+	}
+	current := &coreauth.Auth{Provider: "codex", Metadata: disk}
+	id := sdkAuth.ResolveOAuthIdentity(current, sdkAuth.OAuthFileCompatibility)
+	owner := codexRecoveryOwner{email: strings.ToLower(id.Email), accountID: strings.ToLower(id.AccountID)}
+	if id.AccountID == "" || id.Email == "" {
+		// An email can span workspaces and a workspace can have multiple members.
+		owner.grantHash = authGrantFingerprint(current)
+	}
+	return owner
+}
+
 func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, state, sessionProvider, sessionProxyURL string, record *coreauth.Auth, failSaveMessage string, alwaysTrackOutcome bool) (string, bool) {
 	if record == nil {
 		SetOAuthSessionError(state, failSaveMessage)
@@ -468,6 +486,17 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 			SetOAuthSessionError(state, "Authenticated account does not match target credential")
 			log.WithError(errApply).Warnf("%s OAuth recovery rejected for %s", record.Provider, target.AuthID)
 			return "", false
+		}
+		if storage, ok := record.Storage.(*codex.CodexTokenStorage); ok && storage != nil {
+			// The browser can stay open across other logins. Validate the original
+			// target again when the store holds the credential file lock.
+			login := sdkAuth.ResolveOAuthIdentity(record, target.Policy)
+			storage.ValidateLoginTarget = func(disk map[string]any) bool {
+				owner := codexOwnerOnDisk(disk)
+				return owner != (codexRecoveryOwner{}) && owner == target.codexFileOwner &&
+					(owner.accountID == "" || strings.EqualFold(owner.accountID, login.AccountID)) &&
+					(owner.email == "" || strings.EqualFold(owner.email, login.Email))
+			}
 		}
 		ctx = withTargetedOAuthSave(ctx)
 	}

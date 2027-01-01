@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/diff"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -293,7 +294,7 @@ func (w *Watcher) sameNormalizedAuthPath(pathA, pathB string) bool {
 }
 
 func (w *Watcher) invalidateAuthFileHashLocked(path string) string {
-	normalized := w.normalizeAuthPath(path)
+	normalized := w.authFileKeyLocked(path)
 	if normalized == "" {
 		return ""
 	}
@@ -315,7 +316,7 @@ func (w *Watcher) addOrUpdateClientLocked(path string) {
 	if !w.isPathInCurrentAuthDir(path) {
 		return
 	}
-	w.observeAuthFile(path)
+	normalized, observation := w.observeAuthFile(path)
 	data, errRead := os.ReadFile(path)
 	if errRead != nil {
 		log.Errorf("failed to read auth file %s: %v", filepath.Base(path), errRead)
@@ -328,7 +329,6 @@ func (w *Watcher) addOrUpdateClientLocked(path string) {
 
 	sum := sha256.Sum256(data)
 	curHash := hex.EncodeToString(sum[:])
-	normalized := w.normalizeAuthPath(path)
 
 	// Parse new auth content for diff comparison
 	var newAuth coreauth.Auth
@@ -390,6 +390,11 @@ func (w *Watcher) addOrUpdateClientLocked(path string) {
 	}
 	newByID := authSliceToMap(generated)
 	w.clientsMutex.Lock()
+	// An older plugin failure must not delete a login persisted during parsing.
+	if errors.Is(errSynthesize, sdkauth.ErrCodexPluginParse) && observation != w.fileObservations[normalized] {
+		w.clientsMutex.Unlock()
+		return
+	}
 	if w.config == nil || !w.isPathInCurrentAuthDirLocked(normalized) || (authDir != "" && !w.sameNormalizedAuthPath(authDir, w.currentAuthDirLocked())) {
 		w.clientsMutex.Unlock()
 		return
@@ -437,8 +442,7 @@ func (w *Watcher) removeClientLocked(path string) {
 	if !w.isPathInCurrentAuthDir(path) {
 		return
 	}
-	w.observeAuthFile(path)
-	normalized := w.normalizeAuthPath(path)
+	normalized, _ := w.observeAuthFile(path)
 	w.clientsMutex.Lock()
 	if !w.isPathInCurrentAuthDirLocked(normalized) {
 		w.clientsMutex.Unlock()

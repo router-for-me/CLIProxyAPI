@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
@@ -325,24 +326,75 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return
 	}
 
+	var enableBlue *bool
+	if c.GetBool(ConfigV8ContextKey) {
+		enableBlue, errPatch = patch.DaybreakBlue()
+		if errPatch != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errPatch.Error()})
+			return
+		}
+	}
+	errDaybreakUnavailable := errors.New("Daybreak Blue eligibility could not be confirmed for this credential")
+	errDaybreakChanged := errors.New("Daybreak Blue eligibility changed. Reopen the credential settings and try again")
 	modifyCtx, patchIntent := coreauth.WithCodexFieldPatchIntent(ctx)
 	patchIntent.ExplicitRefreshKeys = patch.ExplicitRefreshTimestampKeys()
 	patchIntent.ExplicitOuterKeys = patch.ExplicitCodexOuterKeys()
+	if enableBlue != nil {
+		modifyCtx = coreauth.WithDaybreakPreferenceEdit(modifyCtx, targetAuth.Metadata)
+	}
 	updatedAuth, committed, errModify := h.authManager.Modify(modifyCtx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+		if enableBlue != nil {
+			revision := current.ActiveCodexCatalog(time.Now()).BlueRevision()
+			if revision == "" {
+				return errDaybreakUnavailable
+			}
+			// Require the specific eligibility shown in the drawer, even when
+			// a new account has since become eligible at the same file path.
+			if tags := c.Request.Header.Values("If-Match"); len(tags) != 1 || strings.TrimSpace(tags[0]) != `"`+revision+`"` {
+				return errDaybreakChanged
+			}
+		}
 		var beforeMeta map[string]any
-		if strings.EqualFold(strings.TrimSpace(current.Provider), "codex") {
+		isCodex := strings.EqualFold(strings.TrimSpace(current.Provider), "codex")
+		if isCodex {
 			beforeMeta = coreauth.CloneMetadata(current.Metadata)
 		}
 		patch.Apply(current)
-		if strings.EqualFold(strings.TrimSpace(current.Provider), "codex") {
-			patchIntent.ConfigureFromPatch(beforeMeta, current.Metadata, patch.TouchesCodexOuterCredential())
+		if enableBlue != nil && !codex.SameDaybreakOwner(targetAuth.Metadata, current.Metadata) {
+			return errDaybreakUnavailable
+		}
+		if isCodex {
+			patchIntent.ConfigureFromPatch(beforeMeta, current.Metadata, len(patchIntent.ExplicitOuterKeys) > 0)
 		}
 		current.UpdatedAt = time.Now()
 		return nil
 	})
+	if errors.Is(errModify, errDaybreakChanged) {
+		c.JSON(http.StatusPreconditionFailed, gin.H{"error": errModify.Error()})
+		return
+	}
+	if enableBlue != nil && (errors.Is(errModify, coreauth.ErrCodexCredentialChanged) || errors.Is(errModify, coreauth.ErrCodexAuthKindConflict)) {
+		// A different login or settings edit may have reached disk before the watcher ran.
+		// Adopt its actual settings without writing the rejected edit back.
+		if path := authAttribute(targetAuth, "path"); path != "" {
+			if errReload := h.reloadAuthFileV8(ctx, path); errReload != nil {
+				log.Debug("codex: credential unavailable after a conflicting settings save")
+			}
+		}
+		c.JSON(http.StatusConflict, gin.H{"error": "Credential changed. Reopen the credential settings and try again"})
+		return
+	}
+	if errors.Is(errModify, errDaybreakUnavailable) {
+		c.JSON(http.StatusConflict, gin.H{"error": errModify.Error()})
+		return
+	}
 	if errModify != nil {
 		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) {
 			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
+			return
+		}
+		if enableBlue != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save Daybreak Blue settings"})
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})

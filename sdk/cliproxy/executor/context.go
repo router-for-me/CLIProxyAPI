@@ -19,8 +19,9 @@ type ContinuityWaitObserver interface {
 }
 
 type upstreamAttemptTracker struct {
-	attempted atomic.Bool
-	model     atomic.Pointer[string]
+	attempted       atomic.Bool
+	model           atomic.Pointer[string]
+	grantOverridden atomic.Bool
 }
 
 type localWebsocketTurnTracker struct {
@@ -112,6 +113,25 @@ func UpstreamAttempted(ctx context.Context) bool {
 	}
 	tracker, ok := ctx.Value(upstreamAttemptTrackerContextKey{}).(*upstreamAttemptTracker)
 	return ok && tracker != nil && tracker.attempted.Load()
+}
+
+// SetUpstreamGrantOverridden records a transport-level credential override
+// without retaining the identity or authorization headers.
+func SetUpstreamGrantOverridden(ctx context.Context, overridden bool) {
+	if ctx != nil {
+		if tracker, _ := ctx.Value(upstreamAttemptTrackerContextKey{}).(*upstreamAttemptTracker); tracker != nil {
+			tracker.grantOverridden.Store(overridden)
+		}
+	}
+}
+
+// UpstreamGrantOverridden reports whether this attempt used different credentials.
+func UpstreamGrantOverridden(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	tracker, _ := ctx.Value(upstreamAttemptTrackerContextKey{}).(*upstreamAttemptTracker)
+	return tracker != nil && tracker.grantOverridden.Load()
 }
 
 // SetUpstreamAttemptModel records a provider-selected model for this attempt.

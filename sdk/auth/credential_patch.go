@@ -197,6 +197,18 @@ func normalizeAuthFilePatchFields(fields map[string]json.RawMessage) (map[string
 	return normalized, nil
 }
 
+// DaybreakBlue validates the optional v8 field without changing generic metadata patches.
+func (p *CredentialFieldPatch) DaybreakBlue() (*bool, error) {
+	if _, present := p.roots["daybreak_blue"]; !present {
+		return nil, nil
+	}
+	enabled, ok := p.fields["daybreak_blue"].(bool)
+	if !ok {
+		return nil, fmt.Errorf("daybreak_blue must be a boolean")
+	}
+	return &enabled, nil
+}
+
 // Apply updates metadata and the attributes used for dispatch in one operation.
 // The host owns persistence, record versioning and notification.
 func (p *CredentialFieldPatch) Apply(a *coreauth.Auth) {

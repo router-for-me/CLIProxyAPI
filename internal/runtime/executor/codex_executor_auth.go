@@ -434,7 +434,7 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 			return nil, fmt.Errorf("codex executor: credential %s switched to api_key auth during refresh", diskPath)
 		}
 		mergedDisk := patch.Apply(latestDisk)
-		if errWrite := codexauth.WriteJSONFileAtomic(diskPath, mergedDisk); errWrite != nil {
+		if errWrite := auth.WriteCodexRefresh(ctx, diskPath, mergedDisk); errWrite != nil {
 			return auth, fmt.Errorf("codex executor: persist refreshed credentials to %s: %w", diskPath, errWrite)
 		}
 		auth.Metadata = mergedDisk

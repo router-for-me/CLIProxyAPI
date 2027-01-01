@@ -9,6 +9,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -29,6 +30,47 @@ func (d *dummyAuthenticator) Login(ctx context.Context, cfg *config.Config, opts
 
 func (d *dummyAuthenticator) RefreshLead() *time.Duration {
 	return nil
+}
+
+func TestCodexDaybreakCLILoginOwner(t *testing.T) {
+	for _, tc := range []struct{ name, before, owner string }{
+		{"same", "same", "same"},
+		{"missing_email", "same", "same"},
+		{"different", "same", "replacement"},
+		{"missing", "same", ""},
+		{"both_unknown", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const name = "login.json"
+			data := []byte(`{"type":"codex","account_id":"` + tc.before + `","email":"member@example.test","access_token":"old","daybreak_blue":true,"note":"keep"}`)
+			if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			// CLI login supplies the incoming account on storage only.
+			record := &coreauth.Auth{ID: name, FileName: name, Provider: "codex",
+				Storage:  &codex.CodexTokenStorage{AccountID: tc.owner, Email: "member@example.test", AccessToken: "fresh", RefreshToken: "fixture"},
+				Metadata: map[string]any{"email": "member@example.test", "plan_type": "free"}}
+			if tc.name == "missing_email" {
+				delete(record.Metadata, "email")
+				record.Storage.(*codex.CodexTokenStorage).Email = ""
+			}
+			store := NewFileTokenStore()
+			m := NewManager(store, &dummyAuthenticator{provider: "codex", record: record})
+			if _, _, err := m.Login(t.Context(), "codex", &config.Config{AuthDir: dir}, nil); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := store.List(t.Context())
+			if err != nil || len(saved) != 1 {
+				t.Fatalf("could not reload login: %v", err)
+			}
+			for _, a := range []*coreauth.Auth{record, saved[0]} {
+				if a.Metadata["account_id"] != tc.owner || a.Metadata["note"] != "keep" || a.Metadata["access_token"] != "fresh" || (a.Metadata["daybreak_blue"] == true) != (tc.name == "same") {
+					t.Error("login did not keep the preference with its account")
+				}
+			}
+		})
+	}
 }
 
 func TestManagerLogin_PreservesExistingAuthFileMetadata(t *testing.T) {

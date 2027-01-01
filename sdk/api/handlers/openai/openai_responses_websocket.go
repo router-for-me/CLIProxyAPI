@@ -739,6 +739,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 								return
 							}
 							if state := activeTurnDisconnect.Load(); state != nil && disconnectErr != nil {
+								if coreauth.CodexPolicyStopCode(disconnectErr) != "" {
+									// Let the active turn deliver the challenge before closing the socket.
+									return
+								}
 								failedAuthID := ""
 								if p := state.lastAttemptedAuthID.Load(); p != nil {
 									failedAuthID = *p
@@ -1401,6 +1405,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			var failoverInPlace bool
 			var downstreamCommitted atomic.Bool
 			replayPinnedAuthFailure := func(errMsg *interfaces.ErrorMessage) bool {
+				if coreauth.CodexPolicyStopCode(errMsg.Error) != "" {
+					// Even a 401 is terminal for this turn. Never submit it on another account.
+					return false
+				}
 				if cliproxyexecutor.IsUpstreamWebsocketTurnError(errMsg.Error) {
 					// The upstream websocket was lost: tell the client, keep its socket open, and
 					// fence the input it sent before the loss. A refused continuation is not a loss.

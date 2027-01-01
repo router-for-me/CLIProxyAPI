@@ -405,6 +405,12 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 			}
 			for modelKey, state := range candidateAuth.ModelStates {
 				if _, isSupported := supported[modelStateLookupKey(auth, modelKey)]; !isSupported {
+					// A refreshed OAuth grant temporarily publishes the plan alone.
+					// Retain the deadline, never the route, until rediscovery.
+					if auth.Provider == "codex" && auth.AuthKind() == AuthKindOAuth &&
+						codexCyberModel(modelStateLookupKey(auth, modelKey)) && isModelStateActiveCooldown(state, now) {
+						continue
+					}
 					// Drop state for models that disappeared from the current registry
 					// snapshot and are not reachable via any alias route.
 					delete(candidateAuth.ModelStates, modelKey)

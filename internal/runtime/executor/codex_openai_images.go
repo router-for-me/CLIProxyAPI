@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -131,7 +130,7 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 	reporter.SetTranslatedReasoningEffort(body, "codex")
 	prepareHeaders := func(request *http.Request) {
 		applyCodexHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
-		applyModelHeaderOverrides(request.Header, mainModel)
+		applyCodexModelHeaders(ctx, auth, request.Header, mainModel, nil)
 		alignCodexContentEncoding(request)
 	}
 	prepareHeaders(httpReq)
@@ -151,7 +150,7 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 	}()
 
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	data, errRead := io.ReadAll(httpResp.Body)
+	data, errRead := readCodexResponseBody(ctx, httpResp)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if errRead != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
@@ -165,7 +164,9 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 
 	outputItemsByIndex := make(map[int64][]byte)
 	var outputItemsFallback [][]byte
-	for _, line := range bytes.Split(data, []byte("\n")) {
+	events := helps.NewCodexSSEScanner(ctx, bytes.NewReader(data), len(data)+1)
+	for events.Scan() {
+		line := events.Bytes()
 		if !bytes.HasPrefix(line, dataTag) {
 			continue
 		}
@@ -244,7 +245,7 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 	reporter.SetTranslatedReasoningEffort(body, "codex")
 	prepareHeaders := func(request *http.Request) {
 		applyCodexHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
-		applyModelHeaderOverrides(request.Header, mainModel)
+		applyCodexModelHeaders(ctx, auth, request.Header, mainModel, nil)
 		alignCodexContentEncoding(request)
 	}
 	prepareHeaders(httpReq)
@@ -259,7 +260,7 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 	}
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		data, errRead := io.ReadAll(httpResp.Body)
+		data, errRead := readCodexResponseBody(ctx, httpResp)
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("codex executor: close response body error: %v", errClose)
 		}
@@ -299,12 +300,11 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 			}
 		}
 
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, 52_428_800) // 50MB
+		scanner := helps.NewCodexResponseScanner(ctx, httpResp.Body, 52_428_800, nil)
 		outputItemsByIndex := make(map[int64][]byte)
 		var outputItemsFallback [][]byte
 		for scanner.Scan() {
-			line := scanner.Bytes()
+			line := sanitizeCodexSSELine(scanner.Bytes())
 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
 			if !bytes.HasPrefix(line, dataTag) {
 				continue
@@ -390,7 +390,7 @@ func (e *CodexExecutor) executeDirectOpenAIImage(ctx context.Context, auth *clip
 	httpReq.Header.Del("Content-Encoding")
 	prepareHeaders := func(request *http.Request) {
 		applyCodexDirectImageHeaders(request, auth, apiKey, false, e.cfg, opts.Headers)
-		applyModelHeaderOverrides(request.Header, model)
+		applyCodexModelHeaders(ctx, auth, request.Header, model, nil)
 		if contentType != "" {
 			request.Header.Set("Content-Type", contentType)
 		}
@@ -413,7 +413,7 @@ func (e *CodexExecutor) executeDirectOpenAIImage(ctx context.Context, auth *clip
 	}()
 
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	data, errRead := io.ReadAll(httpResp.Body)
+	data, errRead := readCodexResponseBody(ctx, httpResp)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if errRead != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
@@ -463,7 +463,7 @@ func (e *CodexExecutor) executeDirectOpenAIImageStream(ctx context.Context, auth
 	httpReq.Header.Del("Content-Encoding")
 	prepareHeaders := func(request *http.Request) {
 		applyCodexDirectImageHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
-		applyModelHeaderOverrides(request.Header, model)
+		applyCodexModelHeaders(ctx, auth, request.Header, model, nil)
 		if contentType != "" {
 			request.Header.Set("Content-Type", contentType)
 		}
@@ -481,7 +481,7 @@ func (e *CodexExecutor) executeDirectOpenAIImageStream(ctx context.Context, auth
 	}
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		data, errRead := io.ReadAll(httpResp.Body)
+		data, errRead := readCodexResponseBody(ctx, httpResp)
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("codex executor: close response body error: %v", errClose)
 		}
@@ -510,32 +510,41 @@ func (e *CodexExecutor) executeDirectOpenAIImageStream(ctx context.Context, auth
 			reporter.EnsurePublished(ctx)
 		}()
 
-		buffer := make([]byte, 32*1024)
-		for {
-			n, errRead := httpResp.Body.Read(buffer)
-			if n > 0 {
-				chunk := bytes.Clone(buffer[:n])
-				helps.AppendAPIResponseChunk(ctx, e.cfg, chunk)
-				usageObserver.Feed(chunk)
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: chunk}:
-				case <-ctx.Done():
-					return
-				}
+		var wire bytes.Buffer
+		scanner := helps.NewCodexResponseScanner(ctx, httpResp.Body, streamScannerBuffer, &wire)
+		var failure error
+		for scanner.Scan() {
+			// Keep the event name with its data until the response is classified.
+			if scanner.HeldLines() != 0 || wire.Len() == 0 || bytes.HasPrefix(scanner.Bytes(), []byte("event:")) {
+				continue
 			}
-			if errRead != nil {
-				if errRead != io.EOF {
-					helps.RecordAPIResponseError(ctx, e.cfg, errRead)
-					usageObserver.Finish()
-					if !streamUsage.PublishFailure(ctx, reporter, errRead) {
-						reporter.PublishFailure(ctx, errRead)
-					}
-					select {
-					case out <- cliproxyexecutor.StreamChunk{Err: errRead}:
-					case <-ctx.Done():
-					}
-				}
+			if challenge, ok := codexRejectionChallenge(ctx, http.StatusBadRequest, wire.Bytes()); ok {
+				helps.AppendAPIResponseChunk(ctx, e.cfg, []byte(challenge.Error()))
+				failure = challenge
+				break
+			}
+			chunk := wire.Bytes()
+			wire = bytes.Buffer{}
+			helps.AppendAPIResponseChunk(ctx, e.cfg, chunk)
+			usageObserver.Feed(chunk)
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Payload: chunk}:
+			case <-ctx.Done():
 				return
+			}
+		}
+		if failure == nil {
+			failure = scanner.Err()
+		}
+		if failure != nil {
+			helps.RecordAPIResponseError(ctx, e.cfg, failure)
+			usageObserver.Finish()
+			if !streamUsage.PublishFailure(ctx, reporter, failure) {
+				reporter.PublishFailure(ctx, failure)
+			}
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: failure}:
+			case <-ctx.Done():
 			}
 		}
 	}()

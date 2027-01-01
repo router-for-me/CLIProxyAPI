@@ -40,6 +40,7 @@ var ErrSIWCCallbackRequiresV8 = fmt.Errorf("%w: SIWC callbacks require /v8/manag
 
 type oauthRecoveryTarget struct {
 	sdkAuth.OAuthReauthorizationTarget
+	codexFileOwner   codexRecoveryOwner
 	VerifyAfterLogin bool
 	VerifyModel      string
 }

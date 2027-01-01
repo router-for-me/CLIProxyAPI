@@ -333,6 +333,15 @@ func (p *CredentialRefreshPatch) RefreshedOuter() bool {
 	return p != nil && p.outerAfter != nil
 }
 
+// RenewedOuterGrant distinguishes renewal of the original grant from a
+// replacement login found before refresh or during the final store merge.
+func (p *CredentialRefreshPatch) RenewedOuterGrant(before, saved map[string]any) bool {
+	outer, _ := p.AppliedPartitions(saved)
+	return outer && p.UpstreamRefreshed() &&
+		sameCredentialVersion(p.outerBefore, before) &&
+		(len(p.outerDiskBefore) == 0 || sameCredentialVersion(p.outerBefore, p.outerDiskBefore))
+}
+
 // RefreshedSIWC reports whether p carries a refreshed SIWC credential partition.
 func (p *CredentialRefreshPatch) RefreshedSIWC() bool {
 	return p != nil && p.siwcAfter != nil
@@ -549,6 +558,9 @@ func (p *CredentialRefreshPatch) Apply(disk map[string]any) map[string]any {
 	if p.outerAfter != nil {
 		if ok, base := matchesBaselineOrAfter(disk, p.outerBefore, p.outerDiskBefore, p.outerAfter); ok {
 			applyCredentialFields(merged, base, p.outerAfter, codexOuterCredentialKeys)
+			if OwnerChanged(disk, merged, true) {
+				delete(merged, "daybreak_blue")
+			}
 		}
 	}
 	diskSIWC, _ := disk["siwc"].(map[string]any)
