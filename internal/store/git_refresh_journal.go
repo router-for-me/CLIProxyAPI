@@ -154,6 +154,8 @@ func (s *GitTokenStore) withRefreshRepository(ctx context.Context, run func(*git
 func (s *GitTokenStore) withGitRemoteFileLock(run func() error) (errResult error) {
 	// go-git's in-process file receive-pack does not serialize competing
 	// reference updates. Lock on the shared remote itself for that transport.
+	// It also rewrites loose refs in place, so reads of a file remote (list,
+	// fetch, clone) must take this lock too or they can see an empty ref file.
 	endpoint, errParse := transport.ParseURL(s.remote)
 	if errParse != nil {
 		return errParse
@@ -177,6 +179,16 @@ func (s *GitTokenStore) withGitRemoteFileLock(run func() error) (errResult error
 		return codex.WithFileLock(filepath.Join(canonical, ".cliproxy-refresh"), run)
 	}
 	return run()
+}
+
+// lockedRemoteRef reads a remote reference outside withRefreshRepository.
+func (s *GitTokenStore) lockedRemoteRef(ctx context.Context, repo *git.Repository, name plumbing.ReferenceName) (hash plumbing.Hash, errResult error) {
+	errResult = s.withGitRemoteFileLock(func() error {
+		var errRef error
+		hash, errRef = s.refreshRemoteRef(ctx, repo, name)
+		return errRef
+	})
+	return hash, errResult
 }
 
 func (s *GitTokenStore) refreshRemoteRef(ctx context.Context, repo *git.Repository, name plumbing.ReferenceName) (plumbing.Hash, error) {

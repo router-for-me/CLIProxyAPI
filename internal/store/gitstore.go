@@ -231,7 +231,7 @@ func (s *GitTokenStore) syncRepositoryLocked(ctx context.Context, seed *runtimec
 		s.syncBase = resolvedRemoteBranch{name: target}
 		return s.commitAndPushWithOptionsLocked(ctx, "Initialize git token store", true, "auths/.gitkeep", "config/.gitkeep")
 	}
-	if errFetch := syncRemoteReferences(ctx, repo, authMethod); errFetch != nil {
+	if errFetch := s.withGitRemoteFileLock(func() error { return syncRemoteReferences(ctx, repo, authMethod) }); errFetch != nil {
 		return errFetch
 	}
 	targetOID, errTarget := gitRefHash(repo, target)
@@ -823,7 +823,12 @@ func (s *GitTokenStore) selectGitRemoteBranch(ctx context.Context, repo *git.Rep
 	if errRemote != nil {
 		return resolvedRemoteBranch{}, errRemote
 	}
-	refs, errList := remote.ListContext(ctx, &git.ListOptions{ClientOptions: authMethod})
+	var refs []*plumbing.Reference
+	errList := s.withGitRemoteFileLock(func() error {
+		var errListRefs error
+		refs, errListRefs = remote.ListContext(ctx, &git.ListOptions{ClientOptions: authMethod})
+		return errListRefs
+	})
 	if errList != nil && !errors.Is(errList, transport.ErrEmptyRemoteRepository) {
 		return resolvedRemoteBranch{}, errList
 	}
@@ -1006,7 +1011,12 @@ func (s *GitTokenStore) recoverRepositoryContextLocked(ctx context.Context, repo
 	if s.branch != "" {
 		cloneOpts.ReferenceName = plumbing.NewBranchReferenceName(s.branch)
 	}
-	clonedRepo, errClone := git.PlainCloneContext(ctx, cloneDir, cloneOpts)
+	var clonedRepo *git.Repository
+	errClone := s.withGitRemoteFileLock(func() error {
+		var errCloneRepo error
+		clonedRepo, errCloneRepo = git.PlainCloneContext(ctx, cloneDir, cloneOpts)
+		return errCloneRepo
+	})
 	if errClone != nil {
 		if baselineRepo != nil {
 			if errClose := closeRepository(baselineRepo); errClose != nil {
@@ -1511,7 +1521,7 @@ func (s *GitTokenStore) commitAndPushSnapshotLocked(ctx context.Context, message
 		if upload == nil {
 			return nil
 		}
-		actual, errRemote := s.refreshRemoteRef(ctx, repo, branch)
+		actual, errRemote := s.lockedRemoteRef(ctx, repo, branch)
 		if errRemote != nil {
 			return errRemote
 		}
@@ -1653,7 +1663,7 @@ func (s *GitTokenStore) pushRepositoryLocked(ctx context.Context, repo *git.Repo
 	}
 	if errPush != nil {
 		if !errors.Is(errPush, git.NoErrAlreadyUpToDate) {
-			if actual, errList := s.refreshRemoteRef(ctx, repo, branchName); errList == nil && actual != expected {
+			if actual, errList := s.lockedRemoteRef(ctx, repo, branchName); errList == nil && actual != expected {
 				return "", errors.Join(errGitRemoteAdvanced, fmt.Errorf("git token store: push: %w", errPush))
 			}
 			return "", fmt.Errorf("git token store: push: %w", errPush)
