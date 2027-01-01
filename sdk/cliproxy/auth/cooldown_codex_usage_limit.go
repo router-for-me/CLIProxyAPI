@@ -64,10 +64,15 @@ func codexUsageLimitSignals(signals map[string]string) map[string]string {
 	return map[string]string{codexUsageLimitSignal: planType}
 }
 
-// persistedCooldownSignals returns the evidence that may cross the cooldown store.
-func persistedCooldownSignals(signals map[string]string) map[string]string {
-	if claudeSignals := sanitizePersistedClaudeCooldownSignals(signals); len(claudeSignals) > 0 {
-		return claudeSignals
+// persistedCooldownSignals returns the evidence of a live quota that may cross the
+// cooldown store. Claude's is kept only while the quota governs the cooldown. Codex's
+// is kept even when a longer block masks the quota: readers compare deadlines, and the
+// quota governs again once that block is cleared.
+func persistedCooldownSignals(signals map[string]string, governs bool) map[string]string {
+	if governs {
+		if claudeSignals := sanitizePersistedClaudeCooldownSignals(signals); len(claudeSignals) > 0 {
+			return claudeSignals
+		}
 	}
 	return codexUsageLimitSignals(signals)
 }

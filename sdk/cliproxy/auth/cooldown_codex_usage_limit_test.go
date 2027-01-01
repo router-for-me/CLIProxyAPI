@@ -295,3 +295,28 @@ func TestExpiredCodexUsageLimitDoesNotMarkLaterCooldown(t *testing.T) {
 	codexUsageLimitTestFailure{status: http.StatusTooManyRequests, message: `{"error":{"type":"rate_limit_exceeded"}}`, retryAfter: time.Hour}.mark(manager, authID, model)
 	requireCodexUsageLimitCooldown(t, manager, model, start, 0)
 }
+
+// A longer block may hide the usage limit for a while. The evidence must survive a
+// restart in that time, because the limit governs again once the other block is gone.
+func TestMaskedCodexUsageLimitSurvivesRestart(t *testing.T) {
+	const resetAfter = 10 * time.Minute
+	for _, credentialScope := range []bool{false, true} {
+		t.Run(fmt.Sprintf("credentialScope=%t", credentialScope), func(t *testing.T) {
+			model, authID, start := "codex-usage-limit-model-"+uuid.NewString(), uuid.NewString(), time.Now()
+			store := NewFileCooldownStateStore(t.TempDir())
+			manager := newCodexUsageLimitTestManager(t, nil, store, []string{model}, authID)
+			codexUsageLimitTestFailure{status: http.StatusTooManyRequests, message: codexUsageLimitTestBody, credentialScope: credentialScope, retryAfter: resetAfter}.mark(manager, authID, model)
+			codexUsageLimitTestFailure{status: http.StatusUnauthorized, message: http.StatusText(http.StatusUnauthorized)}.mark(manager, authID, model)
+			manager.PersistCooldownStates(context.Background())
+
+			restarted := newCodexUsageLimitTestManager(t, nil, store, []string{model}, authID)
+			if errRestore := restarted.RestoreCooldownStates(context.Background()); errRestore != nil {
+				t.Fatalf("RestoreCooldownStates() error = %v", errRestore)
+			}
+			requireCodexUsageLimitCooldown(t, restarted, model, start, 0) // the 401 governs for now
+
+			restarted.refreshAuth(context.Background(), authID)
+			requireCodexUsageLimitCooldown(t, restarted, model, start, resetAfter)
+		})
+	}
+}

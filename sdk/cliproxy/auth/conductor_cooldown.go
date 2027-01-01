@@ -2142,8 +2142,8 @@ func authCooldownStateRecord(auth *Auth, now time.Time) (CooldownStateRecord, bo
 		return CooldownStateRecord{}, false
 	}
 	var cooldownSignals map[string]string
-	if auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now) && !effectiveNextRetry.After(auth.Quota.NextRecoverAt) {
-		cooldownSignals = persistedCooldownSignals(auth.Quota.cooldownSignals)
+	if auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now) {
+		cooldownSignals = persistedCooldownSignals(auth.Quota.cooldownSignals, !effectiveNextRetry.After(auth.Quota.NextRecoverAt))
 	}
 	var credQuotaForceUntil time.Time
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
@@ -2192,9 +2192,9 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 	var cooldownSignals map[string]string
 	liveCredentialWrap := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
 	expiredCredentialWrap := (state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota") && !liveCredentialWrap
-	if !expiredCredentialWrap && state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) &&
-		(state.Quota.Reason == "credential_quota" || !state.NextRetryAfter.After(state.Quota.NextRecoverAt)) {
-		cooldownSignals = persistedCooldownSignals(state.Quota.cooldownSignals)
+	if !expiredCredentialWrap && state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) {
+		cooldownSignals = persistedCooldownSignals(state.Quota.cooldownSignals,
+			state.Quota.Reason == "credential_quota" || !state.NextRetryAfter.After(state.Quota.NextRecoverAt))
 	}
 	var outerForceUntil time.Time
 	if liveCredentialWrap {
@@ -2269,9 +2269,9 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 		if state.credentialQuotaShadow.nonAuthNonCapacityCooldownUntil.After(now) {
 			record.IndependentNonAuthNonCapacityCooldownUntil = state.credentialQuotaShadow.nonAuthNonCapacityCooldownUntil
 		}
-		if state.credentialQuotaShadow.Quota.Exceeded && state.credentialQuotaShadow.Quota.NextRecoverAt.After(now) &&
-			!state.credentialQuotaShadow.NextRetryAfter.After(state.credentialQuotaShadow.Quota.NextRecoverAt) {
-			record.IndependentCooldownSignals = persistedCooldownSignals(state.credentialQuotaShadow.Quota.cooldownSignals)
+		if state.credentialQuotaShadow.Quota.Exceeded && state.credentialQuotaShadow.Quota.NextRecoverAt.After(now) {
+			record.IndependentCooldownSignals = persistedCooldownSignals(state.credentialQuotaShadow.Quota.cooldownSignals,
+				!state.credentialQuotaShadow.NextRetryAfter.After(state.credentialQuotaShadow.Quota.NextRecoverAt))
 		}
 	}
 	record.CredentialQuotaPropagated = state.credentialQuotaPropagated
