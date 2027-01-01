@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -907,6 +908,187 @@ func TestSessionAffinityOnResultMarksCrossAccountForNonEmptyCallerScope(t *testi
 
 		if _, _, _, xaProtected, ok := selector.cache.PeekWithBinding(keyProtected); !ok || xaProtected {
 			t.Fatalf("protected per-model binding = (xa=%v, ok=%v), want (false, true)", xaProtected, ok)
+		}
+	})
+}
+
+type antigravityTargetRejectExecutor struct {
+	scriptedFailoverExecutor
+	count func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error)
+}
+
+func (e antigravityTargetRejectExecutor) CountTokens(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if e.count != nil {
+		return e.count(ctx, auth, req, opts)
+	}
+	return cliproxyexecutor.Response{Payload: []byte(auth.ID)}, nil
+}
+
+func TestAntigravitySignedRequestFailsOverAfterLocalTargetRejection(t *testing.T) {
+	const (
+		provider   = "antigravity"
+		routeModel = "gemini-4-neon-xhigh"
+		targetHigh = "gemini-4-neon-high"
+	)
+	signedPayload := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"thoughtSignature":"sig-prev-turn"},{"text":"ok"}]},{"role":"user","parts":[{"text":"next"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`)
+	keepalivePayload := []byte(`{"request":{"labels":{"prompt_cache_keep_alive":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+
+	newFixture := func(t *testing.T, markUpstream bool) (*Manager, *Auth, *Auth, map[string]int) {
+		t.Helper()
+		m := NewManager(nil, &RoundRobinSelector{}, nil)
+		m.SetRetryConfig(0, 0, 0)
+		suffix := t.Name()
+		authA := &Auth{
+			ID:         "ag-target-reject-a-" + suffix,
+			Provider:   provider,
+			Status:     StatusActive,
+			Attributes: map[string]string{"priority": "1"},
+			Metadata:   map[string]any{"refresh_token": "refresh-a-" + suffix},
+		}
+		authB := &Auth{
+			ID:         "ag-target-reject-b-" + suffix,
+			Provider:   provider,
+			Status:     StatusActive,
+			Attributes: map[string]string{"priority": "0"},
+			Metadata:   map[string]any{"refresh_token": "refresh-b-" + suffix},
+		}
+		reg := registry.GetGlobalRegistry()
+		for _, candidate := range []*Auth{authA, authB} {
+			if _, err := m.Register(WithSkipPersist(t.Context()), candidate); err != nil {
+				t.Fatalf("Register(%s): %v", candidate.ID, err)
+			}
+			reg.RegisterClient(candidate.ID, provider, []*registry.ModelInfo{{ID: routeModel}, {ID: targetHigh}})
+			id := candidate.ID
+			t.Cleanup(func() { reg.UnregisterClient(id) })
+		}
+
+		// Seed a 404 cooldown on the late target model only (routeModel remains eligible).
+		m.MarkResult(t.Context(), Result{
+			AuthID:   authA.ID,
+			Provider: provider,
+			Model:    targetHigh,
+			Success:  false,
+			Error:    &Error{HTTPStatus: http.StatusNotFound, Message: "NOT_FOUND"},
+		})
+
+		calls := make(map[string]int)
+		rejectOrSucceed := func(attemptCtx context.Context, auth *Auth) error {
+			calls[auth.ID]++
+			if auth.ID == authA.ID {
+				if markUpstream {
+					cliproxyexecutor.MarkUpstreamAttempt(attemptCtx)
+				}
+				return RejectAntigravityTarget(&Error{HTTPStatus: http.StatusNotFound, Message: "model in cooldown"})
+			}
+			return nil
+		}
+		m.RegisterExecutor(antigravityTargetRejectExecutor{
+			scriptedFailoverExecutor: scriptedFailoverExecutor{
+				provider: provider,
+				execute: func(attemptCtx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					if err := rejectOrSucceed(attemptCtx, auth); err != nil {
+						return cliproxyexecutor.Response{}, err
+					}
+					return cliproxyexecutor.Response{Payload: []byte(auth.ID)}, nil
+				},
+				stream: func(attemptCtx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+					if err := rejectOrSucceed(attemptCtx, auth); err != nil {
+						return nil, err
+					}
+					ch := make(chan cliproxyexecutor.StreamChunk, 1)
+					ch <- cliproxyexecutor.StreamChunk{Payload: []byte(auth.ID)}
+					close(ch)
+					return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+				},
+			},
+			count: func(attemptCtx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				if err := rejectOrSucceed(attemptCtx, auth); err != nil {
+					return cliproxyexecutor.Response{}, err
+				}
+				return cliproxyexecutor.Response{Payload: []byte(auth.ID)}, nil
+			},
+		})
+		return m, authA, authB, calls
+	}
+
+	t.Run("stream_local_target_reject_fails_over", func(t *testing.T) {
+		m, authA, authB, calls := newFixture(t, false)
+		res, err := m.ExecuteStream(t.Context(), []string{provider}, cliproxyexecutor.Request{Model: routeModel, Payload: signedPayload}, cliproxyexecutor.Options{
+			Stream:          true,
+			SourceFormat:    sdktranslator.FormatGemini,
+			OriginalRequest: signedPayload,
+		})
+		if err != nil {
+			t.Fatalf("ExecuteStream() error = %v, want failover to %s", err, authB.ID)
+		}
+		chunk := <-res.Chunks
+		if string(chunk.Payload) != authB.ID {
+			t.Fatalf("ExecuteStream() payload = %q, want %q", string(chunk.Payload), authB.ID)
+		}
+		if calls[authA.ID] != 1 || calls[authB.ID] != 1 {
+			t.Fatalf("calls = %v, want 1 each for %s and %s", calls, authA.ID, authB.ID)
+		}
+	})
+
+	t.Run("execute_local_target_reject_fails_over", func(t *testing.T) {
+		m, authA, authB, calls := newFixture(t, false)
+		resp, err := m.Execute(t.Context(), []string{provider}, cliproxyexecutor.Request{Model: routeModel, Payload: signedPayload}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatGemini,
+			OriginalRequest: signedPayload,
+		})
+		if err != nil {
+			t.Fatalf("Execute() error = %v, want failover to %s", err, authB.ID)
+		}
+		if string(resp.Payload) != authB.ID {
+			t.Fatalf("Execute() payload = %q, want %q", string(resp.Payload), authB.ID)
+		}
+		if calls[authA.ID] != 1 || calls[authB.ID] != 1 {
+			t.Fatalf("calls = %v, want 1 each for %s and %s", calls, authA.ID, authB.ID)
+		}
+	})
+
+	t.Run("count_local_target_reject_fails_over", func(t *testing.T) {
+		m, authA, authB, calls := newFixture(t, false)
+		resp, err := m.ExecuteCount(t.Context(), []string{provider}, cliproxyexecutor.Request{Model: routeModel, Payload: signedPayload}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatGemini,
+			OriginalRequest: signedPayload,
+		})
+		if err != nil {
+			t.Fatalf("ExecuteCount() error = %v, want failover to %s", err, authB.ID)
+		}
+		if string(resp.Payload) != authB.ID {
+			t.Fatalf("ExecuteCount() payload = %q, want %q", string(resp.Payload), authB.ID)
+		}
+		if calls[authA.ID] != 1 || calls[authB.ID] != 1 {
+			t.Fatalf("calls = %v, want 1 each for %s and %s", calls, authA.ID, authB.ID)
+		}
+	})
+
+	t.Run("upstream_attempt_still_blocks_replay", func(t *testing.T) {
+		m, authA, authB, calls := newFixture(t, true)
+		_, err := m.ExecuteStream(t.Context(), []string{provider}, cliproxyexecutor.Request{Model: routeModel, Payload: signedPayload}, cliproxyexecutor.Options{
+			Stream:          true,
+			SourceFormat:    sdktranslator.FormatGemini,
+			OriginalRequest: signedPayload,
+		})
+		if err == nil || !strings.Contains(err.Error(), "model in cooldown") {
+			t.Fatalf("ExecuteStream() error = %v, want preserved upstream error after blocked replay", err)
+		}
+		if calls[authA.ID] != 1 || calls[authB.ID] != 0 {
+			t.Fatalf("calls = %v, want authA=1 authB=0", calls)
+		}
+	})
+
+	t.Run("keepalive_never_releases_credential_lock", func(t *testing.T) {
+		authA := &Auth{ID: "ag-keepalive-a", Provider: provider, Metadata: map[string]any{"refresh_token": "grant-a"}}
+		authB := &Auth{ID: "ag-keepalive-b", Provider: provider, Metadata: map[string]any{"refresh_token": "grant-b"}}
+		ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{Payload: keepalivePayload}, cliproxyexecutor.Options{OriginalRequest: keepalivePayload})
+		if err := verifyAntigravityRequestCredential(ctx, provider, authA, true); err != nil {
+			t.Fatal(err)
+		}
+		finalizeAntigravityRequestCredentialAttempt(ctx, provider, authA, RejectAntigravityTarget(&Error{HTTPStatus: http.StatusNotFound, Message: "model in cooldown"}))
+		if err := verifyAntigravityRequestCredential(ctx, provider, authB, false); !isRequestStopError(err) {
+			t.Fatalf("keepalive allowed failover after local target rejection: %v", err)
 		}
 	})
 }
