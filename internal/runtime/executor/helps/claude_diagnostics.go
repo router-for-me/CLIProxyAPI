@@ -1409,15 +1409,21 @@ func commitClaudeContinuityInternal(opts ClaudeContinuityCommitOptions) {
 	if !ok || (!entry.expiresAt.IsZero() && now.After(entry.expiresAt)) || opts.Sequence < entry.minimumSequence {
 		return
 	}
-	trimmedReqHash := strings.TrimSpace(opts.RequestHash)
+	// Clone strings before storing them in claudeDiagnosticsState so zero-copy
+	// slices from request or response JSON buffers cannot stay pinned on the heap.
+	key = strings.Clone(key)
+	messageID = strings.Clone(messageID)
+	trimmedReqHash := strings.Clone(strings.TrimSpace(opts.RequestHash))
 	validRequestID := ""
 	if requestID != "" && claudeRequestIDPattern.MatchString(requestID) {
-		validRequestID = requestID
+		validRequestID = strings.Clone(requestID)
 	}
 	validPromptID := ""
 	if pID := strings.TrimSpace(opts.PromptID); pID != "" && IsValidClaudePromptID(pID) {
-		validPromptID = strings.ToLower(pID)
+		validPromptID = strings.Clone(strings.ToLower(pID))
 	}
+	sentPrevMsgID := strings.Clone(strings.TrimSpace(opts.SentPreviousMessageID))
+	sentPrevReqID := strings.Clone(strings.TrimSpace(opts.SentPreviousRequestID))
 	promptIndex := opts.PromptIndex
 	turnIndex := opts.TurnIndex
 	if promptIndex < 1 {
@@ -1429,14 +1435,12 @@ func commitClaudeContinuityInternal(opts ClaudeContinuityCommitOptions) {
 
 	if opts.MatchHistoryLineage && trimmedReqHash != "" {
 		claudeDiagnosticsState.nextAccess++
-		respContentHash := strings.TrimSpace(opts.ResponseContentHash)
-		respOpenAIHash := strings.TrimSpace(opts.ResponseOpenAIHash)
-		respResponsesHash := strings.TrimSpace(opts.ResponseResponsesHash)
-		respDetailHash := strings.TrimSpace(opts.ResponseDetailHash)
-		respResponsesDetailHash := strings.TrimSpace(opts.ResponseResponsesDetailHash)
+		respContentHash := strings.Clone(strings.TrimSpace(opts.ResponseContentHash))
+		respOpenAIHash := strings.Clone(strings.TrimSpace(opts.ResponseOpenAIHash))
+		respResponsesHash := strings.Clone(strings.TrimSpace(opts.ResponseResponsesHash))
+		respDetailHash := strings.Clone(strings.TrimSpace(opts.ResponseDetailHash))
+		respResponsesDetailHash := strings.Clone(strings.TrimSpace(opts.ResponseResponsesDetailHash))
 		respDropsDetail := opts.ResponseDropsDetail && respDetailHash != ""
-		sentPrevMsgID := strings.TrimSpace(opts.SentPreviousMessageID)
-		sentPrevReqID := strings.TrimSpace(opts.SentPreviousRequestID)
 		sentPrevGroupID := opts.SentPreviousGroupID
 		if sentPrevMsgID == "" && sentPrevReqID == "" {
 			sentPrevGroupID = 0
@@ -1650,8 +1654,8 @@ func commitClaudeContinuityInternal(opts ClaudeContinuityCommitOptions) {
 			}
 			if !opts.IsReplay {
 				entry.lastRequestHash = trimmedReqHash
-				entry.lastTurnPrevMessageID = strings.TrimSpace(opts.SentPreviousMessageID)
-				entry.lastTurnPrevRequestID = strings.TrimSpace(opts.SentPreviousRequestID)
+				entry.lastTurnPrevMessageID = sentPrevMsgID
+				entry.lastTurnPrevRequestID = sentPrevReqID
 			}
 			entry.committedSequence = opts.Sequence
 		}
@@ -1685,8 +1689,8 @@ func commitClaudeContinuityInternal(opts ClaudeContinuityCommitOptions) {
 	}
 	if !opts.IsReplay {
 		entry.lastRequestHash = trimmedReqHash
-		entry.lastTurnPrevMessageID = strings.TrimSpace(opts.SentPreviousMessageID)
-		entry.lastTurnPrevRequestID = strings.TrimSpace(opts.SentPreviousRequestID)
+		entry.lastTurnPrevMessageID = sentPrevMsgID
+		entry.lastTurnPrevRequestID = sentPrevReqID
 	}
 	recordClaudeRecentMessageLocked(key, &entry, messageID, validRequestID, opts.CommitMessageID)
 	entry.committedSequence = opts.Sequence

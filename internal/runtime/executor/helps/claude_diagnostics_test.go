@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
@@ -3135,5 +3137,158 @@ func TestClaudeContinuityFormatHashesAndDetailMatching(t *testing.T) {
 		if len(cc.SynthesizedWebSearchIDs) != 0 {
 			t.Fatalf("baseline synthesized web_search leaked into working continuity context: %+v", cc.SynthesizedWebSearchIDs)
 		}
+	})
+}
+
+func testStringSharesBackingBytes(s string, buf []byte) bool {
+	if len(s) == 0 || len(buf) == 0 {
+		return false
+	}
+	strPtr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	bufStart := uintptr(unsafe.Pointer(unsafe.SliceData(buf)))
+	bufEnd := bufStart + uintptr(len(buf))
+	runtime.KeepAlive(buf)
+	runtime.KeepAlive(s)
+	return strPtr >= bufStart && strPtr < bufEnd
+}
+
+func TestCommitClaudeContinuityDetachesBackingBuffers(t *testing.T) {
+	resetClaudeDiagnosticsForTest()
+	defer resetClaudeDiagnosticsForTest()
+
+	padding := strings.Repeat("x", 1<<20)
+	promptUUID := "11111111-2222-4333-8444-555555555555"
+	buf := []byte(`{"pad":"` + padding + `","msg":"msg_019478curr","req":"req_019478curr","prev_msg":"msg_019478prev","prev_req":"req_019478prev","prompt":"` + promptUUID + `","req_hash":"hash_9478_req","resp_content":"hash_resp_content","resp_openai":"hash_resp_openai","resp_responses":"hash_resp_responses","resp_detail":"hash_resp_detail","resp_responses_detail":"hash_resp_responses_detail"}`)
+
+	msgID := ojson.GetBytesNoCopy(buf, "msg").String()
+	reqID := ojson.GetBytesNoCopy(buf, "req").String()
+	prevMsgID := ojson.GetBytesNoCopy(buf, "prev_msg").String()
+	prevReqID := ojson.GetBytesNoCopy(buf, "prev_req").String()
+	promptID := ojson.GetBytesNoCopy(buf, "prompt").String()
+	reqHash := ojson.GetBytesNoCopy(buf, "req_hash").String()
+	respContentHash := ojson.GetBytesNoCopy(buf, "resp_content").String()
+	respOpenAIHash := ojson.GetBytesNoCopy(buf, "resp_openai").String()
+	respResponsesHash := ojson.GetBytesNoCopy(buf, "resp_responses").String()
+	respDetailHash := ojson.GetBytesNoCopy(buf, "resp_detail").String()
+	respResponsesDetailHash := ojson.GetBytesNoCopy(buf, "resp_responses_detail").String()
+
+	if !testStringSharesBackingBytes(prevMsgID, buf) {
+		t.Fatal("test setup: expected ojson.GetBytesNoCopy string to alias buf")
+	}
+
+	assertDetached := func(t *testing.T, label, got, want string) {
+		t.Helper()
+		if got != want {
+			t.Fatalf("%s = %q, want %q", label, got, want)
+		}
+		if testStringSharesBackingBytes(got, buf) {
+			t.Fatalf("%s aliases the %d-byte source buffer", label, len(buf))
+		}
+	}
+
+	t.Run("history_lineage", func(t *testing.T) {
+		res := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity:  "cred-9478-lineage",
+			SessionID:           "sess-9478-lineage",
+			IsNewPromptTurn:     true,
+			RequestHash:         reqHash,
+			MatchHistoryLineage: true,
+		})
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key:                         res.Key,
+			Sequence:                    res.Sequence,
+			MessageID:                   msgID,
+			RequestID:                   reqID,
+			PromptID:                    promptID,
+			PromptIndex:                 1,
+			TurnIndex:                   1,
+			CommitCounters:              true,
+			CommitMessageID:             true,
+			RequestHash:                 reqHash,
+			ResponseContentHash:         respContentHash,
+			ResponseOpenAIHash:          respOpenAIHash,
+			ResponseResponsesHash:       respResponsesHash,
+			ResponseDetailHash:          respDetailHash,
+			ResponseResponsesDetailHash: respResponsesDetailHash,
+			MatchHistoryLineage:         true,
+			SentPreviousMessageID:       prevMsgID,
+			SentPreviousRequestID:       prevReqID,
+		})
+
+		claudeDiagnosticsState.Lock()
+		entry := claudeDiagnosticsState.entries[res.Key]
+		claudeDiagnosticsState.Unlock()
+
+		if len(entry.historyNodes) != 1 || len(entry.historyNodes[0].responses) != 1 {
+			t.Fatalf("unexpected history nodes: %+v", entry.historyNodes)
+		}
+		node := entry.historyNodes[0]
+		resp := node.responses[0]
+		assertDetached(t, "node.requestHash", node.requestHash, "hash_9478_req")
+		assertDetached(t, "node.promptID", node.promptID, promptUUID)
+		assertDetached(t, "node.sentPrevMessageID", node.sentPrevMessageID, "msg_019478prev")
+		assertDetached(t, "node.sentPrevRequestID", node.sentPrevRequestID, "req_019478prev")
+		assertDetached(t, "resp.messageID", resp.messageID, "msg_019478curr")
+		assertDetached(t, "resp.requestID", resp.requestID, "req_019478curr")
+		assertDetached(t, "resp.sentPrevMessageID", resp.sentPrevMessageID, "msg_019478prev")
+		assertDetached(t, "resp.sentPrevRequestID", resp.sentPrevRequestID, "req_019478prev")
+		assertDetached(t, "resp.promptID", resp.promptID, promptUUID)
+		assertDetached(t, "resp.responseContentHash", resp.responseContentHash, "hash_resp_content")
+		assertDetached(t, "resp.responseOpenAIHash", resp.responseOpenAIHash, "hash_resp_openai")
+		assertDetached(t, "resp.responseResponsesHash", resp.responseResponsesHash, "hash_resp_responses")
+		assertDetached(t, "resp.responseDetailHash", resp.responseDetailHash, "hash_resp_detail")
+		assertDetached(t, "resp.responseResponsesDetailHash", resp.responseResponsesDetailHash, "hash_resp_responses_detail")
+		assertDetached(t, "entry.previousMessageID", entry.previousMessageID, "msg_019478curr")
+		assertDetached(t, "entry.previousRequestID", entry.previousRequestID, "req_019478curr")
+		assertDetached(t, "entry.promptID", entry.promptID, promptUUID)
+		assertDetached(t, "entry.lastRequestHash", entry.lastRequestHash, "hash_9478_req")
+		assertDetached(t, "entry.lastTurnPrevMessageID", entry.lastTurnPrevMessageID, "msg_019478prev")
+		assertDetached(t, "entry.lastTurnPrevRequestID", entry.lastTurnPrevRequestID, "req_019478prev")
+		if len(entry.recentMsgs) != 1 {
+			t.Fatalf("unexpected recentMsgs: %+v", entry.recentMsgs)
+		}
+		assertDetached(t, "recentMsgs[0].messageID", entry.recentMsgs[0].messageID, "msg_019478curr")
+		assertDetached(t, "recentMsgs[0].requestID", entry.recentMsgs[0].requestID, "req_019478curr")
+	})
+
+	t.Run("explicit_session", func(t *testing.T) {
+		res := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity:  "cred-9478-session",
+			SessionID:           "sess-9478-session",
+			IsNewPromptTurn:     true,
+			RequestHash:         reqHash,
+			MatchHistoryLineage: false,
+		})
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key:                   res.Key,
+			Sequence:              res.Sequence,
+			MessageID:             msgID,
+			RequestID:             reqID,
+			PromptID:              promptID,
+			PromptIndex:           1,
+			TurnIndex:             1,
+			CommitCounters:        true,
+			CommitMessageID:       true,
+			RequestHash:           reqHash,
+			MatchHistoryLineage:   false,
+			SentPreviousMessageID: prevMsgID,
+			SentPreviousRequestID: prevReqID,
+		})
+
+		claudeDiagnosticsState.Lock()
+		entry := claudeDiagnosticsState.entries[res.Key]
+		claudeDiagnosticsState.Unlock()
+
+		assertDetached(t, "entry.previousMessageID", entry.previousMessageID, "msg_019478curr")
+		assertDetached(t, "entry.previousRequestID", entry.previousRequestID, "req_019478curr")
+		assertDetached(t, "entry.promptID", entry.promptID, promptUUID)
+		assertDetached(t, "entry.lastRequestHash", entry.lastRequestHash, "hash_9478_req")
+		assertDetached(t, "entry.lastTurnPrevMessageID", entry.lastTurnPrevMessageID, "msg_019478prev")
+		assertDetached(t, "entry.lastTurnPrevRequestID", entry.lastTurnPrevRequestID, "req_019478prev")
+		if len(entry.recentMsgs) != 1 {
+			t.Fatalf("unexpected recentMsgs: %+v", entry.recentMsgs)
+		}
+		assertDetached(t, "recentMsgs[0].messageID", entry.recentMsgs[0].messageID, "msg_019478curr")
+		assertDetached(t, "recentMsgs[0].requestID", entry.recentMsgs[0].requestID, "req_019478curr")
 	})
 }

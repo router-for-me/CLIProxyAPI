@@ -250,7 +250,7 @@ func syncClaudeSentPredecessorFromFinalDoc(state *claudeDiagnosticsRequestState,
 	origMsgID := state.sentPreviousMessageID
 	origReqID := state.sentPreviousRequestID
 	if prevMsg := doc.Get("diagnostics.previous_message_id"); prevMsg.Type == ojson.String {
-		state.sentPreviousMessageID = strings.TrimSpace(prevMsg.String())
+		state.sentPreviousMessageID = strings.Clone(strings.TrimSpace(prevMsg.String()))
 	} else {
 		state.sentPreviousMessageID = ""
 	}
