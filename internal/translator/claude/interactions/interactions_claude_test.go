@@ -367,3 +367,147 @@ func TestConvertInteractionsRequestToClaude_OfficialToolChoice(t *testing.T) {
 		})
 	}
 }
+
+func TestConvertInteractionsRequestToClaude_ThoughtStepTextBecomesThinkingBlock(t *testing.T) {
+	t.Run("content_text_roundtrip", func(t *testing.T) {
+		raw := []byte(`{"model":"claude-test","input":[{"type":"user_input","content":[{"type":"text","text":"Think."}]},{"type":"thought","content":[{"type":"text","text":"notes"}]},{"type":"model_output","content":[{"type":"text","text":"Alpha"}]},{"type":"user_input","content":[{"type":"text","text":"Next."}]}]}`)
+		out, err := ConvertInteractionsRequestToClaude("claude-test", raw, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToClaude error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.type").String(); got != "thinking" {
+			t.Fatalf("messages[1].content[0].type = %q, want thinking. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.thinking").String(); got != "notes" {
+			t.Fatalf("messages[1].content[0].thinking = %q, want notes. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.1.type").String(); got != "text" {
+			t.Fatalf("messages[1].content[1].type = %q, want text. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.1.text").String(); got != "Alpha" {
+			t.Fatalf("messages[1].content[1].text = %q, want Alpha. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("summary_text_roundtrip", func(t *testing.T) {
+		raw := []byte(`{"model":"claude-test","input":[{"type":"user_input","content":[{"type":"text","text":"Think."}]},{"type":"thought","summary":[{"type":"text","text":"summary notes"}]},{"type":"model_output","content":[{"type":"text","text":"Alpha"}]},{"type":"user_input","content":[{"type":"text","text":"Next."}]}]}`)
+		out, err := ConvertInteractionsRequestToClaude("claude-test", raw, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToClaude error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.type").String(); got != "thinking" {
+			t.Fatalf("messages[1].content[0].type = %q, want thinking. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.thinking").String(); got != "summary notes" {
+			t.Fatalf("messages[1].content[0].thinking = %q, want summary notes. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("user_role_thought_stays_text", func(t *testing.T) {
+		raw := []byte(`{"model":"claude-test","input":[{"type":"thought","role":"user","content":[{"type":"text","text":"hi"}]}]}`)
+		out, err := ConvertInteractionsRequestToClaude("claude-test", raw, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToClaude error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.0.content.0.type").String(); got != "text" {
+			t.Fatalf("messages[0].content[0].type = %q, want text. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("full_response_wrapper_derives_assistant_role_from_nested_steps", func(t *testing.T) {
+		raw := []byte(`{"model":"claude-test","input":[{"type":"user_input","content":[{"type":"text","text":"Think."}]},{"id":"msg_1","object":"interaction","status":"completed","steps":[{"type":"thought","content":[{"type":"text","text":"notes"}]},{"type":"model_output","content":[{"type":"text","text":"Alpha"}]}]},{"type":"user_input","content":[{"type":"text","text":"Next."}]}]}`)
+		out, err := ConvertInteractionsRequestToClaude("claude-test", raw, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToClaude error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.role").String(); got != "assistant" {
+			t.Fatalf("messages[1].role = %q, want assistant. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.type").String(); got != "thinking" {
+			t.Fatalf("messages[1].content[0].type = %q, want thinking. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.thinking").String(); got != "notes" {
+			t.Fatalf("messages[1].content[0].thinking = %q, want notes. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.1.type").String(); got != "text" {
+			t.Fatalf("messages[1].content[1].type = %q, want text. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.1.text").String(); got != "Alpha" {
+			t.Fatalf("messages[1].content[1].text = %q, want Alpha. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("explicit_user_wrapper_keeps_user_role", func(t *testing.T) {
+		raw := []byte(`{"model":"claude-test","input":[{"role":"user","steps":[{"type":"thought","content":[{"type":"text","text":"hi"}]}]}]}`)
+		out, err := ConvertInteractionsRequestToClaude("claude-test", raw, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToClaude error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.0.role").String(); got != "user" {
+			t.Fatalf("messages[0].role = %q, want user. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.0.content.0.type").String(); got != "text" {
+			t.Fatalf("messages[0].content[0].type = %q, want text. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("thought_empty_content_falls_back_to_summary", func(t *testing.T) {
+		raw := []byte(`{"model":"claude-test","input":[{"type":"user_input","content":[{"type":"text","text":"Think."}]},{"type":"thought","content":[],"summary":[{"type":"text","text":"fallback notes"}]},{"type":"model_output","content":[{"type":"text","text":"Done."}]},{"type":"user_input","content":[{"type":"text","text":"Next."}]}]}`)
+		out, err := ConvertInteractionsRequestToClaude("claude-test", raw, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToClaude error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.type").String(); got != "thinking" {
+			t.Fatalf("messages[1].content[0].type = %q, want thinking. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.thinking").String(); got != "fallback notes" {
+			t.Fatalf("messages[1].content[0].thinking = %q, want fallback notes. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("thought_empty_string_and_blank_text_content_fall_back_to_summary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  string
+			want string
+		}{
+			{
+				name: "empty_string",
+				raw:  `{"model":"claude-test","input":[{"type":"user_input","content":[{"type":"text","text":"Think."}]},{"type":"thought","content":"","summary":[{"type":"text","text":"summary from empty string"}]},{"type":"model_output","content":[{"type":"text","text":"Done."}]}]}`,
+				want: "summary from empty string",
+			},
+			{
+				name: "empty_text_part",
+				raw:  `{"model":"claude-test","input":[{"type":"user_input","content":[{"type":"text","text":"Think."}]},{"type":"thought","content":[{"type":"text","text":""}],"summary":[{"type":"text","text":"summary from empty part"}]},{"type":"model_output","content":[{"type":"text","text":"Done."}]}]}`,
+				want: "summary from empty part",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				out, err := ConvertInteractionsRequestToClaude("claude-test", []byte(tc.raw), false)
+				if err != nil {
+					t.Fatalf("ConvertInteractionsRequestToClaude error: %v", err)
+				}
+				if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.type").String(); got != "thinking" {
+					t.Fatalf("messages[1].content[0].type = %q, want thinking. Output: %s", got, string(out))
+				}
+				if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.thinking").String(); got != tc.want {
+					t.Fatalf("messages[1].content[0].thinking = %q, want %q. Output: %s", got, tc.want, string(out))
+				}
+			})
+		}
+	})
+
+	t.Run("thought_summary_custom_text_type_stays_thinking", func(t *testing.T) {
+		raw := []byte(`{"model":"claude-test","input":[{"type":"user_input","content":[{"type":"text","text":"Think."}]},{"type":"thought","summary":[{"type":"summary_text","text":"custom summary"}]},{"type":"model_output","content":[{"type":"text","text":"Done."}]}]}`)
+		out, err := ConvertInteractionsRequestToClaude("claude-test", raw, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToClaude error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.type").String(); got != "thinking" {
+			t.Fatalf("messages[1].content[0].type = %q, want thinking. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content.0.thinking").String(); got != "custom summary" {
+			t.Fatalf("messages[1].content[0].thinking = %q, want custom summary. Output: %s", got, string(out))
+		}
+	})
+}

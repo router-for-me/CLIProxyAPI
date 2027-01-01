@@ -303,6 +303,7 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	var pendingThinkingResponseID string
 	pendingThinkingBlockIndex := -1
 	var turnHasEmptyWebSearchResult bool
+	var assistantOrdinal int
 	// Anthropic accepts a role=system turn only after a user message and before
 	// an assistant message or the end of messages. Mid-session system items and
 	// inline additional_tools items are therefore queued until a user message is
@@ -358,13 +359,18 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			parts = combined
 		}
 		if pendingRole == "assistant" && (turnHasEmptyWebSearchResult || claudeBlocksHaveEmptyWebSearchResult(parts)) {
+			preStripParts := append([][]byte(nil), parts...)
 			var droppedCitations int
 			parts, droppedCitations = stripClaudeWebSearchCitationsFromParts(parts)
 			if droppedCitations > 0 {
+				recordPreStripAssistantContentFor(ctx, assistantOrdinal, common.JoinRawArray(preStripParts))
 				log.Debugf("responses->claude: dropped %d web_search_result_location citation(s) from assistant turn without search results", droppedCitations)
 			}
 		}
 		if len(parts) > 0 {
+			if pendingRole == "assistant" {
+				assistantOrdinal++
+			}
 			msgDoc := ojson.NewDoc([]byte(`{"role":"","content":[]}`))
 			_ = msgDoc.Set("role", pendingRole)
 			if len(parts) == 1 {
@@ -524,6 +530,8 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	}
 	unmappedItemTypes := map[string]int{}
 	webSearchHistory := scanResponsesWebSearchHistory(inputItems)
+	deferredMoveRecorder := deferredWebSearchMoveRecorderFor(ctx)
+	var pendingDeferredMoves map[int][]DeferredWebSearchMove
 
 	promotePendingInlineToolToTopLevel := func(toolName string) {
 		if !inlineAdditionalTools || toolName == "" || len(pendingSystemEntryIndices) == 0 {
@@ -735,7 +743,57 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		case "web_search_call":
 			// Rebuild the Claude server-side search pair so the replayed turn
 			// still shows the search and its hits.
-			if blocks := webSearchHistory.claudeBlocksWithContext(ctx, itemIndex, item); len(blocks) > 0 {
+			if webSearchHistory.skip[itemIndex] {
+				if deferredMoveRecorder != nil {
+					if targetIdx, okReloc := webSearchHistory.relocatedTo[itemIndex]; okReloc {
+						if useBlocks := convertResponsesWebSearchCallToClaudeBlocksWithOrdinal(ctx, item, webSearchHistory.pausedQuery[itemIndex], false, assistantOrdinal); len(useBlocks) > 0 {
+							if pendingDeferredMoves == nil {
+								pendingDeferredMoves = make(map[int][]DeferredWebSearchMove)
+							}
+							// Only record the earliest origin for a given (target, toolUseID).
+							toolUseID := ojson.GetBytesNoCopy(useBlocks[0], "id").String()
+							alreadyTracked := false
+							for _, existing := range pendingDeferredMoves[targetIdx] {
+								if existing.ToolUseID == toolUseID {
+									alreadyTracked = true
+									break
+								}
+							}
+							if !alreadyTracked {
+								blockOffset := 0
+								if pendingRole == "assistant" {
+									blockOffset = len(pendingParts)
+								}
+								pendingDeferredMoves[targetIdx] = append(pendingDeferredMoves[targetIdx], DeferredWebSearchMove{
+									SourceAssistantOrdinal: assistantOrdinal,
+									SourceBlockOffset:      blockOffset,
+									SourceOrder:            itemIndex,
+									ToolUseID:              toolUseID,
+									ServerToolUseRaw:       useBlocks[0],
+								})
+							}
+						}
+					}
+				}
+				break
+			}
+			if blocks := webSearchHistory.claudeBlocksWithOrdinal(ctx, itemIndex, item, assistantOrdinal); len(blocks) > 0 {
+				if webSearchHistory.queryConflict[itemIndex] {
+					recordWebSearchQueryConflictFor(ctx, assistantOrdinal)
+				}
+				if deferredMoveRecorder != nil {
+					if moves := pendingDeferredMoves[itemIndex]; len(moves) > 0 {
+						targetBlockOffset := 0
+						if pendingRole == "assistant" {
+							targetBlockOffset = len(pendingParts)
+						}
+						for _, mv := range moves {
+							mv.TargetAssistantOrdinal = assistantOrdinal
+							mv.TargetBlockOffset = targetBlockOffset
+							deferredMoveRecorder(mv)
+						}
+					}
+				}
 				if claudeBlocksHaveEmptyWebSearchResult(blocks) {
 					turnHasEmptyWebSearchResult = true
 				}
@@ -1389,9 +1447,30 @@ func claudeAssistantMessageEndsWithPausedServerTool(message ojson.Result) bool {
 	switch strings.ToLower(strings.TrimSpace(parts[len(parts)-1].Get("type").String())) {
 	case "server_tool_use", "web_search_tool_result":
 		return true
-	default:
-		return false
 	}
+	// Also preserve a trailing assistant message when an earlier server_tool_use
+	// remains unresolved (no matching web_search_tool_result in the same turn).
+	var resolved map[string]struct{}
+	for _, part := range parts {
+		if strings.EqualFold(strings.TrimSpace(part.Get("type").String()), "web_search_tool_result") {
+			if id := strings.TrimSpace(part.Get("tool_use_id").String()); id != "" {
+				if resolved == nil {
+					resolved = make(map[string]struct{})
+				}
+				resolved[id] = struct{}{}
+			}
+		}
+	}
+	for _, part := range parts {
+		if strings.EqualFold(strings.TrimSpace(part.Get("type").String()), "server_tool_use") {
+			if id := strings.TrimSpace(part.Get("id").String()); id != "" {
+				if _, ok := resolved[id]; !ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // stripTrailingClaudeThinkingBlocks removes trailing thinking and

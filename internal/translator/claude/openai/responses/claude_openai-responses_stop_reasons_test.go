@@ -499,3 +499,47 @@ func TestDeferredSearchContinuationEmitsSinglePair(t *testing.T) {
 		t.Fatalf("replayed server_tool_use query = %q, want deferred query: %s", got, blocks[1].Raw)
 	}
 }
+
+func TestStreamWebSearchPreservesInitialBlockStartQueryWithoutDeltas(t *testing.T) {
+	chunks := [][]byte{
+		[]byte(`data: {"type":"message_start","message":{"id":"msg_ws_init","usage":{"input_tokens":5,"output_tokens":0}}}`),
+		[]byte(`data: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_init","name":"web_search","input":{"query":"initial query"}}}`),
+		[]byte(`data: {"type":"content_block_stop","index":0}`),
+		[]byte(`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`),
+		[]byte(`data: {"type":"message_stop"}`),
+	}
+	_, response := streamTerminal(t, chunks)
+	if got := response.Get("output.0.action.query").String(); got != "initial query" {
+		t.Fatalf("output.0.action.query = %q, want initial query: %s", got, response.Raw)
+	}
+}
+
+func TestSkippedWebSearchBetweenFunctionCallOutputsDoesNotSplitUserTurn(t *testing.T) {
+	req := []byte(`{"model":"claude-opus-5-6","input":[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"Run two tools."}]},
+		{"type":"function_call","call_id":"call_1","name":"tool_a","arguments":"{}"},
+		{"type":"function_call","call_id":"call_2","name":"tool_b","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_1","output":"ok1"},
+		{"type":"web_search_call","id":"ws_srvtoolu_mid","status":"in_progress","action":{"type":"search","query":"mid"}},
+		{"type":"function_call_output","call_id":"call_2","output":"ok2"},
+		{"type":"web_search_call","id":"ws_srvtoolu_mid","status":"completed","action":{"type":"search","query":"mid"},"results":[{"type":"web_search_result","url":"https://example.com/m","title":"M","encrypted_content":"ENC_M"}]}
+	]}`)
+	out, errTranslate := ConvertOpenAIResponsesRequestToClaude("claude-opus-5-6", req, false)
+	if errTranslate != nil {
+		t.Fatal(errTranslate)
+	}
+	msgs := ojson.GetBytesNoCopy(out, "messages").Array()
+	if len(msgs) != 4 {
+		t.Fatalf("message count = %d, want 4 (user, assistant, single merged user tool_results, assistant web_search). Output: %s", len(msgs), string(out))
+	}
+	if msgs[2].Get("role").String() != "user" {
+		t.Fatalf("messages[2].role = %q, want user", msgs[2].Get("role").String())
+	}
+	results := msgs[2].Get("content").Array()
+	if len(results) != 2 || results[0].Get("type").String() != "tool_result" || results[1].Get("type").String() != "tool_result" {
+		t.Fatalf("messages[2].content = %s, want 2 paired tool_result blocks", msgs[2].Get("content").Raw)
+	}
+	if results[1].Get("is_error").Bool() {
+		t.Fatalf("second tool_result must not be replaced by synthetic interrupted error: %s", results[1].Raw)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -22,8 +23,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/gin-gonic/gin"
@@ -714,6 +717,82 @@ func claudeHeaderlessRootDigestFromParts(system, messages ojson.Result) string {
 // semantic content so headerless continuations only chain along verified
 // conversation lineage.
 func claudeContinuityHistoryHashesFromParts(threadPrevMsgID string, messages ojson.Result) (requestHash, parentRequestHash, parentAssistantHash string) {
+	requestHash, parentRequestHash, parentAssistantHash, _, _, _ = claudeContinuityHistoryHashesFromPartsForFormat(threadPrevMsgID, messages, "", nil)
+	return requestHash, parentRequestHash, parentAssistantHash
+}
+
+// isClaudePausedServerToolContinuation reports whether msg is a trailing
+// assistant message ending with a server_tool_use or web_search_tool_result
+// block, matching a pause_turn continuation echoed without a new user message.
+func isClaudePausedServerToolContinuation(msg ojson.Result) bool {
+	if msg.Get("role").String() != "assistant" {
+		return false
+	}
+	content := msg.Get("content")
+	if !content.IsArray() {
+		return false
+	}
+	blocks := content.Array()
+	if len(blocks) == 0 {
+		return false
+	}
+	if helps.IsClaudePauseTurnBoundaryBlockType(blocks[len(blocks)-1].Get("type").String()) {
+		return true
+	}
+	var resolved map[string]struct{}
+	for _, block := range blocks {
+		if strings.EqualFold(strings.TrimSpace(block.Get("type").String()), "web_search_tool_result") {
+			if id := strings.TrimSpace(block.Get("tool_use_id").String()); id != "" {
+				if resolved == nil {
+					resolved = make(map[string]struct{})
+				}
+				resolved[id] = struct{}{}
+			}
+		}
+	}
+	for _, block := range blocks {
+		if strings.EqualFold(strings.TrimSpace(block.Get("type").String()), "server_tool_use") {
+			if id := strings.TrimSpace(block.Get("id").String()); id != "" {
+				if _, ok := resolved[id]; !ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func claudeContinuityHistoryHashesFromPartsForFormat(threadPrevMsgID string, messages ojson.Result, clientFormat sdktranslator.Format, cc *helps.ClaudeContinuityContext) (requestHash, parentRequestHash, parentAssistantHash, parentAssistantDetailHash string, continuationCandidates, fallbackCandidates []helps.ClaudeContinuityParentCandidate) {
+	var synthesizedByOrdinal map[int]map[string]struct{}
+	var cacheBackfilledByOrdinal map[int]map[string]struct{}
+	var wsQueryConflictOrdinals map[int]struct{}
+	var preStripAssistantContents map[int][]byte
+	var droppedChatByOrdinal map[int]string
+	var droppedChatOrphanBySlot map[int]string
+	var deferredWebSearchMoves []responsesclaude.DeferredWebSearchMove
+	if cc != nil {
+		synthesizedByOrdinal = cc.SynthesizedWebSearchIDs
+		cacheBackfilledByOrdinal = cc.CacheBackfilledWebSearchIDs
+		wsQueryConflictOrdinals = cc.WebSearchQueryConflictOrdinals
+		preStripAssistantContents = cc.PreStripAssistantContents
+		deferredWebSearchMoves = cc.DeferredWebSearchMoves
+		if len(cc.ChatDroppedAssistantExtras) > 0 {
+			droppedChatByOrdinal = make(map[int]string, len(cc.ChatDroppedAssistantExtras))
+			for ord, extras := range cc.ChatDroppedAssistantExtras {
+				if digest := helps.HashClaudeOpenAIChatDroppedAssistantExtras(extras); digest != "" {
+					droppedChatByOrdinal[ord] = digest
+				}
+			}
+		}
+		if len(cc.ChatDroppedOrphanExtras) > 0 {
+			droppedChatOrphanBySlot = make(map[int]string, len(cc.ChatDroppedOrphanExtras))
+			for slot, extras := range cc.ChatDroppedOrphanExtras {
+				if digest := helps.HashClaudeOpenAIChatDroppedAssistantExtras(extras); digest != "" {
+					droppedChatOrphanBySlot[slot] = digest
+				}
+			}
+		}
+	}
 	h := sha256.New()
 	hasData := false
 	if threadPrevMsgID != "" {
@@ -723,34 +802,280 @@ func claudeContinuityHistoryHashesFromParts(threadPrevMsgID string, messages ojs
 	if messages.IsArray() {
 		msgs := messages.Array()
 		lastAssistantIdx := -1
-		if threadPrevMsgID == "" && len(msgs) >= 3 {
-			for i := len(msgs) - 2; i >= 1; i-- {
-				if msgs[i].Get("role").String() == "assistant" {
-					lastAssistantIdx = i
+		if threadPrevMsgID == "" && len(msgs) >= 2 {
+			if isClaudePausedServerToolContinuation(msgs[len(msgs)-1]) {
+				lastAssistantIdx = len(msgs) - 1
+			} else if len(msgs) >= 3 {
+				for i := len(msgs) - 2; i >= 1; i-- {
+					if msgs[i].Get("role").String() == "assistant" {
+						lastAssistantIdx = i
+						break
+					}
+				}
+			}
+		}
+		if lastAssistantIdx >= 0 && len(droppedChatOrphanBySlot) > 0 {
+			nonSystemBeforeLastAssistant := 0
+			for i := 0; i < lastAssistantIdx; i++ {
+				if r := msgs[i].Get("role").String(); r == "user" || r == "assistant" {
+					nonSystemBeforeLastAssistant++
+				}
+			}
+			for slot := range droppedChatOrphanBySlot {
+				if slot > nonSystemBeforeLastAssistant {
+					// A completely dropped assistant message (e.g. refusal-only)
+					// appeared after msgs[lastAssistantIdx], so msgs[lastAssistantIdx]
+					// is not the latest assistant turn and cannot supply a parent.
+					lastAssistantIdx = -1
 					break
 				}
 			}
 		}
+		assistantOrdinal := 0
+		nonSystemOrdinal := 0
+		if orphan0 := droppedChatOrphanBySlot[0]; orphan0 != "" {
+			helps.WriteClaudeContinuityHashField(h, "chat_dropped_orphan", orphan0)
+			hasData = true
+		}
 		for i, msg := range msgs {
 			role := msg.Get("role").String()
 			content := msg.Get("content")
-			if i == lastAssistantIdx {
+			var synthForMsg map[string]struct{}
+			var cacheBackfilledForMsg map[string]struct{}
+			hasWSQueryConflict := false
+			var preStripContent ojson.Result
+			var droppedChatExtraForMsg string
+			if role == "assistant" {
+				if len(synthesizedByOrdinal) > 0 {
+					synthForMsg = synthesizedByOrdinal[assistantOrdinal]
+				}
+				if len(cacheBackfilledByOrdinal) > 0 {
+					cacheBackfilledForMsg = cacheBackfilledByOrdinal[assistantOrdinal]
+				}
+				if len(wsQueryConflictOrdinals) > 0 {
+					_, hasWSQueryConflict = wsQueryConflictOrdinals[assistantOrdinal]
+				}
+				if len(preStripAssistantContents) > 0 {
+					if preStripRaw := preStripAssistantContents[assistantOrdinal]; len(preStripRaw) > 0 {
+						preStripContent = ojson.ParseBytes(preStripRaw)
+					}
+				}
+				if len(droppedChatByOrdinal) > 0 {
+					droppedChatExtraForMsg = droppedChatByOrdinal[assistantOrdinal]
+				}
+			}
+			if i == lastAssistantIdx && !hasWSQueryConflict {
 				parentRequestHash = hex.EncodeToString(h.Sum(nil))
-				parentAssistantHash = helps.ClaudeContinuityAssistantContentHash(content, nil)
+				parentAssistantHash, parentAssistantDetailHash = helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(content, nil, clientFormat, droppedChatExtraForMsg, synthForMsg)
+				if preStripContent.Exists() {
+					_, parentAssistantDetailHash = helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(preStripContent, nil, clientFormat, "", synthForMsg)
+				}
+				var fallbackSkipForMsg map[string]struct{}
+				if len(cacheBackfilledForMsg) > 0 && clientFormat == sdktranslator.FormatOpenAIResponse {
+					fallbackSkipForMsg = helps.MergeClaudeWebSearchIDSets(synthForMsg, cacheBackfilledForMsg)
+					capturedParentReqHash := parentRequestHash
+					capturedContent := content
+					capturedPreStrip := preStripContent
+					fallbackCandidates = append(fallbackCandidates, helps.ClaudeContinuityParentCandidate{
+						ParentRequestHash: capturedParentReqHash,
+						ComputeSuffix: func() (string, string) {
+							sh, sdh := helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(capturedContent, nil, clientFormat, droppedChatExtraForMsg, fallbackSkipForMsg)
+							if capturedPreStrip.Exists() {
+								_, sdh = helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(capturedPreStrip, nil, clientFormat, "", fallbackSkipForMsg)
+							}
+							return sh, sdh
+						},
+					})
+				}
+				if marshaler, okMarshal := h.(encoding.BinaryMarshaler); okMarshal {
+					if prefixState, errMarshal := marshaler.MarshalBinary(); errMarshal == nil {
+						continuationCandidates = helps.BuildClaudeContinuityContinuationCandidates(prefixState, content, preStripContent, clientFormat, synthForMsg, cacheBackfilledForMsg)
+					}
+				}
+				if len(deferredWebSearchMoves) > 0 {
+					// Same-message deferred search relocations (e.g. T1=[useA, useB] paused ->
+					// T2=[resA, resB, text]; T1=[useA, useB, resB] -> T2=[resA, text]; or
+					// T1=[useA] -> T2=[text, resA]).
+					var allSameMsgMoves []responsesclaude.DeferredWebSearchMove
+					maxSameSourceOffset := 0
+					relocatedQueries := make(map[string]string)
+					movesBySource := make(map[int][]responsesclaude.DeferredWebSearchMove)
+					for _, mv := range deferredWebSearchMoves {
+						if mv.TargetAssistantOrdinal != assistantOrdinal || mv.ToolUseID == "" {
+							continue
+						}
+						if mv.SourceAssistantOrdinal == assistantOrdinal && mv.TargetBlockOffset >= mv.SourceBlockOffset {
+							allSameMsgMoves = append(allSameMsgMoves, mv)
+							if mv.SourceBlockOffset > maxSameSourceOffset {
+								maxSameSourceOffset = mv.SourceBlockOffset
+							}
+						} else if mv.SourceAssistantOrdinal >= 0 && mv.SourceAssistantOrdinal < assistantOrdinal {
+							relocatedQueries[mv.ToolUseID] = strings.TrimSpace(ojson.GetBytesNoCopy(mv.ServerToolUseRaw, "input.query").String())
+							movesBySource[mv.SourceAssistantOrdinal] = append(movesBySource[mv.SourceAssistantOrdinal], mv)
+						}
+					}
+					if len(allSameMsgMoves) > 0 && content.IsArray() {
+						// Keep only moves belonging to the latest pause wave (targets at or
+						// after maxSameSourceOffset); earlier waves already completed in prefix.
+						var sameMsgMoves []responsesclaude.DeferredWebSearchMove
+						sameMsgQueries := make(map[string]string)
+						minTargetOffset := -1
+						maxSourceOffset := 0
+						for _, mv := range allSameMsgMoves {
+							if mv.TargetBlockOffset < maxSameSourceOffset {
+								continue
+							}
+							sameMsgMoves = append(sameMsgMoves, mv)
+							sameMsgQueries[mv.ToolUseID] = strings.TrimSpace(ojson.GetBytesNoCopy(mv.ServerToolUseRaw, "input.query").String())
+							if minTargetOffset < 0 || mv.TargetBlockOffset < minTargetOffset {
+								minTargetOffset = mv.TargetBlockOffset
+							}
+							if mv.SourceBlockOffset > maxSourceOffset {
+								maxSourceOffset = mv.SourceBlockOffset
+							}
+						}
+						blocks := content.Array()
+						if (len(sameMsgMoves) > 1 || minTargetOffset > maxSourceOffset) && minTargetOffset >= 0 && minTargetOffset < len(blocks) && maxSourceOffset <= minTargetOffset {
+							if _, okQueries := helps.StripClaudeRelocatedServerToolUse(helps.SliceClaudeJSONArray(blocks, minTargetOffset, len(blocks)), sameMsgQueries); okQueries {
+								prefixBlocks := blocks
+								var psBlocks []ojson.Result
+								if preStripContent.IsArray() {
+									if ps := preStripContent.Array(); len(ps) == len(blocks) {
+										prefixBlocks = ps
+										psBlocks = ps
+									}
+								}
+								splicedItems := helps.SpliceClaudeDeferredWebSearchBlocks(helps.SliceClaudeJSONArray(prefixBlocks, 0, minTargetOffset), sameMsgMoves).Array()
+								if marshaler, okMarshal := h.(encoding.BinaryMarshaler); okMarshal {
+									if baseState, errMarshal := marshaler.MarshalBinary(); errMarshal == nil {
+										continuationCandidates = append(continuationCandidates, helps.BuildClaudeSameMessageDeferredCandidates(
+											baseState, blocks, psBlocks, splicedItems, len(sameMsgMoves), sameMsgQueries, maxSourceOffset, minTargetOffset, clientFormat, synthForMsg, cacheBackfilledForMsg,
+										)...)
+									}
+								}
+							}
+						}
+					}
+					strippedContent, queriesMatch := helps.StripClaudeRelocatedServerToolUse(content, relocatedQueries)
+					if len(relocatedQueries) > 0 && queriesMatch {
+						// Reconstruct the pre-relocation prefix hash (reinserting each moved
+						// server_tool_use into its earlier assistant message) and strip the
+						// relocated server_tool_use from the continuation assistant message
+						// so deferred searches across tool_result turns still link to T2.
+						rh := sha256.New()
+						if threadPrevMsgID != "" {
+							helps.WriteClaudeContinuityHashField(rh, "thread_prev", threadPrevMsgID)
+						}
+						if orphan0 := droppedChatOrphanBySlot[0]; orphan0 != "" {
+							helps.WriteClaudeContinuityHashField(rh, "chat_dropped_orphan", orphan0)
+						}
+						rAssistOrd := 0
+						rNonSysOrd := 0
+						for k := 0; k < i; k++ {
+							rRole := msgs[k].Get("role").String()
+							rContent := msgs[k].Get("content")
+							helps.WriteClaudeContinuityHashField(rh, "role", rRole)
+							if rRole == "assistant" {
+								rHistContent := rContent
+								if len(preStripAssistantContents) > 0 {
+									if psRaw := preStripAssistantContents[rAssistOrd]; len(psRaw) > 0 {
+										rHistContent = ojson.ParseBytes(psRaw)
+									}
+								}
+								if srcMoves := movesBySource[rAssistOrd]; len(srcMoves) > 0 {
+									rHistContent = helps.SpliceClaudeDeferredWebSearchBlocks(rHistContent, srcMoves)
+								}
+								var rSynth map[string]struct{}
+								if len(synthesizedByOrdinal) > 0 {
+									rSynth = synthesizedByOrdinal[rAssistOrd]
+								}
+								var rCacheBackfilled map[string]struct{}
+								if len(cacheBackfilledByOrdinal) > 0 {
+									rCacheBackfilled = cacheBackfilledByOrdinal[rAssistOrd]
+								}
+								helps.HashClaudeAssistantHistoryContentSemanticWithWebSearch(rh, rHistContent, rSynth, rCacheBackfilled)
+								if rExtra := droppedChatByOrdinal[rAssistOrd]; rExtra != "" {
+									helps.WriteClaudeContinuityHashField(rh, "chat_dropped_extra", rExtra)
+								}
+								if _, okConf := wsQueryConflictOrdinals[rAssistOrd]; okConf {
+									helps.WriteClaudeContinuityHashField(rh, "ws_query_conflict", "1")
+								}
+								rAssistOrd++
+							} else {
+								helps.HashClaudeMessageContentSemantic(rh, rContent)
+							}
+							if rRole == "user" || rRole == "assistant" {
+								rNonSysOrd++
+								if rOrphan := droppedChatOrphanBySlot[rNonSysOrd]; rOrphan != "" {
+									helps.WriteClaudeContinuityHashField(rh, "chat_dropped_orphan", rOrphan)
+								}
+							}
+						}
+						var strippedPreStrip ojson.Result
+						if preStripContent.Exists() {
+							if ps, okPS := helps.StripClaudeRelocatedServerToolUse(preStripContent, relocatedQueries); okPS {
+								strippedPreStrip = ps
+							}
+						}
+						if rMarshaler, okRMarshal := rh.(encoding.BinaryMarshaler); okRMarshal {
+							if rPrefixState, errRMarshal := rMarshaler.MarshalBinary(); errRMarshal == nil {
+								continuationCandidates = append(continuationCandidates, helps.BuildClaudeContinuityContinuationCandidates(rPrefixState, strippedContent, strippedPreStrip, clientFormat, synthForMsg, cacheBackfilledForMsg)...)
+							}
+						}
+						restoredParentReqHash := hex.EncodeToString(rh.Sum(nil))
+						capturedSynth := synthForMsg
+						computeReloc := func(skip map[string]struct{}) (string, string) {
+							sh, sdh := helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(strippedContent, nil, clientFormat, "", skip)
+							if strippedPreStrip.Exists() {
+								_, sdh = helps.ClaudeContinuityAssistantContentHashesForFormatWithExtra(strippedPreStrip, nil, clientFormat, "", skip)
+							}
+							return sh, sdh
+						}
+						relocCand := helps.ClaudeContinuityParentCandidate{
+							ParentRequestHash: restoredParentReqHash,
+							ComputeSuffix: func() (string, string) {
+								return computeReloc(capturedSynth)
+							},
+						}
+						if len(fallbackSkipForMsg) > 0 {
+							relocCand.ComputeFallbackSuffix = func() (string, string) {
+								return computeReloc(fallbackSkipForMsg)
+							}
+						}
+						continuationCandidates = append(continuationCandidates, relocCand)
+					}
+				}
 			}
 			helps.WriteClaudeContinuityHashField(h, "role", role)
 			if role == "assistant" {
-				helps.HashClaudeAssistantHistoryContentSemantic(h, content)
+				historyContent := content
+				if preStripContent.Exists() {
+					historyContent = preStripContent
+				}
+				helps.HashClaudeAssistantHistoryContentSemanticWithWebSearch(h, historyContent, synthForMsg, cacheBackfilledForMsg)
+				if droppedChatExtraForMsg != "" {
+					helps.WriteClaudeContinuityHashField(h, "chat_dropped_extra", droppedChatExtraForMsg)
+				}
+				if hasWSQueryConflict {
+					helps.WriteClaudeContinuityHashField(h, "ws_query_conflict", "1")
+				}
+				assistantOrdinal++
 			} else {
 				helps.HashClaudeMessageContentSemantic(h, content)
+			}
+			if role == "user" || role == "assistant" {
+				nonSystemOrdinal++
+				if orphanDigest := droppedChatOrphanBySlot[nonSystemOrdinal]; orphanDigest != "" {
+					helps.WriteClaudeContinuityHashField(h, "chat_dropped_orphan", orphanDigest)
+				}
 			}
 			hasData = true
 		}
 	}
 	if !hasData {
-		return "", "", ""
+		return "", "", "", "", nil, nil
 	}
-	return hex.EncodeToString(h.Sum(nil)), parentRequestHash, parentAssistantHash
+	return hex.EncodeToString(h.Sum(nil)), parentRequestHash, parentAssistantHash, parentAssistantDetailHash, continuationCandidates, fallbackCandidates
 }
 
 func resolveClaudeContinuityTags(
@@ -797,25 +1122,35 @@ func resolveClaudeContinuityTags(
 		}
 	}
 	useHistoryLineage := !hasExecutionMetadata && !hasExplicitSession && threadPrevMsgID == ""
+	clientFormat := helps.ClaudeContinuityFormatFromContext(ctx)
+	existingCC := helps.ClaudeContinuityContextFromContext(ctx)
 	requestHash := ""
 	parentRequestHash := ""
 	parentAssistantHash := ""
+	parentAssistantDetailHash := ""
+	var continuationCandidates []helps.ClaudeContinuityParentCandidate
+	var fallbackCandidates []helps.ClaudeContinuityParentCandidate
 	if !hasExecutionMetadata {
-		requestHash, parentRequestHash, parentAssistantHash = claudeContinuityHistoryHashesFromParts(threadPrevMsgID, messages)
+		requestHash, parentRequestHash, parentAssistantHash, parentAssistantDetailHash, continuationCandidates, fallbackCandidates = claudeContinuityHistoryHashesFromPartsForFormat(threadPrevMsgID, messages, clientFormat, existingCC)
 	}
 
 	credIdentity := claudeDiagnosticsCredentialIdentity(auth)
 	isNewTurn := helps.IsClaudeNewPromptTurn(payload)
 	beginRes := helps.BeginClaudeContinuityForRequest(helps.ClaudeContinuityBeginOptions{
-		CredentialIdentity:  credIdentity,
-		SessionID:           continuitySessionID,
-		IsNewPromptTurn:     isNewTurn,
-		ExplicitPromptID:    existingPromptID,
-		RequestHash:         requestHash,
-		ParentRequestHash:   parentRequestHash,
-		ParentAssistantHash: parentAssistantHash,
-		MatchHistoryLineage: useHistoryLineage,
-		ThreadPrevMessageID: threadPrevMsgID,
+		CredentialIdentity:           credIdentity,
+		SessionID:                    continuitySessionID,
+		IsNewPromptTurn:              isNewTurn,
+		ExplicitPromptID:             existingPromptID,
+		RequestHash:                  requestHash,
+		ParentRequestHash:            parentRequestHash,
+		ParentAssistantHash:          parentAssistantHash,
+		ParentAssistantDetailHash:    parentAssistantDetailHash,
+		ParentContinuationCandidates: continuationCandidates,
+		ParentFallbackCandidates:     fallbackCandidates,
+		MatchAssistantDetail:         helps.ClaudeContinuityMatchesAssistantDetail(clientFormat),
+		MatchFormat:                  clientFormat,
+		MatchHistoryLineage:          useHistoryLineage,
+		ThreadPrevMessageID:          threadPrevMsgID,
 	})
 	continuityKey := beginRes.Key
 	seq := beginRes.Sequence
@@ -867,9 +1202,19 @@ func resolveClaudeContinuityTags(
 		PinnedDate:          pinnedDate,
 		Initialized:         true,
 	}
+	if existingCC != nil {
+		cCtx.SynthesizedWebSearchIDs = existingCC.SynthesizedWebSearchIDs
+		cCtx.CacheBackfilledWebSearchIDs = existingCC.CacheBackfilledWebSearchIDs
+		cCtx.WebSearchQueryConflictOrdinals = existingCC.WebSearchQueryConflictOrdinals
+		cCtx.PreStripAssistantContents = existingCC.PreStripAssistantContents
+		cCtx.ChatDroppedAssistantExtras = existingCC.ChatDroppedAssistantExtras
+		cCtx.ChatDroppedOrphanExtras = existingCC.ChatDroppedOrphanExtras
+		cCtx.DeferredWebSearchMoves = existingCC.DeferredWebSearchMoves
+	}
 	if hasContinuitySession || existingPrevReq != "" {
 		cCtx.PreviousMessageID = prevMsgID
 		cCtx.PreviousRequestID = storedPrevReq
+		cCtx.ParentGroupID = beginRes.ParentGroupID
 	} else {
 		cCtx.PreviousMessageID = ""
 		cCtx.PreviousRequestID = ""
@@ -932,25 +1277,35 @@ func resolveClaudeContinuityTagsDoc(
 		}
 	}
 	useHistoryLineage := !hasExecutionMetadata && !hasExplicitSession && threadPrevMsgID == ""
+	clientFormat := helps.ClaudeContinuityFormatFromContext(ctx)
+	existingCC := helps.ClaudeContinuityContextFromContext(ctx)
 	requestHash := ""
 	parentRequestHash := ""
 	parentAssistantHash := ""
+	parentAssistantDetailHash := ""
+	var continuationCandidates []helps.ClaudeContinuityParentCandidate
+	var fallbackCandidates []helps.ClaudeContinuityParentCandidate
 	if !hasExecutionMetadata {
-		requestHash, parentRequestHash, parentAssistantHash = claudeContinuityHistoryHashesFromParts(threadPrevMsgID, messages)
+		requestHash, parentRequestHash, parentAssistantHash, parentAssistantDetailHash, continuationCandidates, fallbackCandidates = claudeContinuityHistoryHashesFromPartsForFormat(threadPrevMsgID, messages, clientFormat, existingCC)
 	}
 
 	credIdentity := claudeDiagnosticsCredentialIdentity(auth)
 	isNewTurn := isClaudeNewPromptTurnDoc(doc)
 	beginRes := helps.BeginClaudeContinuityForRequest(helps.ClaudeContinuityBeginOptions{
-		CredentialIdentity:  credIdentity,
-		SessionID:           continuitySessionID,
-		IsNewPromptTurn:     isNewTurn,
-		ExplicitPromptID:    existingPromptID,
-		RequestHash:         requestHash,
-		ParentRequestHash:   parentRequestHash,
-		ParentAssistantHash: parentAssistantHash,
-		MatchHistoryLineage: useHistoryLineage,
-		ThreadPrevMessageID: threadPrevMsgID,
+		CredentialIdentity:           credIdentity,
+		SessionID:                    continuitySessionID,
+		IsNewPromptTurn:              isNewTurn,
+		ExplicitPromptID:             existingPromptID,
+		RequestHash:                  requestHash,
+		ParentRequestHash:            parentRequestHash,
+		ParentAssistantHash:          parentAssistantHash,
+		ParentAssistantDetailHash:    parentAssistantDetailHash,
+		ParentContinuationCandidates: continuationCandidates,
+		ParentFallbackCandidates:     fallbackCandidates,
+		MatchAssistantDetail:         helps.ClaudeContinuityMatchesAssistantDetail(clientFormat),
+		MatchFormat:                  clientFormat,
+		MatchHistoryLineage:          useHistoryLineage,
+		ThreadPrevMessageID:          threadPrevMsgID,
 	})
 	continuityKey := beginRes.Key
 	seq := beginRes.Sequence
@@ -999,9 +1354,19 @@ func resolveClaudeContinuityTagsDoc(
 		PinnedDate:          pinnedDate,
 		Initialized:         true,
 	}
+	if existingCC != nil {
+		cCtx.SynthesizedWebSearchIDs = existingCC.SynthesizedWebSearchIDs
+		cCtx.CacheBackfilledWebSearchIDs = existingCC.CacheBackfilledWebSearchIDs
+		cCtx.WebSearchQueryConflictOrdinals = existingCC.WebSearchQueryConflictOrdinals
+		cCtx.PreStripAssistantContents = existingCC.PreStripAssistantContents
+		cCtx.ChatDroppedAssistantExtras = existingCC.ChatDroppedAssistantExtras
+		cCtx.ChatDroppedOrphanExtras = existingCC.ChatDroppedOrphanExtras
+		cCtx.DeferredWebSearchMoves = existingCC.DeferredWebSearchMoves
+	}
 	if hasContinuitySession || existingPrevReq != "" {
 		cCtx.PreviousMessageID = prevMsgID
 		cCtx.PreviousRequestID = storedPrevReq
+		cCtx.ParentGroupID = beginRes.ParentGroupID
 	} else {
 		cCtx.PreviousMessageID = ""
 		cCtx.PreviousRequestID = ""

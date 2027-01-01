@@ -41,6 +41,9 @@ type ClaudeMessageAccumulator struct {
 	toolUseParts       [][]byte
 	pendingSystemTurns [][][]byte
 	leftoverSystem     [][]byte
+	nonSystemCount     int
+	assistantCount     int
+	openTextBytes      int
 }
 
 // NewClaudeMessageAccumulator creates an accumulator sized for the expected messages.
@@ -69,9 +72,13 @@ func (a *ClaudeMessageAccumulator) Append(message []byte) {
 	}
 	a.role = strings.Clone(role)
 	for _, part := range parts {
-		if role == "assistant" && ojson.GetBytesNoCopy(part, "type").String() == "tool_use" {
+		partType := ojson.GetBytesNoCopy(part, "type").String()
+		if role == "assistant" && partType == "tool_use" {
 			a.toolUseParts = append(a.toolUseParts, part)
 			continue
+		}
+		if partType == "text" {
+			a.openTextBytes += len(ojson.GetBytesNoCopy(part, "text").String())
 		}
 		a.content = append(a.content, part)
 	}
@@ -94,6 +101,13 @@ func (a *ClaudeMessageAccumulator) Flush() {
 		_ = messageDoc.Set("role", a.role)
 		_ = messageDoc.SetRawBytes("content", JoinRawArray(parts))
 		a.messages = append(a.messages, messageDoc.Bytes())
+		switch a.role {
+		case "assistant":
+			a.assistantCount++
+			a.nonSystemCount++
+		case "user":
+			a.nonSystemCount++
+		}
 		if a.role == "user" && len(a.pendingSystemTurns) > 0 {
 			for _, turnBlocks := range a.pendingSystemTurns {
 				if len(turnBlocks) == 0 {
@@ -109,6 +123,17 @@ func (a *ClaudeMessageAccumulator) Flush() {
 	a.role = ""
 	a.content = nil
 	a.toolUseParts = nil
+	a.openTextBytes = 0
+}
+
+// EmittedRoleCounts returns in O(1) the number of flushed non-system ("user"
+// or "assistant") messages and flushed "assistant" messages, along with whether
+// an assistant or user turn is currently open, how many content parts and text
+// bytes have been accumulated in the open turn.
+func (a *ClaudeMessageAccumulator) EmittedRoleCounts() (nonSystemCount, assistantCount, openPartCount, openTextBytes int, assistantOpen, userOpen bool) {
+	openPartCount = len(a.content) + len(a.toolUseParts)
+	hasOpenParts := openPartCount > 0
+	return a.nonSystemCount, a.assistantCount, openPartCount, a.openTextBytes, a.role == "assistant" && hasOpenParts, a.role == "user" && hasOpenParts
 }
 
 // Messages flushes the final turn and returns all accumulated messages.

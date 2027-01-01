@@ -82,16 +82,21 @@ type claudeToResponsesState struct {
 }
 
 type claudeResponsesWebSearchItem struct {
-	ToolUseID   string
-	OutputIndex int
-	InputBuf    strings.Builder
-	Results     []byte
-	Emitted     bool
-	Status      string
+	ToolUseID    string
+	OutputIndex  int
+	InitialInput string
+	InputBuf     strings.Builder
+	Results      []byte
+	Emitted      bool
+	Status       string
 }
 
 func (item *claudeResponsesWebSearchItem) render() []byte {
-	return buildResponsesWebSearchCallItemWithStatus(item.ToolUseID, claudeWebSearchQuery(item.InputBuf.String()), item.Status, item.Results)
+	inputRaw := item.InputBuf.String()
+	if strings.TrimSpace(inputRaw) == "" {
+		inputRaw = item.InitialInput
+	}
+	return buildResponsesWebSearchCallItemWithStatus(item.ToolUseID, claudeWebSearchQuery(inputRaw), item.Status, item.Results)
 }
 
 type claudeResponsesMessageItem struct {
@@ -1199,6 +1204,9 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 				log.Debugf("claude->responses: unmapped server_tool_use %q at block %d", name, idx)
 			} else {
 				item := st.startWebSearch(idx, strings.Clone(cb.Get("id").String()))
+				if input := cb.Get("input"); input.IsObject() && claudeWebSearchQuery(input.Raw) != "" {
+					item.InitialInput = strings.Clone(input.Raw)
+				}
 				addedDoc := ojson.NewDocString(`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{"id":"","type":"web_search_call","status":"in_progress","action":{"type":"search","query":""}}}`)
 				_ = addedDoc.Set("sequence_number", nextSeq())
 				_ = addedDoc.Set("output_index", item.OutputIndex)
