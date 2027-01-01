@@ -137,7 +137,7 @@ func newIssue6631Harness(t *testing.T) *issue6631Harness {
 func (h *issue6631Harness) put(path, value string) {
 	h.t.Helper()
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPut, "/v0/management/"+path, strings.NewReader(`{"value":`+value+`}`))
+	request := httptest.NewRequest(http.MethodPut, "/v8/management/config/"+path, strings.NewReader(value))
 	request.Header.Set("Authorization", "Bearer "+issue6631ManagementKey)
 	request.Header.Set("Content-Type", "application/json")
 	h.handler.ServeHTTP(recorder, request)
@@ -201,14 +201,14 @@ func (h *issue6631Harness) waitForPublished(want issue6631Values) bool {
 func TestManagementSequentialWritesSurviveStaleReload_Issue6631(t *testing.T) {
 	h := newIssue6631Harness(t)
 
-	h.put("debug", "true")
+	h.put("observability/logs/debug", "true")
 	if read := h.awaitFirstReload(); read != (issue6631Values{Debug: true, RequestRetry: 3}) {
 		t.Fatalf("first reload read %+v, want the config saved by the first write", read)
 	}
-	h.put("request-retry", "5")
+	h.put("routing/retry/request-retry", "5")
 	// The reload that read config.yaml before the second save publishes now.
 	h.publishFirstReload()
-	h.put("max-retry-credentials", "7")
+	h.put("routing/retry/max-retry-credentials", "7")
 
 	want := issue6631Values{Debug: true, RequestRetry: 5, MaxRetryCredentials: 7}
 	published := h.waitForPublished(want)
@@ -222,9 +222,9 @@ func TestManagementSequentialWritesSurviveStaleReload_Issue6631(t *testing.T) {
 func TestManagementWriteDuringReloadReachesRuntime_Issue6631(t *testing.T) {
 	h := newIssue6631Harness(t)
 
-	h.put("debug", "true")
+	h.put("observability/logs/debug", "true")
 	h.awaitFirstReload()
-	h.put("request-retry", "5")
+	h.put("routing/retry/request-retry", "5")
 	h.publishFirstReload()
 
 	want := issue6631Values{Debug: true, RequestRetry: 5}

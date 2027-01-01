@@ -804,7 +804,7 @@ func TestManager_RefreshAuth_PreservesConcurrentProxyURLAndMetadata(t *testing.T
 	// Wait for refresh to start
 	<-executor.started
 
-	// Concurrently simulate a PATCH /v0/management/auth-files/fields or file watcher update:
+	// Concurrently simulate a PATCH /v8/management/credentials/fields or file watcher update:
 	// injecting proxy_url and custom metadata while refresh is in flight.
 	currentAuth, ok := manager.GetByID(auth.ID)
 	if !ok {

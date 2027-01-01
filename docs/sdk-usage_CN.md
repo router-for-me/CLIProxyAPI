@@ -72,9 +72,9 @@ svc, _ := cliproxy.NewBuilder().
 
 ## 管理 API（内嵌时）
 
-- 仅当 `config.yaml` 中设置了 `remote-management.secret-key` 时才会挂载管理端点。
-- 远程访问还需要 `remote-management.allow-remote: true`。
-- 具体端点见 MANAGEMENT_API_CN.md。内嵌服务器会在配置端口下暴露 `/v0/management`。
+- 在 `config.yaml` 中设置 `management.secret-key`，或在构建服务时提供管理密码。
+- 如需远程管理，请设置 `management.allow-remote: true` 并使用管理密钥。
+- 内嵌服务器在配置的端口上通过 `/v8/management` 提供 [V8 管理 API](management-api-v8.md)。
 
 ## 使用核心鉴权管理器
 

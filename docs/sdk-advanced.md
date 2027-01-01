@@ -132,7 +132,7 @@ The embedded server calls this automatically for built‑in providers; for custo
 
 ## Testing Tips
 
-- Enable request logging: Management API GET/PUT `/v0/management/request-log`
-- Toggle debug logs: Management API GET/PUT `/v0/management/debug`
+- Use GET or PUT on `/v8/management/config/observability/logs/request-log` to read or change request logging.
+- Use GET or PUT on `/v8/management/config/observability/logs/debug` to read or change debug logging. Both PUT requests take a JSON boolean.
 - Hot reload changes in `config.yaml` and `auths/` are picked up automatically by the watcher
 

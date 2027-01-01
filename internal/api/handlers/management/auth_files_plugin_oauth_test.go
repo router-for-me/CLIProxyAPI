@@ -316,10 +316,12 @@ func TestServePluginAuthURLPassesQueryParamsAsMetadata(t *testing.T) {
 		startLogin: func(ctx context.Context, req pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
 			callCount++
 			capturedReq = req
+			state := fmt.Sprintf("state-1234567890-%d", callCount)
+			t.Cleanup(func() { CancelOAuthSession(state) })
 			return pluginapi.AuthLoginStartResponse{
 				Provider:  req.Provider,
 				URL:       "https://login.example.com",
-				State:     fmt.Sprintf("state-1234567890-%d", callCount),
+				State:     state,
 				ExpiresAt: time.Now().Add(time.Hour),
 			}, nil
 		},
@@ -346,6 +348,9 @@ func TestServePluginAuthURLPassesQueryParamsAsMetadata(t *testing.T) {
 		t.Fatalf("ServePluginAuthURL status = %d, want %d body = %s", rec.Code, http.StatusOK, rec.Body.String())
 	}
 
+	if got := capturedReq.BaseURL; got != "http://127.0.0.1:8080/v8/management/oauth/callback" {
+		t.Fatalf("plugin callback = %q", got)
+	}
 	if capturedReq.Metadata == nil {
 		t.Fatal("capturedReq.Metadata is nil, want query parameters as metadata")
 	}

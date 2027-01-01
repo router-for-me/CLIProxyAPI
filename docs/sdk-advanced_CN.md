@@ -125,7 +125,7 @@ cliproxy.GlobalModelRegistry().RegisterClient(authID, "myprov", models)
 
 ## 测试建议
 
-- 启用请求日志：管理 API GET/PUT `/v0/management/request-log`
-- 切换调试日志：管理 API GET/PUT `/v0/management/debug`
+- 使用 GET 或 PUT `/v8/management/config/observability/logs/request-log` 读取或切换请求日志。
+- 使用 GET 或 PUT `/v8/management/config/observability/logs/debug` 读取或切换调试日志。两个 PUT 接口都直接接收 JSON 布尔值。
 - 热更新：`config.yaml` 与 `auths/` 变化会自动被侦测并应用
 

@@ -29,7 +29,7 @@ func newV8OnlyManagementServer(t *testing.T) *v8OnlyManagementServer {
 				"logs":  map[string]any{"debug": false},
 				"usage": map[string]any{"usage-statistics-enabled": false},
 			},
-			"routing":  map[string]any{"strategy": "round-robin"},
+			"routing":  map[string]any{"strategy": "round-robin", "force-model-prefix": true},
 			"requests": map[string]any{"proxy-url": ""},
 		},
 	}
@@ -38,15 +38,18 @@ func newV8OnlyManagementServer(t *testing.T) *v8OnlyManagementServer {
 		atomic.AddInt32(&srv.v0Requests, 1)
 		http.NotFound(w, r)
 	})
-	handle := func(pattern string, fn http.HandlerFunc) {
-		mux.HandleFunc(pattern, fn)
-	}
-	handle("/v8/management/config", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v8/management/config", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method", http.StatusMethodNotAllowed)
 			return
 		}
 		writeJSON(t, w, srv.config)
+	})
+	mux.HandleFunc("PUT /v8/management/config/routing/force-model-prefix", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != "false" {
+			t.Errorf("force-model-prefix body = %q, err = %v, want JSON false", body, err)
+		}
 	})
 	mux.HandleFunc("/v8/management/config/access/api-keys", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(t, w, []string{"client-key-1"})
@@ -111,9 +114,21 @@ func TestClient_V8OnlyServer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetConfig: %v", err)
 		}
-		if cfg["status"] == nil && cfg["observability"] == nil && cfg["debug"] == nil {
-			t.Fatalf("GetConfig returned empty/invalid config: %v", cfg)
+		tab := newConfigTabModel(client)
+		tab.fields = tab.parseConfig(cfg)
+		for i, field := range tab.fields {
+			if field.apiPath != "force-model-prefix" {
+				continue
+			}
+			if field.kind != "bool" || field.value != "true" {
+				t.Fatalf("unexpected force-model-prefix field: %+v", field)
+			}
+			if msg := tab.toggleBool(i)().(configUpdateMsg); msg.err != nil {
+				t.Fatalf("toggle force-model-prefix: %v", msg.err)
+			}
+			return
 		}
+		t.Fatal("missing force-model-prefix field")
 	})
 
 	t.Run("GetAPIKeys", func(t *testing.T) {
@@ -173,7 +188,7 @@ func TestClient_V8OnlyServer(t *testing.T) {
 	})
 
 	t.Run("StartOAuth", func(t *testing.T) {
-		data, err := client.getJSON("/v8/management/oauth/auth-url?provider=codex&is_webui=true")
+		data, err := client.StartOAuthFlow("codex")
 		if err != nil {
 			t.Fatalf("oauth auth-url: %v", err)
 		}
@@ -185,64 +200,53 @@ func TestClient_V8OnlyServer(t *testing.T) {
 	srv.assertNoV0(t)
 }
 
-// TestClient_V0Fallback verifies the client still works against a legacy server
-// that only exposes /v0/management (no v8 routes): each call must fall back.
-func TestClient_V0Fallback(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/v8/") {
-			http.NotFound(w, r)
-			return
-		}
-		switch {
-		case r.URL.Path == "/v0/management/config":
-			writeJSON(t, w, map[string]any{"debug": true, "port": 8317})
-		case r.URL.Path == "/v0/management/api-keys":
-			writeJSON(t, w, map[string]any{"api-keys": []string{"k1"}})
-		case r.URL.Path == "/v0/management/gemini-api-key":
-			writeJSON(t, w, map[string]any{"gemini-api-key": []any{map[string]any{"api-key": "G1"}}})
-		case r.URL.Path == "/v0/management/get-auth-status":
-			writeJSON(t, w, map[string]any{"status": "wait"})
-		case r.URL.Path == "/v0/management/logs":
-			writeJSON(t, w, map[string]any{"lines": []string{"x"}, "latest-timestamp": 3})
-		case r.URL.Path == "/v0/management/debug":
-			writeJSON(t, w, map[string]any{"debug": true})
-		case r.URL.Path == "/v0/management/auth-files":
-			writeJSON(t, w, map[string]any{"files": []any{map[string]any{"name": "a"}}})
-		default:
-			http.NotFound(w, r)
-		}
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	client := NewClientWithBaseURL(srv.URL, "secret")
-
-	if cfg, err := client.GetConfig(); err != nil || getBool(cfg, "debug") != true {
-		t.Fatalf("GetConfig fallback: cfg=%v err=%v", cfg, err)
-	}
-	if keys, err := client.GetAPIKeys(); err != nil || len(keys) != 1 {
-		t.Fatalf("GetAPIKeys fallback: keys=%v err=%v", keys, err)
-	}
-	if keys, err := client.GetGeminiKeys(); err != nil || len(keys) != 1 {
-		t.Fatalf("GetGeminiKeys fallback: keys=%v err=%v", keys, err)
-	}
-	if status, _, err := client.GetAuthStatus("s"); err != nil || status != "wait" {
-		t.Fatalf("GetAuthStatus fallback: status=%q err=%v", status, err)
-	}
-	if lines, latest, err := client.GetLogs(0, 5); err != nil || len(lines) == 0 || latest == 0 {
-		t.Fatalf("GetLogs fallback: lines=%v latest=%d err=%v", lines, latest, err)
-	}
-	if dbg, err := client.GetDebug(); err != nil || !dbg {
-		t.Fatalf("GetDebug fallback: dbg=%v err=%v", dbg, err)
-	}
-	if files, err := client.GetAuthFiles(); err != nil || len(files) != 1 {
-		t.Fatalf("GetAuthFiles fallback: files=%v err=%v", files, err)
+func TestClientDoesNotRetryUnavailableRoutesOnV0(t *testing.T) {
+	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasPrefix(r.URL.Path, "/v8/management/") {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					return
+				}
+				w.WriteHeader(code)
+			}))
+			defer srv.Close()
+			client := NewClientWithBaseURL(srv.URL, "secret")
+			if err := client.CheckManagementSupport(); !errors.Is(err, ErrManagementUnsupported) {
+				t.Fatalf("CheckManagementSupport() = %v, want unsupported", err)
+			}
+			for _, tc := range []struct {
+				name string
+				call func() error
+			}{
+				{"config", func() error { _, err := client.GetConfig(); return err }},
+				{"read YAML", func() error { _, err := client.GetConfigYAML(); return err }},
+				{"write YAML", func() error { return client.PutConfigYAML("server: {}") }},
+				{"debug", func() error { _, err := client.GetDebug(); return err }},
+				{"set field", func() error { return client.PutBoolField("debug", true) }},
+				{"delete field", func() error { return client.DeleteField("proxy-url") }},
+				{"client keys", func() error { _, err := client.GetAPIKeys(); return err }},
+				{"add key", func() error { return client.AddAPIKey("test") }},
+				{"provider keys", func() error { _, err := client.GetGeminiKeys(); return err }},
+				{"credentials", func() error { _, err := client.GetAuthFiles(); return err }},
+				{"delete credential", func() error { return client.DeleteAuthFile("test.json") }},
+				{"toggle credential", func() error { return client.ToggleAuthFile("test.json", true) }},
+				{"refresh credentials", client.RefreshAllAuthFiles},
+				{"logs", func() error { _, _, err := client.GetLogs(0, 5); return err }},
+				{"login", func() error { _, err := client.StartOAuthFlow("claude"); return err }},
+				{"callback", func() error { return client.SubmitOAuthCallback("claude", "https://example.com/", "s") }},
+				{"status", func() error { _, _, err := client.GetAuthStatus("s"); return err }},
+				{"cancel", func() error { return client.CancelAuthSession("s") }},
+			} {
+				if err := tc.call(); err == nil {
+					t.Errorf("%s: missing error for HTTP %d", tc.name, code)
+				}
+			}
+		})
 	}
 }
 
-// TestClient_V8OAuthStartPrefersSharedEndpoint ensures OAuth start goes to the
-// shared v8 route with the canonical provider parameter, not the legacy path.
-func TestClient_V8OAuthStartPrefersSharedEndpoint(t *testing.T) {
+func TestClient_V8OAuthStartUsesProviderID(t *testing.T) {
 	var gotPath, gotProvider string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
@@ -251,7 +255,7 @@ func TestClient_V8OAuthStartPrefersSharedEndpoint(t *testing.T) {
 	}))
 	defer srv.Close()
 	client := NewClientWithBaseURL(srv.URL, "secret")
-	data, err := client.StartOAuthFlow("anthropic-auth-url")
+	data, err := client.StartOAuthFlow("claude")
 	if err != nil {
 		t.Fatalf("StartOAuthFlow: %v", err)
 	}
@@ -277,12 +281,11 @@ func TestClient_V8MissingNodeWrites(t *testing.T) {
 		atomic.AddInt32(&v0Requests, 1)
 		http.NotFound(w, r)
 	})
-	// Root config exists (proves the v8 contract), child nodes may 404.
+	// The root config still supplies a version when a child node is missing.
 	mux.HandleFunc("/v8/management/config", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"root-etag"`)
 		writeJSON(t, w, map[string]any{"server": map[string]any{"port": 8317}})
 	})
-	_ = ifMatchSeen
 	mux.HandleFunc("/v8/management/config/access/api-keys", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -295,7 +298,6 @@ func TestClient_V8MissingNodeWrites(t *testing.T) {
 			http.Error(w, "method", http.StatusMethodNotAllowed)
 		}
 	})
-	_ = ifMatchSeen
 	mux.HandleFunc("/v8/management/config/api-keys/codex", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"not_found"}`, http.StatusNotFound)
 	})
@@ -319,6 +321,9 @@ func TestClient_V8MissingNodeWrites(t *testing.T) {
 		t.Fatalf("expected empty provider list, got %v", codex)
 	}
 
+	if err := client.DeleteField("api-keys/codex"); err != nil {
+		t.Fatalf("delete missing config node: %v", err)
+	}
 	if err := client.AddAPIKey("first-key"); err != nil {
 		t.Fatalf("AddAPIKey creating first key: %v", err)
 	}
@@ -433,34 +438,26 @@ func TestClient_V8Business404NotFallback(t *testing.T) {
 	}
 }
 
-// TestClient_ProbeFailureNotCached verifies a transient probe failure does not
-// poison the client into treating all v8 config reads as empty.
-func TestClient_ProbeFailureNotCached(t *testing.T) {
-	var configCalls int32
-	failFirst := true
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v8/management/config", func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&configCalls, 1)
-		if failFirst {
-			failFirst = false
+func TestClientConfigReadRecoversAfterTransientFailure(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v8/management/config/access/api-keys" {
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			return
+		}
+		if calls.Add(1) == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		writeJSON(t, w, map[string]any{"access": map[string]any{"api-keys": []string{"k"}}})
-	})
-	srv := httptest.NewServer(mux)
+		writeJSON(t, w, []string{"k"})
+	}))
 	defer srv.Close()
 	client := NewClientWithBaseURL(srv.URL, "secret")
-
-	// First probe fails transiently; must not be cached as definitive.
-	keys, err := client.GetAPIKeys()
-	if err == nil && len(keys) == 0 {
-		t.Fatalf("transient probe failure turned into an empty key list")
+	if _, err := client.GetAPIKeys(); err == nil {
+		t.Fatal("transient failure turned into an empty key list")
 	}
-	// A second call after recovery should now read real keys.
-	keys, err = client.GetAPIKeys()
-	if err != nil {
-		t.Fatalf("GetAPIKeys after recovery: %v", err)
+	if keys, err := client.GetAPIKeys(); err != nil || len(keys) != 1 || keys[0] != "k" {
+		t.Fatalf("GetAPIKeys after recovery: keys=%v err=%v", keys, err)
 	}
 }
 
@@ -559,35 +556,6 @@ func TestClient_V8MissingETagRefusesWrite(t *testing.T) {
 	}
 }
 
-// TestClient_ProbeIndeterminateBlocksFallback ensures a transient probe failure
-// prevents a v0 write rather than silently switching protocols.
-func TestClient_ProbeIndeterminateBlocksFallback(t *testing.T) {
-	var v0Calls int32
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v0/", func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&v0Calls, 1)
-		w.WriteHeader(http.StatusOK)
-	})
-	// Root config probe fails transiently (503): v8 support cannot be decided.
-	mux.HandleFunc("/v8/management/config", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	})
-	mux.HandleFunc("/v8/management/credentials", func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, `{"error":"x"}`, http.StatusNotFound)
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	client := NewClientWithBaseURL(srv.URL, "secret")
-
-	err := client.DeleteAuthFile("f.json")
-	if err == nil {
-		t.Fatalf("expected error when v8 support is indeterminate")
-	}
-	if atomic.LoadInt32(&v0Calls) != 0 {
-		t.Fatalf("write fell back to v0 with indeterminate v8 support")
-	}
-}
-
 // TestCheckManagementSupport exercises the pre-flight compatibility probe.
 func TestCheckManagementSupport(t *testing.T) {
 	t.Run("v8 present", func(t *testing.T) {
@@ -613,8 +581,8 @@ func TestCheckManagementSupport(t *testing.T) {
 			http.NotFound(w, r)
 		}))
 		defer srv.Close()
-		if err := NewClientWithBaseURL(srv.URL, "x").CheckManagementSupport(); err != nil {
-			t.Fatalf("v0-only server should be supported: %v", err)
+		if err := NewClientWithBaseURL(srv.URL, "x").CheckManagementSupport(); !errors.Is(err, ErrManagementUnsupported) {
+			t.Fatalf("v0-only server should be unsupported: %v", err)
 		}
 	})
 
@@ -738,7 +706,7 @@ func TestClient_V8EmptyKeysGroupYieldsNoEntry(t *testing.T) {
 }
 
 // TestRunWithBaseURLUnsupportedExitsNonZero drives RunWithBaseURL against a
-// server that exposes neither contract and asserts a non-nil error (non-zero
+// server without a v8 management API and asserts a non-nil error (non-zero
 // exit) is returned rather than silently rendering and exiting 0.
 func TestRunWithBaseURLUnsupportedExitsNonZero(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -754,8 +722,8 @@ func TestRunWithBaseURLUnsupportedExitsNonZero(t *testing.T) {
 }
 
 // TestApp_AuthThenUnsupportedExitsNonZero simulates the auth-then-404 flow: an
-// auth-gated probe admits the user, credentials fail at runtime with both
-// contracts absent, and the resulting fatal error must propagate through the
+// auth-gated probe admits the user, credentials fail at runtime without a
+// v8 management API, and the resulting fatal error must propagate through the
 // final model so Run returns non-zero.
 func TestApp_AuthThenUnsupportedExitsNonZero(t *testing.T) {
 	var authed int32
@@ -782,7 +750,7 @@ func TestApp_AuthThenUnsupportedExitsNonZero(t *testing.T) {
 		t.Fatalf("expected authConnectMsg, got %T", msg)
 	}
 	if acm.fatal == nil {
-		t.Fatalf("expected fatal error when both contracts are absent after auth")
+		t.Fatalf("expected fatal error when v8 is absent after auth")
 	}
 	// Feed through Update to confirm fatalErr + quit propagation.
 	next, _ := app.Update(acm)
@@ -813,7 +781,7 @@ func TestApp_AuthTransientProbeStaysRetryable(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected authConnectMsg, got %T", msg)
 	}
-	// v8 503 is transient, v0 404 is absent: not a definitive unsupported.
+	// A 503 is transient.
 	if acm.fatal != nil {
 		t.Fatalf("transient probe failure must not be fatal, got %v", acm.fatal)
 	}
@@ -825,7 +793,7 @@ func TestApp_AuthTransientProbeStaysRetryable(t *testing.T) {
 // TestRunWithBaseURLTransientProbeNotFatal asserts the startup pre-flight only
 // exits on a definitive unsupported server, not on a transient probe failure.
 func TestRunWithBaseURLTransientProbeNotFatal(t *testing.T) {
-	// v8 -> 503 (transient), v0 -> 404. Not definitively unsupported.
+	// A 503 should allow another attempt.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v8/management/config" {
 			w.WriteHeader(http.StatusServiceUnavailable)
