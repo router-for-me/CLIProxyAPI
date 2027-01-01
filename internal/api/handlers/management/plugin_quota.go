@@ -108,7 +108,6 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 				c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("failed to fetch quota: %v", errFetch)})
 				return
 			}
-			h.recordQuotaSnapshot(c, auth, quotaResp.Groups, quotaResp.ServerTimeOffsetMs)
 			c.JSON(http.StatusOK, quotaResp)
 			return
 		}
@@ -124,7 +123,6 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 						c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("quota probe failed: %v", errProbe)})
 						return
 					}
-					h.recordQuotaSnapshot(c, auth, quotaResp.Groups, quotaResp.ServerTimeOffsetMs)
 					c.JSON(http.StatusOK, quotaResp)
 					return
 				}
@@ -170,13 +168,8 @@ func normalizeQuotaResetTime(resetTime string, serverTimeOffsetMs int64) string 
 }
 
 func quotaFetchAuthStillCurrent(fetched, current *coreauth.Auth) bool {
-	if fetched == nil || current == nil || !strings.EqualFold(strings.TrimSpace(fetched.Provider), strings.TrimSpace(current.Provider)) {
-		return false
-	}
-	if fetched.CredentialVersion != 0 && current.CredentialVersion != 0 {
-		return fetched.CredentialVersion == current.CredentialVersion
-	}
-	return coreauth.QuotaSnapshotIdentityMatches(fetched, current)
+	// Account and endpoint edits do not advance CredentialVersion, so both are checked.
+	return coreauth.QuotaSnapshotIdentityUnchanged(fetched, current) && fetched.CredentialVersion == current.CredentialVersion
 }
 
 // ResetCredentialQuota resets quota or usage for a credential.

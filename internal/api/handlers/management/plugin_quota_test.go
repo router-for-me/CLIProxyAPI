@@ -341,6 +341,31 @@ func TestQuotaFetchAuthStillCurrentRejectsReplacement(t *testing.T) {
 	if quotaFetchAuthStillCurrent(claude, replacement) {
 		t.Fatal("quota result from another Claude organization must be rejected")
 	}
+
+	account := &coreauth.Auth{
+		Provider:          "workbuddy",
+		CredentialVersion: 2,
+		Metadata:          map[string]any{"account_id": "old", "base_url": "https://old.example"},
+		Attributes:        map[string]string{"base_url": "https://old.example"},
+	}
+	for name, change := range map[string]func(*coreauth.Auth){
+		"account":            func(a *coreauth.Auth) { a.Metadata["account_id"] = "new" },
+		"metadata base URL":  func(a *coreauth.Auth) { a.Metadata["base_url"] = "https://new.example" },
+		"attribute base URL": func(a *coreauth.Auth) { a.Attributes["base_url"] = "https://new.example" },
+	} {
+		changed := account.Clone()
+		change(changed)
+		if quotaFetchAuthStillCurrent(account, changed) {
+			t.Fatalf("quota result must be rejected after a same-version %s change", name)
+		}
+	}
+
+	anonymous := &coreauth.Auth{Provider: "workbuddy", CredentialVersion: 2}
+	reprioritized := anonymous.Clone()
+	reprioritized.Attributes = map[string]string{"priority": "10"}
+	if !quotaFetchAuthStillCurrent(anonymous, reprioritized) {
+		t.Fatal("credentials without a recorded account must keep accepting their own quota result")
+	}
 }
 
 func TestQuotaSnapshotIdentityMatchesConfigBackedUpdate(t *testing.T) {

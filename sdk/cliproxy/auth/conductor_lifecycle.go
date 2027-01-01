@@ -1097,26 +1097,32 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	return auth.Clone(), true, baseSuperseded, cooldownStateChanged, nil
 }
 
-// QuotaSnapshotIdentityMatches reports whether cached quota data can safely
-// move between two representations of the same credential identity.
-func QuotaSnapshotIdentityMatches(existing, updated *Auth) bool {
+// QuotaSnapshotIdentityUnchanged reports whether two representations of a
+// credential point at the same provider, endpoint and account. Fields absent
+// from both are considered unchanged.
+func QuotaSnapshotIdentityUnchanged(existing, updated *Auth) bool {
 	if existing == nil || updated == nil || !strings.EqualFold(existing.Provider, updated.Provider) {
 		return false
 	}
-	if authMetadataString(existing, "base_url") != authMetadataString(updated, "base_url") {
+	for _, key := range []string{"base_url", "account_id", "account_uuid", "organization_uuid"} {
+		if authMetadataString(existing, key) != authMetadataString(updated, key) {
+			return false
+		}
+	}
+	return existing.Attributes["base_url"] == updated.Attributes["base_url"]
+}
+
+// QuotaSnapshotIdentityMatches reports whether cached quota data can safely
+// move between two representations of the same credential identity.
+func QuotaSnapshotIdentityMatches(existing, updated *Auth) bool {
+	if !QuotaSnapshotIdentityUnchanged(existing, updated) {
 		return false
 	}
 	provider := strings.ToLower(strings.TrimSpace(existing.Provider))
 	if provider == "claude" || provider == "anthropic" {
-		existingAccount := authMetadataString(existing, "account_uuid")
-		updatedAccount := authMetadataString(updated, "account_uuid")
-		existingOrg := authMetadataString(existing, "organization_uuid")
-		updatedOrg := authMetadataString(updated, "organization_uuid")
-		return existingAccount != "" && existingAccount == updatedAccount && existingOrg != "" && existingOrg == updatedOrg
+		return authMetadataString(existing, "account_uuid") != "" && authMetadataString(existing, "organization_uuid") != ""
 	}
-	existingAccount := authMetadataString(existing, "account_id")
-	updatedAccount := authMetadataString(updated, "account_id")
-	return existingAccount != "" && existingAccount == updatedAccount
+	return authMetadataString(existing, "account_id") != ""
 }
 
 func quotaSnapshotIdentityMatches(existing, updated *Auth) bool {
