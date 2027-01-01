@@ -990,7 +990,9 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 				terminateReason = "read_error"
 				terminateErr = mappedErr
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "read", mappedErr)
-				reporter.PublishFailure(ctx, mappedErr)
+				if !streamUsage.PublishFailure(ctx, reporter, mappedErr) {
+					reporter.PublishFailure(ctx, mappedErr)
+				}
 				_ = send(cliproxyexecutor.StreamChunk{Err: mappedErr})
 				return
 			}
@@ -1019,10 +1021,15 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
 
 			if wsErr, ok := parseXAIWebsocketError(payload); ok {
+				if strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String()), "response.failed") {
+					streamUsage.ObserveResponsesStream(payload)
+				}
 				terminateReason = "upstream_error"
 				terminateErr = wsErr
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "upstream_error", wsErr)
-				reporter.PublishFailure(ctx, wsErr)
+				if !streamUsage.PublishFailure(ctx, reporter, wsErr) {
+					reporter.PublishFailure(ctx, wsErr)
+				}
 				if sess != nil {
 					e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "upstream_error", wsErr)
 				}
@@ -1031,7 +1038,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 			}
 
 			for _, payload := range xaiNormalizeReasoningSummaryDataEvents(payload) {
-				if rawEventType := ojson.GetBytesNoCopy(payload, "type").String(); rawEventType == "response.output_item.done" || rawEventType == "response.completed" || rawEventType == "response.incomplete" || rawEventType == "response.done" {
+				if rawEventType := ojson.GetBytesNoCopy(payload, "type").String(); rawEventType == "response.output_item.done" || rawEventType == "response.completed" || rawEventType == "response.incomplete" || rawEventType == "response.done" || rawEventType == "response.failed" {
 					streamUsage.ObserveResponsesStream(payload)
 				}
 				prepared.applyPatch.RememberDispatcherEvent(payload)
@@ -1059,9 +1066,23 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 					return
 				}
 				for _, payload := range events {
+					rawEventPayload := payload
 					eventType := ojson.GetBytesNoCopy(payload, "type").String()
 					patchTerminal := prepared.applyPatch.Active() && (eventType == "response.incomplete" || eventType == "response.failed")
-					isTerminalEvent := eventType == "response.completed" || eventType == "response.done" || eventType == "error" || patchTerminal
+					isTerminalEvent := eventType == "response.completed" || eventType == "response.done" || eventType == "response.failed" || eventType == "error" || patchTerminal
+					finishResponseFailed := func() {
+						failErr := xaiResponseFailedError(rawEventPayload)
+						terminateReason = "upstream_error"
+						terminateErr = failErr
+						helps.RecordAPIWebsocketError(ctx, e.cfg, "upstream_error", failErr)
+						if !streamUsage.PublishFailure(ctx, reporter, failErr) {
+							reporter.PublishFailure(ctx, failErr)
+						}
+						if sess != nil {
+							e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "upstream_error", failErr)
+						}
+						_ = send(cliproxyexecutor.StreamChunk{Err: failErr})
+					}
 					reporter.ObserveResponseModel(payload)
 					warmupCompletedPayload := []byte(nil)
 					switch eventType {
@@ -1115,6 +1136,10 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 							}
 							return
 						}
+						if eventType == "response.failed" {
+							finishResponseFailed()
+							return
+						}
 						if isTerminalEvent {
 							return
 						}
@@ -1153,6 +1178,10 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 							}
 						}
 						helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
+						return
+					}
+					if eventType == "response.failed" {
+						finishResponseFailed()
 						return
 					}
 					if eventType == "response.completed" || eventType == "response.done" || patchTerminal {
@@ -1361,6 +1390,23 @@ func xaiBareWebsocketErrorStatus(payload []byte) int {
 		return http.StatusBadRequest
 	}
 	return http.StatusInternalServerError
+}
+
+func xaiResponseFailedError(payload []byte) statusErr {
+	doc := xaiTerminalErrorDoc(payload, "response.error")
+	if doc == nil {
+		doc = xaiTerminalErrorDoc(payload, "error")
+	}
+	if doc == nil {
+		doc = ojson.NewDocString(`{"error":{"message":"upstream stream failed without error details"}}`)
+	}
+	status := xaiTerminalFailureStatus(payload, doc)
+	_ = doc.Set("type", "error")
+	_ = doc.Set("status", status)
+	if seq := ojson.GetBytesNoCopy(payload, "sequence_number"); seq.Exists() && seq.Type == ojson.Number {
+		_ = doc.Set("sequence_number", seq.Int())
+	}
+	return xaiStatusErr(status, doc.Bytes())
 }
 
 func (e *XAIWebsocketsExecutor) prepareResponsesWebsocketRequest(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*xaiPreparedRequest, error) {
