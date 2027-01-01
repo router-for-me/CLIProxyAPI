@@ -741,6 +741,14 @@ func claudeErrorText(err error) string {
 	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
 		return string(responseBody.ResponseBody())
 	}
+	// Claude clients parse the "(retry after ...)" suffix, so keep the cooldown text before it unchanged.
+	var cooldown interface {
+		error
+		ErrorWithoutWait() string
+	}
+	if errors.As(err, &cooldown) && err.Error() == cooldown.Error() {
+		return cooldown.ErrorWithoutWait()
+	}
 	return err.Error()
 }
 

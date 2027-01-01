@@ -737,6 +737,11 @@ func TestShouldAttemptAntigravityCreditsFallback_GatesNonQuotaErrors(t *testing.
 			want: true,
 		},
 		{
+			name: "allow_short_modelCooldownError_after_quota_exhausted",
+			err:  &modelCooldownError{model: "claude-sonnet-4-6", resetIn: 2 * time.Minute, cause: errors.New("quota exhausted")},
+			want: true,
+		},
+		{
 			name: "allow_plain_quota_exhausted_429",
 			err:  &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"},
 			want: true,

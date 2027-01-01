@@ -156,6 +156,16 @@ func (e *modelCooldownError) Unwrap() error {
 }
 
 func (e *modelCooldownError) Error() string {
+	return e.errorText(true)
+}
+
+// ErrorWithoutWait returns Error without the remaining wait and recovery hint,
+// for formats that state the wait themselves.
+func (e *modelCooldownError) ErrorWithoutWait() string {
+	return e.errorText(false)
+}
+
+func (e *modelCooldownError) errorText(includeWait bool) string {
 	modelName := e.model
 	if modelName == "" {
 		modelName = "requested model"
@@ -176,7 +186,6 @@ func (e *modelCooldownError) Error() string {
 	}
 	errorBody := map[string]any{
 		"code":          "model_cooldown",
-		"message":       message,
 		"model":         e.model,
 		"reset_time":    displayDuration.String(),
 		"reset_seconds": resetSeconds,
@@ -184,13 +193,24 @@ func (e *modelCooldownError) Error() string {
 	if e.provider != "" {
 		errorBody["provider"] = e.provider
 	}
+	var details []string
+	if includeWait && e.resetIn > 0 {
+		// Avoid "retry after" and "resets in": the Antigravity credits fallback parses them as upstream hints.
+		details = append(details, displayDuration.String()+" remaining")
+	}
 	if e.cause != nil {
 		if causeText := ExtractUpstreamErrorSummary(e.cause.Error()); causeText != "" {
 			errorBody["last_upstream_error"] = causeText
-			message += fmt.Sprintf(" (last error: %s)", causeText)
-			errorBody["message"] = message
+			details = append(details, "last error: "+causeText)
 		}
 	}
+	if len(details) > 0 {
+		message += " (" + strings.Join(details, "; ") + ")"
+	}
+	if includeWait && e.resetIn >= time.Hour {
+		message += ". If the upstream limit was lifted early, clear this cooldown under Auth Files in the Management Center."
+	}
+	errorBody["message"] = message
 	payload := map[string]any{"error": errorBody}
 	data, err := json.Marshal(payload)
 	if err != nil {
