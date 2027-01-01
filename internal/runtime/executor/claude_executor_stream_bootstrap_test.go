@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -119,6 +120,31 @@ func TestClaudeStreamBootstrapBufferingKeepsStreamsIdentical(t *testing.T) {
 					t.Fatalf("passthrough output = %q, want the upstream bytes", outputs[1])
 				}
 			})
+		}
+	}
+}
+
+// A short gzip body decodes in one read, so its checksum error arrives with message_stop.
+func TestClaudeStreamBootstrapBufferingKeepsDecodeErrorAtCompletion(t *testing.T) {
+	var body bytes.Buffer
+	writer := gzip.NewWriter(&body)
+	if _, err := writer.Write([]byte(claudeBootstrapTestStart + claudeBootstrapTestCompletion)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := body.Bytes()
+	corrupt[len(corrupt)-8] ^= 0xff // First byte of the CRC-32 trailer.
+	for _, format := range []sdktranslator.Format{sdktranslator.FormatClaude, sdktranslator.FormatOpenAI} {
+		for _, buffering := range []bool{false, true} {
+			result, err := executeClaudeBootstrapTestStream(t, buffering, format, string(corrupt))
+			if err != nil {
+				t.Fatalf("%s: ExecuteStream(buffering=%t) error = %v", format, buffering, err)
+			}
+			if _, errStream := drainClaudeBootstrapTestStream(result); !errors.Is(errStream, gzip.ErrChecksum) {
+				t.Errorf("%s: stream error with buffering=%t = %v, want %v", format, buffering, errStream, gzip.ErrChecksum)
+			}
 		}
 	}
 }

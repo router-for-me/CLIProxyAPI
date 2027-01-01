@@ -95,3 +95,25 @@ func TestReadClaudeStreamBootstrapReplaysReadError(t *testing.T) {
 		t.Fatalf("second Read error = %v, want the upstream error again", errAgain)
 	}
 }
+
+func TestReadClaudeStreamBootstrapKeepsErrorReadWithData(t *testing.T) {
+	errUpstream := errors.New("invalid checksum")
+	stream := bootstrapMessageStart + bootstrapTextDelta + bootstrapRest
+	body := iotest.DataErrReader(io.MultiReader(strings.NewReader(stream), iotest.ErrReader(errUpstream)))
+	bootstrap := ReadClaudeStreamBootstrap(body)
+	if want := bootstrapMessageStart + bootstrapTextDelta; string(bootstrap.Held) != want {
+		t.Fatalf("Held = %q, want %q", bootstrap.Held, want)
+	}
+	var replayed []byte
+	var errRead error
+	for buf := make([]byte, 64); errRead == nil; {
+		var n int
+		if n, errRead = bootstrap.Stream.Read(buf); n == 0 {
+			t.Fatalf("Read = 0, %v; want the error together with the last bytes", errRead)
+		}
+		replayed = append(replayed, buf[:n]...)
+	}
+	if string(replayed) != stream || !errors.Is(errRead, errUpstream) {
+		t.Fatalf("Stream = %q, %v; want the upstream bytes and error", replayed, errRead)
+	}
+}

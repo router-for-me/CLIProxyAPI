@@ -3,7 +3,6 @@ package helps
 import (
 	"bufio"
 	"bytes"
-	"errors"
 	"io"
 
 	"github.com/MoeForge/moego/ojson"
@@ -40,7 +39,8 @@ type ClaudeStreamBootstrap struct {
 // and web_search_tool_result block starts, ends the hold, since failing over after
 // those would repeat work.
 func ReadClaudeStreamBootstrap(body io.Reader) ClaudeStreamBootstrap {
-	reader := bufio.NewReaderSize(body, claudeBootstrapReaderSize)
+	source := &claudeBootstrapSource{body: body}
+	reader := bufio.NewReaderSize(source, claudeBootstrapReaderSize)
 	var held bytes.Buffer
 	var event bytes.Buffer
 	var errRead error
@@ -62,24 +62,51 @@ func ReadClaudeStreamBootstrap(body io.Reader) ClaudeStreamBootstrap {
 			break
 		}
 	}
-	heldBytes := held.Bytes()
-	// Replay what bufio read ahead, then the body itself, so the read buffer is not kept
-	// for the rest of the stream. A read error is replayed as the body would have
-	// returned it, every time it is asked.
-	rest := []io.Reader{bytes.NewReader(heldBytes)}
-	switch {
-	case errRead == nil || errors.Is(errRead, bufio.ErrBufferFull):
-		buffered, _ := reader.Peek(reader.Buffered())
-		rest = append(rest, bytes.NewReader(bytes.Clone(buffered)), body)
-	case !errors.Is(errRead, io.EOF):
-		rest = append(rest, claudeBootstrapErrReader{errRead})
+	// Replay what bufio read ahead too, then the body itself, so the read buffer is not
+	// kept for the rest of the stream.
+	heldLen := held.Len()
+	buffered, _ := reader.Peek(reader.Buffered())
+	held.Write(buffered)
+	replay := held.Bytes()
+	var stream io.Reader
+	if source.err != nil {
+		stream = &claudeBootstrapEndedReplay{data: replay, err: source.err}
+	} else {
+		stream = io.MultiReader(bytes.NewReader(replay), body)
 	}
-	return ClaudeStreamBootstrap{Stream: io.MultiReader(rest...), Held: heldBytes, RateLimit: rateLimit}
+	return ClaudeStreamBootstrap{Stream: stream, Held: replay[:heldLen:heldLen], RateLimit: rateLimit}
 }
 
-type claudeBootstrapErrReader struct{ err error }
+// claudeBootstrapSource remembers the error that ended body. bufio keeps an error that
+// came with data to itself until that data is consumed.
+type claudeBootstrapSource struct {
+	body io.Reader
+	err  error
+}
 
-func (r claudeBootstrapErrReader) Read([]byte) (int, error) { return 0, r.err }
+func (s *claudeBootstrapSource) Read(p []byte) (int, error) {
+	n, err := s.body.Read(p)
+	if err != nil {
+		s.err = err
+	}
+	return n, err
+}
+
+// claudeBootstrapEndedReplay replays a body that already ended. The error comes with the
+// last bytes, since the caller stops reading at message_stop and would miss a later one.
+type claudeBootstrapEndedReplay struct {
+	data []byte
+	err  error
+}
+
+func (r *claudeBootstrapEndedReplay) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) > 0 {
+		return n, nil
+	}
+	return n, r.err
+}
 
 // classifyClaudeBootstrapEvent reports whether one complete SSE event can be held,
 // or returns its payload when it is a rate_limit_error.
