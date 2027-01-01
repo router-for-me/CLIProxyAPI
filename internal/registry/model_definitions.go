@@ -602,7 +602,7 @@ func staticModelDefinitionsByChannel(channel string) []*ModelInfo {
 	case "devin":
 		return devinModelDefinitions()
 	case "meta", "muse":
-		return data.Meta
+		return withMetaVideo(data.Meta)
 	case "google-ultra":
 		return GetGoogleUltraModels()
 	default:
@@ -646,7 +646,22 @@ func LookupStaticModelInfoByChannel(modelID, channel string) *ModelInfo {
 
 // GetMetaModels returns the standard Meta Muse model definitions.
 func GetMetaModels() []*ModelInfo {
-	return cloneModelInfos(getModels().Meta)
+	return withMetaVideo(cloneModelInfos(getModels().Meta))
+}
+
+// MetaVideoModelID is the model served by Meta's native asynchronous Videos API.
+const MetaVideoModelID = "muse-video-2.0"
+
+func withMetaVideo(models []*ModelInfo) []*ModelInfo {
+	if findStaticModel(models, MetaVideoModelID) != nil {
+		return models
+	}
+	return append(models[:len(models):len(models)], &ModelInfo{
+		ID: MetaVideoModelID, Name: MetaVideoModelID, Object: "model", OwnedBy: "meta", Type: "meta",
+		DisplayName:               "Muse Video 2",
+		SupportedInputModalities:  []string{"text", "image", "video", "audio"},
+		SupportedOutputModalities: []string{"video"},
+	})
 }
 
 // GetGoogleUltraModels returns the Google AI Ultra plan release model definitions.
@@ -784,6 +799,9 @@ func lookupStaticModelInfo(modelID string, additionalCatalog []*ModelInfo) *Mode
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
 		return nil
+	}
+	if modelID == MetaVideoModelID {
+		return LookupStaticModelInfoByChannel(modelID, "meta")
 	}
 	if channel, _, qualified := strings.Cut(modelID, "/"); qualified {
 		if info := LookupStaticModelInfoByChannel(modelID, channel); info != nil {

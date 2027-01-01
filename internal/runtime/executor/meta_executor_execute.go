@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -36,6 +37,9 @@ type metaPreparedRequest struct {
 
 func (e *MetaExecutor) prepareResponsesRequest(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream bool) (*metaPreparedRequest, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	if baseModel == registry.MetaVideoModelID {
+		return nil, statusErr{code: http.StatusBadRequest, msg: "use POST /v1/videos for Muse Video"}
+	}
 	from := opts.SourceFormat
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("codex")
@@ -147,6 +151,9 @@ func extractMetaPromptCacheRetention(source []byte) string {
 
 func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	if opts.SourceFormat.String() == "meta-video" {
+		return e.createVideo(ctx, auth, req, opts)
+	}
 	summaryState := metaCompactionSummaryStateFromContext(ctx)
 	if summaryState != nil {
 		ctx = withoutMetaCompactionSummary(ctx)
