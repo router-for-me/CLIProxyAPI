@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -263,4 +266,107 @@ func extractTag(header, prefix string) string {
 		val = val[:end]
 	}
 	return val
+}
+
+func stringAliasesSlice(s string, buf []byte) bool {
+	if len(s) == 0 || len(buf) == 0 {
+		return false
+	}
+	strPtr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	bufStart := uintptr(unsafe.Pointer(unsafe.SliceData(buf)))
+	bufEnd := bufStart + uintptr(cap(buf))
+	runtime.KeepAlive(s)
+	runtime.KeepAlive(buf)
+	return strPtr >= bufStart && strPtr < bufEnd
+}
+
+func TestSyncClaudeSentPredecessorFromFinalDocDetachesRequestBuffer(t *testing.T) {
+	t.Parallel()
+
+	const wantPrevMsgID = "msg_01RETAIN9478ABCDEF012345"
+	const wantPrevReqID = "req_01RETAIN9478ABCDEF012345"
+
+	for _, matchHistoryLineage := range []bool{false, true} {
+		name := "shared_entry"
+		if matchHistoryLineage {
+			name = "history_lineage"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			testID := uuid.NewString()
+			credID := "id:cred-retain-9478-" + name + "-" + testID
+			sessionID := "session-retain-9478-" + name + "-" + testID
+			reqHash := "hash-retain-9478-" + name + "-" + testID
+
+			padding := strings.Repeat("x", 64<<10)
+			body := []byte(fmt.Sprintf(
+				`{"model":"claude-opus-5","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.354; cc_prev_req=%s;"}],"messages":[{"role":"user","content":"%s"}],"diagnostics":{"previous_message_id":"  %s  "}}`,
+				wantPrevReqID, padding, wantPrevMsgID,
+			))
+
+			begin := helps.BeginClaudeContinuityForRequest(helps.ClaudeContinuityBeginOptions{
+				CredentialIdentity:  credID,
+				SessionID:           sessionID,
+				IsNewPromptTurn:     true,
+				RequestHash:         reqHash,
+				MatchHistoryLineage: matchHistoryLineage,
+			})
+			if begin.Key == "" {
+				t.Fatal("BeginClaudeContinuityForRequest returned empty key")
+			}
+
+			state := claudeDiagnosticsRequestState{
+				key:                 begin.Key,
+				sequence:            begin.Sequence,
+				promptID:            begin.PromptID,
+				promptIndex:         begin.PromptIndex,
+				turnIndex:           begin.TurnIndex,
+				hasCounters:         true,
+				requestHash:         reqHash,
+				matchHistoryLineage: matchHistoryLineage,
+			}
+
+			doc := ojson.NewDoc(body)
+			syncClaudeSentPredecessorFromFinalDoc(&state, doc)
+
+			if state.sentPreviousMessageID != wantPrevMsgID {
+				t.Fatalf("sentPreviousMessageID = %q, want %q", state.sentPreviousMessageID, wantPrevMsgID)
+			}
+			if state.sentPreviousRequestID != wantPrevReqID {
+				t.Fatalf("sentPreviousRequestID = %q, want %q", state.sentPreviousRequestID, wantPrevReqID)
+			}
+			if stringAliasesSlice(state.sentPreviousMessageID, body) {
+				t.Errorf("sentPreviousMessageID retains request body backing buffer")
+			}
+			if stringAliasesSlice(state.sentPreviousRequestID, body) {
+				t.Errorf("sentPreviousRequestID retains request body backing buffer")
+			}
+
+			commitClaudeContinuityWithResponse(state, "msg_01COMMITTED9478", "req_01COMMITTED9478", "resp-hash-9478", "resp-detail-9478")
+
+			replay := helps.BeginClaudeContinuityForRequest(helps.ClaudeContinuityBeginOptions{
+				CredentialIdentity:  credID,
+				SessionID:           sessionID,
+				IsNewPromptTurn:     true,
+				RequestHash:         reqHash,
+				MatchHistoryLineage: matchHistoryLineage,
+			})
+			if !replay.IsReplay {
+				t.Fatal("expected continuity replay to match committed request hash")
+			}
+			if replay.PreviousMessageID != wantPrevMsgID {
+				t.Fatalf("replayed PreviousMessageID = %q, want %q", replay.PreviousMessageID, wantPrevMsgID)
+			}
+			if stringAliasesSlice(replay.PreviousMessageID, body) {
+				t.Fatalf("continuity cache retains request body backing buffer through PreviousMessageID")
+			}
+			if replay.PreviousRequestID != wantPrevReqID {
+				t.Fatalf("replayed PreviousRequestID = %q, want %q", replay.PreviousRequestID, wantPrevReqID)
+			}
+			if stringAliasesSlice(replay.PreviousRequestID, body) {
+				t.Fatalf("continuity cache retains request body backing buffer through PreviousRequestID")
+			}
+		})
+	}
 }
