@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -16,7 +15,7 @@ const (
 	testServerID       = "20fb88e4-73ab-44db-b5b5-4e7120ba3368"
 )
 
-func TestManagementServerIDAuthenticationAndV0Compatibility(t *testing.T) {
+func TestManagementServerIDAuthentication(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "")
 	s := newTestServerWithOptions(t, WithLocalManagementPassword("local-test"))
 	cfg := s.cfg.CloneForRuntime()
@@ -34,8 +33,9 @@ func TestManagementServerIDAuthenticationAndV0Compatibility(t *testing.T) {
 		{"missing key", "GET", "/v8/management/server/server-id", "", "127.0.0.1:9000", 401, ""},
 		{"remote forbidden", "GET", "/v8/management/server/server-id", "local-test", "192.0.2.2:9000", 403, ""},
 		{"preflight", "OPTIONS", "/v8/management/server/server-id", "local-test", "127.0.0.1:9000", 204, ""},
-		{"v0 JSON", "GET", "/v0/management/config", "local-test", "127.0.0.1:9000", 200, testServerID},
-		{"v0 wrong key", "GET", "/v0/management/config", "wrong", "127.0.0.1:9000", 401, ""},
+		{"retired config", "GET", "/v0/management/config", "local-test", "127.0.0.1:9000", 404, ""},
+		{"v0 plugins", "GET", "/v0/management/plugins", "local-test", "127.0.0.1:9000", 200, testServerID},
+		{"v0 wrong key", "GET", "/v0/management/plugins", "wrong", "127.0.0.1:9000", 401, ""},
 		{"unauthenticated callback", "GET", "/v8/management/oauth/callback", "", "127.0.0.1:9000", 400, ""},
 		{"public route", "GET", "/no-management-route", "local-test", "127.0.0.1:9000", 404, ""},
 	} {
@@ -58,16 +58,6 @@ func TestManagementServerIDAuthenticationAndV0Compatibility(t *testing.T) {
 				}
 				if !strings.Contains(resp.Header().Get("Access-Control-Expose-Headers"), testServerIDHeader) {
 					t.Fatalf("missing exposed server ID header: %v", resp.Header())
-				}
-			}
-			if tc.name == "v0 JSON" {
-				var got, want map[string]any
-				original, errMarshal := json.Marshal(cfg)
-				if errMarshal != nil || json.Unmarshal(original, &want) != nil || json.Unmarshal(resp.Body.Bytes(), &got) != nil {
-					t.Fatalf("invalid legacy JSON: %v %s", errMarshal, resp.Body)
-				}
-				if len(got) == 0 || !reflect.DeepEqual(got, want) || strings.Contains(resp.Body.String(), "server-id") {
-					t.Fatalf("legacy JSON changed: %s", resp.Body)
 				}
 			}
 		})

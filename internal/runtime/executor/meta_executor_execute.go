@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	"github.com/tiktoken-go/tokenizer"
@@ -145,7 +147,11 @@ func extractMetaPromptCacheRetention(source []byte) string {
 
 func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if opts.Alt == "responses/compact" {
+	summaryState := metaCompactionSummaryStateFromContext(ctx)
+	if summaryState != nil {
+		ctx = withoutMetaCompactionSummary(ctx)
+	}
+	if summaryState == nil && opts.Alt == "responses/compact" {
 		if opts.CompactionHooks != nil {
 			if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
 				return resp, compactionExpandError(errExpand)
@@ -161,7 +167,7 @@ func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
-	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+	if summaryState == nil && helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeMetaCompaction(ctx, auth, req, opts)
 	}
 
@@ -224,34 +230,227 @@ func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	var upstreamUsage helps.StreamUsageBuffer
 	out, errCompleted := e.translateMetaCompleted(ctx, req, prepared, data, &upstreamUsage)
 	if errCompleted != nil {
+		if summaryState != nil {
+			var sErr statusErr
+			if errors.As(errCompleted, &sErr) && sErr.msg == helps.ApplyPatchUpstreamErrorMessage {
+				sErr.requestScoped = true
+				sErr.requestStop = true
+				errCompleted = sErr
+			}
+			helps.RecordAPIResponseError(ctx, e.cfg, errCompleted)
+		}
 		upstreamUsage.PublishFailure(ctx, reporter, errCompleted)
 		return resp, errCompleted
 	}
 	if len(out.sourceEvent) > 0 {
 		reporter.ObserveResponseModel(out.sourceEvent)
 	}
+	payload := out.payload
+	if prepared.responseFormat == sdktranslator.FormatOpenAIResponse {
+		payload = helps.EnsureResponsesUsageDetails(payload)
+	}
+	if summaryState != nil {
+		var compactedPayload []byte
+		var errBuild error
+		switch {
+		case strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(out.sourceEvent, "type").String()), "response.incomplete"):
+			errBuild = fmt.Errorf("compaction summary response status is \"incomplete\", want \"completed\"")
+		case out.invalidCompactionItemErr != nil:
+			errBuild = out.invalidCompactionItemErr
+		default:
+			compactedPayload, errBuild = helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, summaryState.provider, req.Model, summaryState.baseModel, summaryState.compactionOpts, summaryState.decision, payload)
+		}
+		if errBuild != nil {
+			err = statusErr{code: http.StatusBadGateway, msg: errBuild.Error(), requestScoped: true, requestStop: true}
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			if _, ok := upstreamUsage.Detail(); ok {
+				upstreamUsage.PublishFailure(ctx, reporter, err)
+			} else if detail, ok := helps.ParseCodexUsage(out.sourceEvent); ok {
+				reporter.PublishFailureWithDetail(ctx, detail, err)
+			} else {
+				reporter.PublishFailure(ctx, err)
+			}
+			return cliproxyexecutor.Response{}, err
+		}
+		if detail, ok := upstreamUsage.Detail(); ok &&
+			ojson.GetBytesNoCopy(compactedPayload, "usage.input_tokens").Int() == 0 &&
+			ojson.GetBytesNoCopy(compactedPayload, "usage.output_tokens").Int() == 0 &&
+			ojson.GetBytesNoCopy(compactedPayload, "usage.total_tokens").Int() == 0 &&
+			(detail.InputTokens > 0 || detail.OutputTokens > 0 || detail.TotalTokens > 0 || detail.CachedTokens > 0 || detail.ReasoningTokens > 0) {
+			totalTokens := detail.TotalTokens
+			if totalTokens == 0 {
+				totalTokens = detail.InputTokens + detail.OutputTokens
+			}
+			compactedDoc := ojson.NewDoc(compactedPayload)
+			_ = compactedDoc.Set("usage.input_tokens", detail.InputTokens)
+			_ = compactedDoc.Set("usage.output_tokens", detail.OutputTokens)
+			_ = compactedDoc.Set("usage.total_tokens", totalTokens)
+			_ = compactedDoc.Set("usage.input_tokens_details.cached_tokens", detail.CachedTokens)
+			_ = compactedDoc.Set("usage.output_tokens_details.reasoning_tokens", detail.ReasoningTokens)
+			compactedPayload = compactedDoc.Bytes()
+		}
+		if !upstreamUsage.Publish(ctx, reporter) {
+			if detail, ok := helps.ParseCodexUsage(out.sourceEvent); ok {
+				reporter.Publish(ctx, detail)
+			} else {
+				reporter.EnsurePublished(ctx)
+			}
+		}
+		resp = cliproxyexecutor.Response{
+			Payload: compactedPayload,
+			Headers: helps.MergeCompactionHeaders(httpResp.Header.Clone(), summaryState.decision.Headers),
+		}
+		return resp, nil
+	}
 	if detail, ok := helps.ParseCodexUsage(out.sourceEvent); ok {
 		reporter.Publish(ctx, detail)
 	} else {
 		reporter.EnsurePublished(ctx)
 	}
-	payload := out.payload
-	if prepared.responseFormat == sdktranslator.FormatOpenAIResponse {
-		payload = helps.EnsureResponsesUsageDetails(payload)
-	}
 	return cliproxyexecutor.Response{Payload: payload, Headers: httpResp.Header.Clone()}, nil
 }
 
 type metaCompletedTranslation struct {
-	payload     []byte
-	sourceEvent []byte
+	payload                  []byte
+	sourceEvent              []byte
+	invalidCompactionItemErr error
 }
 
-func (e *MetaExecutor) translateMetaCompleted(ctx context.Context, req cliproxyexecutor.Request, prepared *metaPreparedRequest, data []byte, upstreamUsage *helps.StreamUsageBuffer) (metaCompletedTranslation, error) {
-	outputItemsByIndex := make(map[int64][]byte)
-	var outputItemsFallback [][]byte
-	var filteringSubscriptionUsage bool
-	for _, line := range bytes.Split(data, []byte("\n")) {
+func observeMetaCompactionEventItem(eventType string, eventData []byte, invalidErr *error) {
+	if invalidErr == nil || *invalidErr != nil {
+		return
+	}
+	switch eventType {
+	case "response.output_item.added":
+		if item := ojson.GetBytesNoCopy(eventData, "item"); item.Exists() && item.IsObject() {
+			if errItem := helps.ValidateResponsesCompactionOutputItemType(item); errItem != nil {
+				*invalidErr = errItem
+			}
+		}
+	case "response.output_item.done":
+		if item := ojson.GetBytesNoCopy(eventData, "item"); item.Exists() && item.IsObject() {
+			if errItem := helps.ValidateResponsesCompactionOutputItem(item); errItem != nil {
+				*invalidErr = errItem
+			}
+		}
+	}
+}
+
+func metaNonZeroInt64Ptr(p *int64) bool {
+	return p != nil && *p != 0
+}
+
+func metaUsageDetailHasTokens(d coreusage.Detail) bool {
+	return d.InputTokens != 0 ||
+		d.OutputTokens != 0 ||
+		d.ReasoningTokens != 0 ||
+		d.CachedTokens != 0 ||
+		d.CacheReadTokens != 0 ||
+		d.CacheCreationTokens != 0 ||
+		d.TotalTokens != 0 ||
+		d.TokenBreakdown.TotalTokens != 0 ||
+		metaNonZeroInt64Ptr(d.CacheCreation5mTokens) ||
+		metaNonZeroInt64Ptr(d.CacheCreation30mTokens) ||
+		metaNonZeroInt64Ptr(d.CacheCreation1hTokens) ||
+		metaNonZeroInt64Ptr(d.CacheCreation12hTokens) ||
+		metaNonZeroInt64Ptr(d.TextInputTokens) ||
+		metaNonZeroInt64Ptr(d.ImageInputTokens) ||
+		metaNonZeroInt64Ptr(d.AudioInputTokens) ||
+		metaNonZeroInt64Ptr(d.VideoInputTokens) ||
+		metaNonZeroInt64Ptr(d.FileInputTokens) ||
+		metaNonZeroInt64Ptr(d.CachedTextTokens) ||
+		metaNonZeroInt64Ptr(d.CachedImageTokens) ||
+		metaNonZeroInt64Ptr(d.CachedAudioTokens) ||
+		metaNonZeroInt64Ptr(d.TextOutputTokens) ||
+		metaNonZeroInt64Ptr(d.ImageOutputTokens) ||
+		metaNonZeroInt64Ptr(d.AudioOutputTokens) ||
+		metaNonZeroInt64Ptr(d.AcceptedPredictionTokens) ||
+		metaNonZeroInt64Ptr(d.RejectedPredictionTokens)
+}
+
+func observeMetaResponsesStreamUsage(upstreamUsage *helps.StreamUsageBuffer, eventData []byte) {
+	if upstreamUsage == nil {
+		return
+	}
+	prev, prevOK := upstreamUsage.Detail()
+	upstreamUsage.ObserveResponsesStream(eventData)
+	if !prevOK || !metaUsageDetailHasTokens(prev) {
+		return
+	}
+	cur, curOK := upstreamUsage.Detail()
+	if !curOK || metaUsageDetailHasTokens(cur) {
+		return
+	}
+	// Preserve the full prior token breakdown (including modality/cache pointers)
+	// and overlay only non-empty metadata fields from the metadata-only event.
+	merged := prev
+	if cur.ResponseServiceTier != "" {
+		merged.ResponseServiceTier = cur.ResponseServiceTier
+	}
+	if cur.UpstreamServiceTier != "" {
+		merged.UpstreamServiceTier = cur.UpstreamServiceTier
+	}
+	if cur.CacheDetails != nil {
+		var cd *coreusage.CacheDetails
+		if prev.CacheDetails != nil {
+			cd = prev.CacheDetails.Clone()
+		} else {
+			cd = &coreusage.CacheDetails{}
+		}
+		if cur.CacheDetails.Mode != "" {
+			cd.Mode = cur.CacheDetails.Mode
+		}
+		if cur.CacheDetails.TTL != "" {
+			cd.TTL = cur.CacheDetails.TTL
+		}
+		if cur.CacheDetails.Retention != "" {
+			cd.Retention = cur.CacheDetails.Retention
+		}
+		if cd.Mode != "" || cd.TTL != "" || cd.Retention != "" || prev.CacheDetails != nil {
+			merged.CacheDetails = cd
+		}
+	}
+	if cur.ToolUsageDetails != nil {
+		merged.ToolUsageDetails = cur.ToolUsageDetails
+	}
+	if cur.CostDetails != nil {
+		merged.CostDetails = cur.CostDetails
+	}
+	if cur.WebSearchRequests != nil {
+		merged.WebSearchRequests = cur.WebSearchRequests
+	}
+	if cur.ImageCount != nil {
+		merged.ImageCount = cur.ImageCount
+	}
+	if cur.RequestedImageDetails != nil {
+		merged.RequestedImageDetails = cur.RequestedImageDetails
+	}
+	if cur.ImageDetails != nil {
+		merged.ImageDetails = cur.ImageDetails
+	}
+	if cur.MediaCounts != nil {
+		merged.MediaCounts = cur.MediaCounts
+	}
+	if cur.Iterations != nil {
+		merged.Iterations = cur.Iterations
+	}
+	if cur.Measurements != nil {
+		merged.Measurements = cur.Measurements
+	}
+	if cur.Speed != "" {
+		merged.Speed = cur.Speed
+	}
+	if cur.InferenceGeo != "" {
+		merged.InferenceGeo = cur.InferenceGeo
+	}
+	upstreamUsage.Observe(merged, true)
+}
+
+func observeMetaRemainingStreamUsage(lines [][]byte, upstreamUsage *helps.StreamUsageBuffer, filteringSubscriptionUsage bool) {
+	if upstreamUsage == nil {
+		return
+	}
+	for _, line := range lines {
 		trimmedLine := bytes.TrimSpace(line)
 		if len(trimmedLine) == 0 {
 			filteringSubscriptionUsage = false
@@ -280,30 +479,72 @@ func (e *MetaExecutor) translateMetaCompleted(ctx context.Context, req cliproxye
 			}
 			filteringSubscriptionUsage = false
 		}
-		upstreamUsage.ObserveResponsesStream(eventData)
+		observeMetaResponsesStreamUsage(upstreamUsage, eventData)
+	}
+}
+
+func (e *MetaExecutor) translateMetaCompleted(ctx context.Context, req cliproxyexecutor.Request, prepared *metaPreparedRequest, data []byte, upstreamUsage *helps.StreamUsageBuffer) (metaCompletedTranslation, error) {
+	outputItemsByIndex := make(map[int64][]byte)
+	var outputItemsFallback [][]byte
+	var filteringSubscriptionUsage bool
+	var invalidCompactionItemErr error
+	lines := bytes.Split(data, []byte("\n"))
+	for idx, line := range lines {
+		trimmedLine := bytes.TrimSpace(line)
+		if len(trimmedLine) == 0 {
+			filteringSubscriptionUsage = false
+			continue
+		}
+		if bytes.HasPrefix(trimmedLine, metaEventTag) {
+			eventName := bytes.TrimSpace(trimmedLine[len(metaEventTag):])
+			filteringSubscriptionUsage = bytes.Equal(eventName, []byte(metaSubscriptionUsageEventType))
+			continue
+		}
+		if !bytes.HasPrefix(trimmedLine, dataTag) {
+			continue
+		}
+		eventData := bytes.TrimSpace(trimmedLine[len(dataTag):])
+		eventType := ojson.GetBytesNoCopy(eventData, "type").String()
+		if isMetaSubscriptionUsageEvent(eventType, eventData) {
+			filteringSubscriptionUsage = false
+			continue
+		}
+		if filteringSubscriptionUsage {
+			if eventType == "" {
+				if ojson.ValidBytes(eventData) {
+					filteringSubscriptionUsage = false
+				}
+				continue
+			}
+			filteringSubscriptionUsage = false
+		}
+		observeMetaResponsesStreamUsage(upstreamUsage, eventData)
+		observeMetaCompactionEventItem(eventType, eventData, &invalidCompactionItemErr)
 		if errEvent := metaStreamEventError(eventData); errEvent != nil {
 			return metaCompletedTranslation{}, errEvent
 		}
 		events, errBridge := prepared.applyPatch.Transform(eventData)
 		if errBridge != nil {
+			observeMetaRemainingStreamUsage(lines[idx+1:], upstreamUsage, filteringSubscriptionUsage)
 			errBridge = statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 			return metaCompletedTranslation{}, errBridge
 		}
 		for _, eventData := range events {
 			eventType := ojson.GetBytesNoCopy(eventData, "type").String()
+			observeMetaCompactionEventItem(eventType, eventData, &invalidCompactionItemErr)
 			switch eventType {
 			case "response.output_item.done":
 				xaiCollectOutputItemDone(eventData, outputItemsByIndex, &outputItemsFallback)
 			case "response.completed", "response.incomplete", "response.done":
 				completedData := patchCodexCompletedOutput(eventData, outputItemsByIndex, outputItemsFallback)
 				_, completedData = normalizeMetaTerminalEventForTranslation(completedData, eventType)
-				upstreamUsage.ObserveResponsesStream(completedData)
+				observeMetaResponsesStreamUsage(upstreamUsage, completedData)
 				var param any
 				out := sdktranslator.TranslateNonStream(ctx, prepared.to, prepared.responseFormat, req.Model, prepared.originalPayload, prepared.body, completedData, &param)
 				if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
 					return metaCompletedTranslation{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 				}
-				return metaCompletedTranslation{payload: out, sourceEvent: completedData}, nil
+				return metaCompletedTranslation{payload: out, sourceEvent: completedData, invalidCompactionItemErr: invalidCompactionItemErr}, nil
 			}
 		}
 	}
@@ -324,7 +565,7 @@ func (e *MetaExecutor) translateMetaCompleted(ctx context.Context, req cliproxye
 		if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
 			return metaCompletedTranslation{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 		}
-		return metaCompletedTranslation{payload: out, sourceEvent: completedData}, nil
+		return metaCompletedTranslation{payload: out, sourceEvent: completedData, invalidCompactionItemErr: invalidCompactionItemErr}, nil
 	}
 
 	if errFinish := prepared.applyPatch.Finish(); errFinish != nil {
@@ -365,18 +606,45 @@ func (e *MetaExecutor) executeMetaCompactionWithDecision(ctx context.Context, au
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
-	summaryResp, errSummary := e.Execute(ctx, auth, summaryReq, summaryOpts)
-	if errSummary != nil {
-		return resp, errSummary
+	return e.Execute(withMetaCompactionSummary(ctx, "meta", baseModel, opts, decision), auth, summaryReq, summaryOpts)
+}
+
+type metaCompactionSummaryContextKey struct{}
+
+type metaCompactionSummaryState struct {
+	provider       string
+	baseModel      string
+	compactionOpts cliproxyexecutor.Options
+	decision       cliproxyexecutor.CompactionHookResponse
+}
+
+func withMetaCompactionSummary(ctx context.Context, provider, baseModel string, compactionOpts cliproxyexecutor.Options, decision cliproxyexecutor.CompactionHookResponse) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, "meta", req.Model, baseModel, opts, decision, summaryResp.Payload)
-	if errBuild != nil {
-		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
+	decisionCopy := decision
+	decisionCopy.Headers = decision.Headers.Clone()
+	return context.WithValue(ctx, metaCompactionSummaryContextKey{}, &metaCompactionSummaryState{
+		provider:       provider,
+		baseModel:      baseModel,
+		compactionOpts: compactionOpts,
+		decision:       decisionCopy,
+	})
+}
+
+func withoutMetaCompactionSummary(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return cliproxyexecutor.Response{
-		Payload: respPayload,
-		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
-	}, nil
+	return context.WithValue(ctx, metaCompactionSummaryContextKey{}, (*metaCompactionSummaryState)(nil))
+}
+
+func metaCompactionSummaryStateFromContext(ctx context.Context) *metaCompactionSummaryState {
+	if ctx == nil {
+		return nil
+	}
+	state, _ := ctx.Value(metaCompactionSummaryContextKey{}).(*metaCompactionSummaryState)
+	return state
 }
 
 func (e *MetaExecutor) executeMetaCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
@@ -387,7 +655,7 @@ func (e *MetaExecutor) executeMetaCompactionStream(ctx context.Context, auth *cl
 	}
 	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
 	if errChunks != nil {
-		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
+		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error(), requestScoped: true, requestStop: true}
 	}
 	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
 	for _, chunk := range chunks {

@@ -17,6 +17,12 @@ import (
 
 type claudeCompactionSummaryContextKey struct{}
 
+type claudeCompactionSummaryState struct {
+	baseModel      string
+	compactionOpts cliproxyexecutor.Options
+	decision       cliproxyexecutor.CompactionHookResponse
+}
+
 // expandClaudeResponsesCompaction rewrites sealed compaction items into context
 // before translation. Unrecognized capsules fail the request instead of being dropped.
 func expandClaudeResponsesCompaction(ctx context.Context, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options) error {
@@ -70,28 +76,7 @@ func (e *ClaudeExecutor) executeClaudeCompaction(ctx context.Context, auth *clip
 	summaryOpts.ResponseFormat = sdktranslator.FormatClaude
 	summaryOpts.CompactionHooks = nil
 
-	summaryResp, errSummary := e.Execute(withClaudeCompactionSummary(ctx), auth, summaryReq, summaryOpts)
-	if errSummary != nil {
-		return resp, errSummary
-	}
-	summaryText, errExtract := helps.ExtractAntigravitySummaryText(summaryResp.Payload)
-	if errExtract != nil {
-		return resp, fmt.Errorf("extract summary: %w", errExtract)
-	}
-	capsule, sealedResponseID, sealedItemID, errSeal := helps.SealResponsesCompactionSummary(ctx, "claude", req.Model, baseModel, opts, summaryText)
-	if errSeal != nil {
-		return resp, fmt.Errorf("seal compaction capsule: %w", errSeal)
-	}
-	responseID, itemID := helps.ResolveCompactionIDs(decision, sealedResponseID, sealedItemID, capsule)
-
-	inputTokens, outputTokens, totalTokens, cachedTokens := claudeCompactionResponsesUsage(summaryResp.Payload)
-	respPayload := helps.BuildAntigravityCompactionResponseWithIDs(baseModel, capsule, responseID, itemID, inputTokens, outputTokens, totalTokens)
-	respDoc := ojson.NewDoc(respPayload)
-	_ = respDoc.Set("usage.input_tokens_details.cached_tokens", cachedTokens)
-	return cliproxyexecutor.Response{
-		Payload: respDoc.Bytes(),
-		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
-	}, nil
+	return e.Execute(withClaudeCompactionSummary(ctx, baseModel, opts, decision), auth, summaryReq, summaryOpts)
 }
 
 func (e *ClaudeExecutor) executeClaudeCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
@@ -102,7 +87,7 @@ func (e *ClaudeExecutor) executeClaudeCompactionStream(ctx context.Context, auth
 	}
 	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
 	if errChunks != nil {
-		return nil, errChunks
+		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error(), requestScoped: true, requestStop: true}
 	}
 	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
 	for _, chunk := range chunks {
@@ -118,19 +103,101 @@ func (e *ClaudeExecutor) executeClaudeCompactionStream(ctx context.Context, auth
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
 }
 
-func withClaudeCompactionSummary(ctx context.Context) context.Context {
+func withClaudeCompactionSummary(ctx context.Context, baseModel string, compactionOpts cliproxyexecutor.Options, decision cliproxyexecutor.CompactionHookResponse) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, claudeCompactionSummaryContextKey{}, true)
+	decisionCopy := decision
+	decisionCopy.Headers = decision.Headers.Clone()
+	return context.WithValue(ctx, claudeCompactionSummaryContextKey{}, &claudeCompactionSummaryState{
+		baseModel:      baseModel,
+		compactionOpts: compactionOpts,
+		decision:       decisionCopy,
+	})
 }
 
-func claudeCompactionSummaryFromContext(ctx context.Context) bool {
+func withoutClaudeCompactionSummary(ctx context.Context) context.Context {
 	if ctx == nil {
-		return false
+		ctx = context.Background()
 	}
-	flag, ok := ctx.Value(claudeCompactionSummaryContextKey{}).(bool)
-	return ok && flag
+	return context.WithValue(ctx, claudeCompactionSummaryContextKey{}, (*claudeCompactionSummaryState)(nil))
+}
+
+func claudeCompactionSummaryStateFromContext(ctx context.Context) *claudeCompactionSummaryState {
+	if ctx == nil {
+		return nil
+	}
+	state, _ := ctx.Value(claudeCompactionSummaryContextKey{}).(*claudeCompactionSummaryState)
+	return state
+}
+
+func validateAndExtractClaudeCompactionSummary(payload []byte) (string, error) {
+	stopReasonNode := ojson.GetBytesNoCopy(payload, "stop_reason")
+	stopReason := ""
+	if stopReasonNode.Type == ojson.String {
+		stopReason = strings.ToLower(strings.TrimSpace(stopReasonNode.String()))
+	}
+	switch stopReason {
+	case "end_turn", "stop_sequence":
+	default:
+		if stopReason == "" {
+			stopReason = "missing"
+		}
+		return "", fmt.Errorf("compaction summary stop_reason is %q, want \"end_turn\" or \"stop_sequence\"", stopReason)
+	}
+	content := ojson.GetBytesNoCopy(payload, "content")
+	if !content.IsArray() {
+		return "", fmt.Errorf("extract summary: no summary text found in upstream response")
+	}
+	var textParts []string
+	for _, block := range content.Array() {
+		typeNode := block.Get("type")
+		blockType := ""
+		if typeNode.Type == ojson.String {
+			blockType = strings.ToLower(strings.TrimSpace(typeNode.String()))
+		}
+		switch blockType {
+		case "text":
+			textNode := block.Get("text")
+			if textNode.Type != ojson.String {
+				return "", fmt.Errorf("compaction summary text block has non-string text")
+			}
+			if textNode.String() != "" {
+				textParts = append(textParts, textNode.String())
+			}
+		case "thinking", "redacted_thinking":
+		default:
+			if blockType == "" {
+				blockType = "missing"
+			}
+			return "", fmt.Errorf("compaction summary content block type is %q, want \"text\" or thinking", blockType)
+		}
+	}
+	joined := strings.Join(textParts, "\n")
+	if strings.TrimSpace(joined) == "" {
+		return "", fmt.Errorf("extract summary: no summary text found in upstream response")
+	}
+	return strings.Clone(joined), nil
+}
+
+func buildClaudeCompactionResponse(ctx context.Context, modelName string, state *claudeCompactionSummaryState, summaryPayload []byte, headers http.Header) (cliproxyexecutor.Response, error) {
+	summaryText, errValidate := validateAndExtractClaudeCompactionSummary(summaryPayload)
+	if errValidate != nil {
+		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: errValidate.Error(), requestScoped: true, requestStop: true}
+	}
+	capsule, sealedResponseID, sealedItemID, errSeal := helps.SealResponsesCompactionSummary(withoutClaudeCompactionSummary(ctx), "claude", modelName, state.baseModel, state.compactionOpts, summaryText)
+	if errSeal != nil {
+		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: fmt.Errorf("seal compaction capsule: %w", errSeal).Error(), requestScoped: true, requestStop: true}
+	}
+	responseID, itemID := helps.ResolveCompactionIDs(state.decision, sealedResponseID, sealedItemID, capsule)
+	inputTokens, outputTokens, totalTokens, cachedTokens := claudeCompactionResponsesUsage(summaryPayload)
+	respPayload := helps.BuildAntigravityCompactionResponseWithIDs(state.baseModel, capsule, responseID, itemID, inputTokens, outputTokens, totalTokens)
+	respDoc := ojson.NewDoc(respPayload)
+	_ = respDoc.Set("usage.input_tokens_details.cached_tokens", cachedTokens)
+	return cliproxyexecutor.Response{
+		Payload: respDoc.Bytes(),
+		Headers: helps.MergeCompactionHeaders(headers, state.decision.Headers),
+	}, nil
 }
 
 // prepareClaudeCompactionSummaryPayload keeps tool definitions that Claude needs

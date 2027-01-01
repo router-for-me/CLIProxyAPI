@@ -140,7 +140,7 @@ func TestNormalizeCodexToolIntegerTypes(t *testing.T) {
 	})
 
 	t.Run("codex user agent normalizes specified fields", func(t *testing.T) {
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0 (Mac OS 26.5.2; arm64)"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0 (Mac OS 26.5.2; arm64)"}}
 		out := NormalizeCodexToolIntegerTypes(input, headers)
 
 		toolMap := make(map[string]ojson.Result)
@@ -232,7 +232,7 @@ func TestNormalizeCodexToolIntegerTypes(t *testing.T) {
 				}
 			]
 		}`)
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 		out := NormalizeCodexToolIntegerTypes(mcpInput, headers)
 		toolMap := make(map[string]ojson.Result)
 		for _, tool := range ojson.GetBytesNoCopy(out, "tools").Array() {
@@ -271,7 +271,7 @@ func TestNormalizeCodexToolIntegerTypes(t *testing.T) {
 				}
 			]
 		}`)
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 		out := NormalizeCodexToolIntegerTypes(dupInput, headers)
 		arr := ojson.GetBytesNoCopy(out, "tools.0.parameters.properties.duration_ms.type").Array()
 		if len(arr) != 2 || arr[0].String() != "integer" || arr[1].String() != "null" {
@@ -294,7 +294,7 @@ func TestNormalizeCodexToolIntegerTypes(t *testing.T) {
 				}
 			]
 		}`)
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 		out := NormalizeCodexToolIntegerTypes(claudeInput, headers)
 		if got := ojson.GetBytesNoCopy(out, "tools.0.input_schema.properties.yield_time_ms.type").String(); got != "integer" {
 			t.Errorf("claude tool yield_time_ms type = %q, want integer", got)
@@ -583,7 +583,7 @@ func TestNormalizeCodexToolIntegerTypesWithExtraUserAgents(t *testing.T) {
 	if got := ojson.GetBytesNoCopy(NormalizeCodexToolIntegerTypes(payload, orcaHeaders, "orca_desktop"), "tools.0.parameters.properties.yield_time_ms.type").String(); got != "integer" {
 		t.Fatalf("with extra user-agents type = %q, want integer", got)
 	}
-	codexHeaders := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+	codexHeaders := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 	if !IsCodexUserAgent(codexHeaders, "orca_desktop") {
 		t.Fatal("built-in codex UA must remain supported when extra user-agents are configured")
 	}

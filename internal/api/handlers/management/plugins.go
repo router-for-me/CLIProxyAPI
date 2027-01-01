@@ -13,6 +13,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/htmlsanitize"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
@@ -287,6 +288,87 @@ func (h *Handler) InvokePluginManagementRoute(c *gin.Context) {
 	if errScoped != nil {
 		c.JSON(errScoped.StatusCode, gin.H{"error": errScoped.Code, "message": errScoped.Message})
 	}
+}
+
+// RefreshPluginModels handles POST /v8/management/plugins/:id/models/refresh.
+// It re-registers only the target plugin's static and per-auth models and refreshes
+// scheduler state without modifying config.yaml, restarting plugin processes, or
+// triggering upstream OAuth token refreshes.
+func (h *Handler) RefreshPluginModels(c *gin.Context) {
+	id, okID := pluginIDFromRequest(c)
+	if !okID {
+		return
+	}
+	res, statusCode, errCode, errMsg := h.refreshSinglePluginModels(c, id)
+	if statusCode != http.StatusOK {
+		c.JSON(statusCode, gin.H{"error": errCode, "message": errMsg})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"status":            "ok",
+		"plugin_id":         res.PluginID,
+		"refreshed_auths":   res.RefreshedAuths,
+		"registered_models": res.RegisteredModels,
+	})
+}
+
+func (h *Handler) validatePluginForModelRefresh(id string) (PluginModelRefreshFunc, int, string, string) {
+	if h == nil {
+		return nil, http.StatusNotFound, "plugin_not_found", "plugin not found or disabled"
+	}
+	h.mu.Lock()
+	cfg := h.cfg
+	host := h.pluginHost
+	refreshHook := h.pluginModelRefreshHook
+	pluginsEnabled := cfg != nil && cfg.Plugins.Enabled
+	item, configured := config.PluginInstanceConfig{}, false
+	if cfg != nil {
+		item, configured = cfg.Plugins.Configs[id]
+	}
+	h.mu.Unlock()
+
+	if !pluginsEnabled || host == nil {
+		return nil, http.StatusNotFound, "plugin_not_found", "plugin not found or disabled"
+	}
+	if configured && !pluginInstanceEnabled(item) {
+		return nil, http.StatusNotFound, "plugin_not_found", "plugin not found or disabled"
+	}
+	registered, fused := host.PluginStatus(id)
+	if !configured && !registered && !fused {
+		return nil, http.StatusNotFound, "plugin_not_found", "plugin not found or disabled"
+	}
+	if fused {
+		return nil, http.StatusConflict, pluginhost.ScopedManagementErrPluginFused, "plugin is fused"
+	}
+	if !registered {
+		return nil, http.StatusNotFound, "plugin_not_found", "plugin not found or disabled"
+	}
+	if refreshHook == nil {
+		return nil, http.StatusServiceUnavailable, "plugin_model_refresh_unavailable", "plugin model refresh is unavailable"
+	}
+	return refreshHook, http.StatusOK, "", ""
+}
+
+func (h *Handler) refreshSinglePluginModels(c *gin.Context, id string) (pluginhost.PluginModelRefreshResult, int, string, string) {
+	refreshHook, statusCode, errCode, errMsg := h.validatePluginForModelRefresh(id)
+	if statusCode != http.StatusOK {
+		return pluginhost.PluginModelRefreshResult{}, statusCode, errCode, errMsg
+	}
+	res, errRefresh := refreshHook(c.Request.Context(), id)
+	if errRefresh != nil {
+		switch {
+		case errors.Is(errRefresh, pluginhost.ErrInvalidPluginID):
+			return pluginhost.PluginModelRefreshResult{}, http.StatusBadRequest, "invalid_plugin_id", "invalid plugin id"
+		case errors.Is(errRefresh, pluginhost.ErrPluginNotFound):
+			return pluginhost.PluginModelRefreshResult{}, http.StatusNotFound, "plugin_not_found", "plugin not found or disabled"
+		case errors.Is(errRefresh, pluginhost.ErrPluginFused):
+			return pluginhost.PluginModelRefreshResult{}, http.StatusConflict, pluginhost.ScopedManagementErrPluginFused, "plugin is fused"
+		default:
+			status := clienterror.HTTPStatusFromErrorOr(errRefresh, http.StatusBadGateway)
+			return pluginhost.PluginModelRefreshResult{}, status, "plugin_model_refresh_failed", errRefresh.Error()
+		}
+	}
+	return res, http.StatusOK, "", ""
 }
 
 func isValidSHA256Hex(digest string) bool {

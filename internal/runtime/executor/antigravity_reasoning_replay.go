@@ -161,7 +161,7 @@ func antigravityReasoningReplayScopeFromRequest(ctx context.Context, modelName s
 	// from request text. This keeps identical prompts in separate client sessions
 	// from sharing an opaque Gemini reasoning chain.
 	scope := antigravityReasoningReplayScope{modelName: modelName}
-	if sessionKey := antigravityPublicCompactionReplaySessionKeyFromContext(ctx); sessionKey != "" {
+	if sessionKey := compactionReplaySessionKeyFromContext(ctx); sessionKey != "" {
 		scope.sessionKey = sessionKey
 	} else if sessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts); sessionKey != "" {
 		scope.sessionKey = sessionKey
@@ -183,7 +183,7 @@ func antigravityReasoningReplayScopeFromRequestDoc(ctx context.Context, modelNam
 		return antigravityReasoningReplayScope{}
 	}
 	scope := antigravityReasoningReplayScope{modelName: modelName}
-	if sessionKey := antigravityPublicCompactionReplaySessionKeyFromContext(ctx); sessionKey != "" {
+	if sessionKey := compactionReplaySessionKeyFromContext(ctx); sessionKey != "" {
 		scope.sessionKey = sessionKey
 	} else if sessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts); sessionKey != "" {
 		scope.sessionKey = sessionKey
@@ -815,22 +815,41 @@ func isGeminiCountTokensAction(req cliproxyexecutor.Request, opts cliproxyexecut
 	return false
 }
 
+func compactionReplaySessionKeyFromContext(ctx context.Context) string {
+	if sessionKey := antigravityPublicCompactionReplaySessionKeyFromContext(ctx); sessionKey != "" {
+		return sessionKey
+	}
+	return geminiCompactionReplaySessionKeyFromContext(ctx)
+}
+
 func prepareGeminiTopLevelReasoningReplayPayloadDoc(ctx context.Context, modelName string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc) (antigravityReasoningReplayScope, []byte, bool, error) {
-	return prepareGeminiTopLevelReasoningReplayPayloadDocWithMode(ctx, modelName, req, opts, doc, isGeminiCountTokensAction(req, opts))
+	countTokens := isGeminiCountTokensAction(req, opts)
+	return prepareGeminiTopLevelReasoningReplayPayloadDocWithOptions(ctx, modelName, req, opts, doc, countTokens, countTokens, false)
 }
 
 func prepareGeminiTopLevelCountTokensReasoningReplayPayloadDoc(ctx context.Context, modelName string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc) (bool, error) {
-	_, _, changed, err := prepareGeminiTopLevelReasoningReplayPayloadDocWithMode(ctx, modelName, req, opts, doc, true)
+	_, _, changed, err := prepareGeminiTopLevelReasoningReplayPayloadDocWithOptions(ctx, modelName, req, opts, doc, true, true, false)
 	return changed, err
 }
 
-func prepareGeminiTopLevelReasoningReplayPayloadDocWithMode(ctx context.Context, modelName string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc, countTokens bool) (antigravityReasoningReplayScope, []byte, bool, error) {
+// prepareGeminiTopLevelCompactionReasoningReplayPayloadDoc performs a read-only
+// replay lookup for Gemini compaction summary requests so historical tool
+// signatures stay intact without reserving or mutating the session ledger.
+func prepareGeminiTopLevelCompactionReasoningReplayPayloadDoc(ctx context.Context, modelName string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc) (bool, error) {
+	_, _, changed, err := prepareGeminiTopLevelReasoningReplayPayloadDocWithOptions(ctx, modelName, req, opts, doc, false, true, true)
+	return changed, err
+}
+
+func prepareGeminiTopLevelReasoningReplayPayloadDocWithOptions(ctx context.Context, modelName string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc, countTokens, readOnly, compactionLookup bool) (antigravityReasoningReplayScope, []byte, bool, error) {
 	if doc == nil || !antigravityUsesReasoningReplayCache(modelName) {
 		return antigravityReasoningReplayScope{}, nil, false, nil
 	}
-	reserveOnMiss := !countTokens
+	reserveOnMiss := !countTokens && !readOnly
 	if doc.Get("request.contents").Exists() {
-		scope, changed, err := prepareAntigravityGeminiReasoningReplayPayloadDocWithOptions(ctx, modelName, req, opts, doc, true, countTokens)
+		scope, changed, err := prepareAntigravityGeminiReasoningReplayPayloadDocWithMode(ctx, modelName, req, opts, doc, true, countTokens, readOnly, compactionLookup)
+		if reserveOnMiss && opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
+			scope.recordCompactionContextHash = true
+		}
 		var replayRequestPayload []byte
 		if reserveOnMiss && scope.valid() {
 			replayRequestPayload, _ = antigravityReplayRequestEnvelopeFromDoc(doc)
@@ -850,9 +869,12 @@ func prepareGeminiTopLevelReasoningReplayPayloadDocWithMode(ctx context.Context,
 			_ = wrappedDoc.SetRawBytes(key, []byte(val.Raw))
 		}
 	}
-	scope, changed, err := prepareAntigravityGeminiReasoningReplayPayloadDocWithOptions(ctx, modelName, req, opts, wrappedDoc, false, countTokens)
+	scope, changed, err := prepareAntigravityGeminiReasoningReplayPayloadDocWithMode(ctx, modelName, req, opts, wrappedDoc, false, countTokens, readOnly, compactionLookup)
 	if err != nil {
 		return scope, nil, false, err
+	}
+	if reserveOnMiss && opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
+		scope.recordCompactionContextHash = true
 	}
 	if changed {
 		if updatedContents := wrappedDoc.Get("request.contents"); updatedContents.Exists() {
@@ -2398,8 +2420,9 @@ func (i *antigravityReplayRequestIndex) openAIChatContextFingerprint(contentInde
 func (i *antigravityReplayRequestIndex) compactionContextFingerprint(contentIndex int) string {
 	if i.compactionContextFingerprints == nil {
 		i.compactionContextFingerprints = newAntigravityReplayContextFingerprintsWithOptions(i.payload, i.contents, i.validContents, antigravityReplayContextFingerprintOptions{
-			includeTools:       true,
-			ignoreThoughtParts: true,
+			includeTools:             true,
+			functionDeclarationsOnly: true,
+			ignoreThoughtParts:       true,
 		})
 	}
 	return antigravityCompactionReplayContextPrefix + i.compactionContextFingerprints.at(contentIndex)
@@ -2444,9 +2467,10 @@ func (i *antigravityReplayRequestIndex) pendingModelContentIndex() (contentIndex
 // prefix lookup is O(1). Prefix sums are appended in content order on first
 // use, so at() mutates the running hasher and is not safe for concurrent use.
 type antigravityReplayContextFingerprintOptions struct {
-	includeTools       bool
-	includeToolConfig  bool
-	ignoreThoughtParts bool
+	includeTools             bool
+	functionDeclarationsOnly bool
+	includeToolConfig        bool
+	ignoreThoughtParts       bool
 }
 
 type antigravityReplayContextFingerprints struct {
@@ -2495,14 +2519,51 @@ func newAntigravityReplayContextFingerprintsWithOptions(
 	}
 	for _, path := range paths {
 		if value := util.GetGJSONBytesNoCopy(payload, path); value.Exists() {
+			rawValue := []byte(value.Raw)
+			if path == "request.tools" && opts.functionDeclarationsOnly {
+				rawValue = antigravityCompactionToolDeclarationsJSON(value)
+				if len(rawValue) == 0 {
+					continue
+				}
+			}
 			fingerprints.writeString(path)
 			fingerprints.writeByte(0)
-			fingerprints.write(antigravityCanonicalReplayJSON([]byte(value.Raw)))
+			fingerprints.write(antigravityCanonicalReplayJSON(rawValue))
 			fingerprints.writeByte(0)
 		}
 	}
 	fingerprints.sums = []string{fingerprints.sum()}
 	return fingerprints
+}
+
+// antigravityCompactionToolDeclarationsJSON normalizes request.tools to its
+// function declaration entries so compaction lookups stay bound to function
+// declarations while ignoring built-in tools (such as googleSearch) that are
+// stripped on compaction turns.
+func antigravityCompactionToolDeclarationsJSON(tools ojson.Result) []byte {
+	if !tools.IsArray() {
+		return nil
+	}
+	kept := make([]string, 0, len(tools.Array()))
+	for _, entry := range tools.Array() {
+		if !entry.IsObject() {
+			continue
+		}
+		for _, field := range []string{"functionDeclarations", "function_declarations"} {
+			decls := entry.Get(field)
+			if decls.IsArray() && len(decls.Array()) > 0 {
+				toolDoc := ojson.NewDocString("{}")
+				if toolDoc.SetRawBytes("functionDeclarations", []byte(decls.Raw)) == nil {
+					kept = append(kept, toolDoc.String())
+				}
+				break
+			}
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return []byte("[" + strings.Join(kept, ",") + "]")
 }
 
 func (f *antigravityReplayContextFingerprints) write(data []byte) {

@@ -224,13 +224,11 @@ func (h *Handler) ServePluginAuthURL(c *gin.Context) bool {
 	if sessionProxyURL != "" {
 		ctx = pluginhost.WithOAuthProxyURL(ctx, sessionProxyURL)
 	}
-	callbackPath := "/v0/management/oauth-callback"
 	query := c.Request.URL.Query()
 	if c.Request.URL.Path == "/v8/management/oauth/auth-url" {
-		callbackPath = "/v8/management/oauth/callback"
 		query.Del("provider")
 	}
-	baseURL, errBaseURL := h.managementCallbackURL(callbackPath)
+	baseURL, errBaseURL := h.managementCallbackURL("/v8/management/oauth/callback")
 	if errBaseURL != nil {
 		log.WithError(errBaseURL).Error("failed to compute plugin auth callback URL")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})

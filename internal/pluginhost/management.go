@@ -99,7 +99,7 @@ func (h *Host) pruneReservedManagementRoutesLocked() {
 		return
 	}
 	for key, routeRecord := range h.managementRoutes {
-		if isReservedManagementRoute(h.reservedManagementRoutes, routeRecord.route.Method, routeRecord.route.Path) {
+		if IsReservedManagementRoute(h.reservedManagementRoutes, routeRecord.route.Method, routeRecord.route.Path) {
 			delete(h.managementRoutes, key)
 		}
 	}
@@ -149,7 +149,7 @@ func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string
 				continue
 			}
 			key := managementRouteKey(method, path)
-			if isReservedManagementRoute(effectiveReserved, method, path) {
+			if IsReservedManagementRoute(effectiveReserved, method, path) {
 				log.Warnf("pluginhost: plugin %s management route %s conflicts with an existing route and was skipped", record.id, key)
 				continue
 			}
@@ -183,7 +183,7 @@ func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string
 		return
 	}
 	for key, routeRecord := range nextRoutes {
-		if isReservedManagementRoute(h.reservedManagementRoutes, routeRecord.route.Method, routeRecord.route.Path) {
+		if IsReservedManagementRoute(h.reservedManagementRoutes, routeRecord.route.Method, routeRecord.route.Path) {
 			delete(nextRoutes, key)
 			continue
 		}
@@ -305,7 +305,8 @@ func isPluginAuthURLManagementPath(fullPath string) bool {
 	return true
 }
 
-func isReservedManagementRoute(reserved map[string]struct{}, method, fullPath string) bool {
+// IsReservedManagementRoute matches exact and parameterized method/path pairs.
+func IsReservedManagementRoute(reserved map[string]struct{}, method, fullPath string) bool {
 	if len(reserved) == 0 {
 		return false
 	}
@@ -556,7 +557,7 @@ func (h *Host) ServeScopedManagementHTTP(w http.ResponseWriter, r *http.Request,
 }
 
 func (h *Host) resolveScopedManagementRecordLocked(key, method, fullPath, pluginID string, expectedGeneration uint64, expectedSHA256 string) (managementRouteRecord, *ScopedManagementError) {
-	if !isScopedManagementMethodAllowed(method) || isPluginAuthURLManagementPath(fullPath) || isReservedManagementRoute(h.reservedManagementRoutes, method, fullPath) {
+	if !isScopedManagementMethodAllowed(method) || isPluginAuthURLManagementPath(fullPath) || IsReservedManagementRoute(h.reservedManagementRoutes, method, fullPath) {
 		return managementRouteRecord{}, &ScopedManagementError{
 			StatusCode: http.StatusNotFound,
 			Code:       ScopedManagementErrRouteNotFound,

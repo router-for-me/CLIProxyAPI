@@ -1,27 +1,70 @@
 package management
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
 // RefreshModelDefinitions triggers an immediate on-demand refresh of the model catalogs.
+// Optional JSON body fields allow refreshing plugin model registrations alongside built-in catalogs:
+// {"include_plugins": true} or {"plugin_id": "<id>"}.
 func (h *Handler) RefreshModelDefinitions(c *gin.Context) {
+	var req struct {
+		IncludePlugins bool   `json:"include_plugins"`
+		PluginID       string `json:"plugin_id"`
+	}
+	if c.Request != nil && c.Request.Body != nil && c.Request.ContentLength != 0 {
+		if errBind := c.ShouldBindJSON(&req); errBind != nil && !errors.Is(errBind, io.EOF) {
+			c.JSON(clienterror.HTTPStatusFromErrorOr(errBind, http.StatusBadRequest), gin.H{
+				"ok":    false,
+				"error": "invalid request body: " + errBind.Error(),
+			})
+			return
+		}
+	}
+
+	pluginID := strings.TrimSpace(req.PluginID)
+	if pluginID != "" {
+		if !pluginhost.ValidatePluginID(pluginID) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"ok":      false,
+				"error":   "invalid_plugin_id",
+				"message": "invalid plugin id",
+			})
+			return
+		}
+		if _, statusCode, errCode, errMsg := h.validatePluginForModelRefresh(pluginID); statusCode != http.StatusOK {
+			c.JSON(statusCode, gin.H{
+				"ok":      false,
+				"error":   errCode,
+				"message": errMsg,
+			})
+			return
+		}
+	}
+
 	var sources registry.CatalogSources
 	home := false
 	proxyURL := ""
+	pluginsEnabled := false
+	var enabledPluginsHook EnabledPluginsModelRefreshFunc
 	if h != nil {
 		h.mu.Lock()
 		if h.cfg != nil {
 			sources = h.cfg.Models
 			home = h.cfg.Home.Enabled
 			proxyURL = h.cfg.ProxyURL
+			pluginsEnabled = h.cfg.Plugins.Enabled
 		}
+		enabledPluginsHook = h.enabledPluginsModelRefreshHook
 		h.mu.Unlock()
 	}
 
@@ -48,7 +91,7 @@ func (h *Handler) RefreshModelDefinitions(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"ok":                true,
 		"status":            "ok",
 		"catalog":           result.Catalog,
@@ -57,7 +100,40 @@ func (h *Handler) RefreshModelDefinitions(c *gin.Context) {
 		"sources":           result.Sources,
 		"catalogs":          result.Catalogs,
 		"changed_providers": result.ChangedProviders,
-	})
+	}
+
+	if pluginID != "" {
+		pluginRes, statusCode, errCode, errMsg := h.refreshSinglePluginModels(c, pluginID)
+		if statusCode != http.StatusOK {
+			resp["ok"] = false
+			resp["status"] = "error"
+			resp["error"] = errCode
+			resp["message"] = errMsg
+			c.JSON(statusCode, resp)
+			return
+		}
+		resp["plugins"] = []pluginhost.PluginModelRefreshResult{pluginRes}
+	} else if req.IncludePlugins {
+		if !pluginsEnabled || enabledPluginsHook == nil {
+			resp["plugins"] = []pluginhost.PluginModelRefreshResult{}
+		} else {
+			pluginResults, errPlugins := enabledPluginsHook(c.Request.Context())
+			if pluginResults == nil {
+				pluginResults = []pluginhost.PluginModelRefreshResult{}
+			}
+			resp["plugins"] = pluginResults
+			if errPlugins != nil {
+				resp["ok"] = false
+				resp["status"] = "error"
+				resp["error"] = "plugin_model_refresh_failed"
+				resp["message"] = errPlugins.Error()
+				c.JSON(clienterror.HTTPStatusFromErrorOr(errPlugins, http.StatusBadGateway), resp)
+				return
+			}
+		}
+	}
+
+	c.JSON(http.StatusOK, resp)
 }
 
 // GetStaticModelDefinitions returns static model metadata for a given channel.

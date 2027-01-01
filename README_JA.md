@@ -3,7 +3,7 @@
 [English](README.md) | [中文](README_CN.md) | 日本語
 
 > [!WARNING]
-> CLIProxyAPI は **2027年1月1日 00:00 UTC（日本時間 09:00）** に `/v0/management` 配下の組み込み管理 API を廃止する予定です。それまでに該当する API の呼び出しを `/v8/management` に移行してください。**プラグインが定義する管理 API とプラグインのリソースパスは対象外です。**
+> CLIProxyAPI は **2027年1月1日 00:00 UTC（日本時間 09:00）** に `/v0/management` 配下の組み込み管理 API を廃止しました。[`/v8/management`](docs/management-api-v8.md) をご利用ください。プラグインの管理 API とリソースパスは引き続き利用できます。
 
 デスクトップで CLIProxyAPI を利用したい場合は、[EasyCLIProxyAPI](https://github.com/router-for-me/EasyCLIProxyAPI) デスクトップクライアントをおすすめします。グラフィカルな設定画面、自動更新、システムトレイ連携、CLIProxyAPI サービスのワンクリック起動/停止などの機能を提供します。
 
@@ -110,6 +110,10 @@ PackyCodeは当ソフトウェアのユーザーに特別割引を提供して�
 <td width="180"><a href="https://crab-ai.net/r/CLIPROXYAPI"><img src="./assets/crab.jpeg" alt="Crab AI" width="150"></a></td>
 <td><a href="https://crab-ai.net/r/CLIPROXYAPI">Crab AI</a> は、AIモデルのAPI中継とサブスクリプション自動チャージを一元提供するプラットフォームです。1つのAPIキーでGPT・Claude・Gemini・DeepSeekなどの主要モデルにシームレス接続。正規モデル・低価格・透明なレートを徹底し、主要AIサブスクの自動チャージにも対応しています（<strong>Plus 月額115元〜</strong>、多様な決済方法に対応）。<br>👉 専用リンク：<a href="https://crab-ai.net/r/CLIPROXYAPI">新規ユーザー初回チャージ 10% OFF</a></td>
 </tr>
+<tr>
+<td width="180"><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR"><img src="./assets/vmcard.png" alt="VMcard" width="150"></a></td>
+<td><a href="https://vmcardio.com/zh/register?code=OPRWK7C9NR">VMcard · AI サブスクリプション契約代行専用バーチャルカード</a> は、AI サブスクリプションの契約代行業者や API 中継サービスの運営者向けに、ChatGPT Plus/Pro、Claude、Gemini、Cursor などの契約や一括契約代行に対応しています。複数地域の Visa/Mastercard のカード番号帯（BIN）を提供し、USDT でのチャージ、一括発行、API による管理の自動化が可能です。発行手数料は1枚あたり1ドル、チャージ手数料は1%です。取引実績を添えて<a href="https://t.me/Vmcardio_yuki">営業担当者</a>にご連絡いただくと、優遇料率を申請できます。</td>
+</tr>
 </tbody>
 </table>
 
@@ -138,7 +142,7 @@ CLIProxyAPIガイド：[https://help.router-for.me/](https://help.router-for.me/
 
 ## 管理API
 
-[MANAGEMENT_API.md](https://help.router-for.me/management/api)を参照
+[v8 管理 API リファレンス](docs/management-api-v8.md)をご覧ください。
 
 ## 使用量統計
 

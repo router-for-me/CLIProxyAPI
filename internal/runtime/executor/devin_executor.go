@@ -238,17 +238,23 @@ func (e *DevinExecutor) CountTokens(_ context.Context, _ *cliproxyauth.Auth, req
 // Execute performs non-streaming execution against the Devin backend.
 func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	summaryState := devinCompactionSummaryStateFromContext(ctx)
+	if summaryState != nil {
+		ctx = withoutDevinCompactionSummary(ctx)
+	}
 	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "devin"); errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
-	if opts.Alt == "responses/compact" && opts.CompactionHooks != nil {
-		baseModel := thinking.ParseSuffix(req.Model).ModelName
-		decision := helps.EvaluatePluginCompaction(ctx, "devin", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
-		if decision.Handled || helps.HasResponsesCompactionTriggerRequest(req, opts) {
-			return e.executeDevinResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
+	if summaryState == nil {
+		if opts.Alt == "responses/compact" && opts.CompactionHooks != nil {
+			baseModel := thinking.ParseSuffix(req.Model).ModelName
+			decision := helps.EvaluatePluginCompaction(ctx, "devin", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+			if decision.Handled || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+				return e.executeDevinResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
+			}
+		} else if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+			return e.executeDevinResponsesCompaction(ctx, auth, req, opts)
 		}
-	} else if helps.HasResponsesCompactionTriggerRequest(req, opts) {
-		return e.executeDevinResponsesCompaction(ctx, auth, req, opts)
 	}
 	targetModel := thinking.ParseSuffix(req.Model).ModelName
 
@@ -316,8 +322,17 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		if helps.ApplyPatchRequested(original) {
 			var patchErr statusErr
 			if errors.As(errConsume, &patchErr) && patchErr.diagnostic != "" {
+				if summaryState != nil {
+					patchErr.requestScoped = true
+					patchErr.requestStop = true
+				}
 				if respLog != nil && respLog.Usage != nil {
 					publishDevinUsageFailure(ctx, reporter, respLog.Usage, patchErr)
+				} else if summaryState != nil {
+					reporter.PublishFailure(ctx, patchErr)
+				}
+				if summaryState != nil && ctx.Err() == nil {
+					helps.RecordAPIResponseError(ctx, e.cfg, patchErr)
 				}
 				return resp, patchErr
 			}
@@ -327,8 +342,14 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 				if errors.As(errConsume, &truncErr) && truncErr.IsStreamTruncated() {
 					wrappedPatchErr.streamTruncated = true
 				}
+				if summaryState != nil {
+					wrappedPatchErr.requestScoped = true
+					wrappedPatchErr.requestStop = true
+				}
 				if respLog != nil && respLog.Usage != nil {
 					publishDevinUsageFailure(ctx, reporter, respLog.Usage, wrappedPatchErr)
+				} else if summaryState != nil {
+					reporter.PublishFailure(ctx, wrappedPatchErr)
 				}
 				if ctx.Err() == nil {
 					helps.RecordAPIResponseError(ctx, e.cfg, wrappedPatchErr)
@@ -354,18 +375,39 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	out := sdktranslator.TranslateNonStream(ctx, sdktranslator.FormatInteractions, targetFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), req.Payload, interactionsJSON, &param)
 	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
 		patchErr := devinApplyPatchStatusError(patchDiagnostics.Render(param, ""))
+		if summaryState != nil {
+			patchErr.requestScoped = true
+			patchErr.requestStop = true
+		}
 		if respLog != nil && respLog.Usage != nil {
 			publishDevinUsageFailure(ctx, reporter, respLog.Usage, patchErr)
+		} else if summaryState != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseInteractionsUsage(interactionsJSON), patchErr)
 		}
 		if ctx.Err() == nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, patchErr)
 		}
 		return cliproxyexecutor.Response{}, patchErr
 	}
-	reporter.Publish(ctx, helps.ParseInteractionsUsage(interactionsJSON))
 	if targetFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
 	}
+	if summaryState != nil {
+		compactedPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, summaryState.provider, req.Model, summaryState.baseModel, summaryState.compactionOpts, summaryState.decision, out)
+		if errBuild != nil {
+			err = statusErr{code: http.StatusBadGateway, msg: errBuild.Error(), requestScoped: true, requestStop: true}
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			reporter.PublishFailureWithDetail(ctx, helps.ParseInteractionsUsage(interactionsJSON), err)
+			return cliproxyexecutor.Response{}, err
+		}
+		reporter.Publish(ctx, helps.ParseInteractionsUsage(interactionsJSON))
+		resp = cliproxyexecutor.Response{
+			Payload: compactedPayload,
+			Headers: helps.MergeCompactionHeaders(httpResp.Header.Clone(), summaryState.decision.Headers),
+		}
+		return resp, nil
+	}
+	reporter.Publish(ctx, helps.ParseInteractionsUsage(interactionsJSON))
 	return cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}, nil
 }
 

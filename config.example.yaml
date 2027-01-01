@@ -1,7 +1,7 @@
 # Configuration template using the v8 layout.
 # Copy this file to config.yaml and replace the client keys and any enabled examples.
 # Optional upstream credentials and request rules remain commented until configured.
-# Existing legacy configuration files and /v0/management requests remain supported.
+# Existing legacy configuration files remain supported. Use /v8/management for built-in operations.
 # When both spellings of a field are present, the v8 value wins (including false,
 # 0, and empty collections), and the corresponding legacy field is removed on load/save.
 # Legacy-only fields still work. GET requests and config-version: 8 alone do not
@@ -136,7 +136,7 @@ management:
 
   # Management key. If a plaintext value is provided here, it will be hashed on startup.
   # All management requests (even from localhost) require this key.
-  # Leave empty to disable the Management API entirely (404 for /v0/management and /v8/management routes).
+  # Without a management key, built-in and authenticated plugin management routes return 404.
   secret-key: ""
 
   # Disable the bundled management control panel asset download and HTTP route when true.
@@ -1590,8 +1590,7 @@ plugins:
         mode: "safe"
 
 # Legacy compatibility reference (comments only; not part of this v8 template).
-# Old files and /v0/management still work without a v8 write. Existing legacy-only
-# fields remain in their old locations until a successful v8 configuration write.
+# Legacy fields keep their original locations until a successful v8 configuration write.
 # When manually mixing layouts, a present new field wins over its legacy equivalent.
 # To deliberately use an old field again, remove its corresponding new field first.
 # Client keys moved from the old api-keys list to access.api-keys; the new root
@@ -1614,9 +1613,7 @@ plugins:
 #     - api-key: "your-upstream-key"
 #       base-url: "https://codex.example.com"
 #
-# Compatibility-only quota switches have no new v8 counterpart. They remain
-# readable/editable in legacy files and through /v0/management, but are omitted
-# from the active v8 template:
+# These compatibility-only quota switches can still be edited in legacy files.
 #   quota-exceeded:
 #     switch-project: true
 #     switch-preview-model: true

@@ -21,6 +21,7 @@ type claudeDiagnosticsRequestState struct {
 	hasCounters           bool
 	skipMessageIDCommit   bool
 	requestHash           string
+	matchHistoryLineage   bool
 	sentPreviousMessageID string
 	sentPreviousRequestID string
 	isReplay              bool
@@ -44,6 +45,7 @@ func injectClaudeDiagnosticsWithContinuityDoc(doc *ojson.Doc, cCtx helps.ClaudeC
 		state.turnIndex = cCtx.TurnIndex
 		state.hasCounters = true
 		state.requestHash = cCtx.RequestHash
+		state.matchHistoryLineage = cCtx.MatchHistoryLineage
 		state.sentPreviousMessageID = cCtx.PreviousMessageID
 		state.sentPreviousRequestID = cCtx.PreviousRequestID
 		state.isReplay = cCtx.IsReplay
@@ -109,7 +111,11 @@ func injectClaudeDiagnosticsWithState(body []byte, key string, sequence uint64, 
 }
 
 func commitClaudeContinuity(state claudeDiagnosticsRequestState, messageID, requestID string) {
-	if state.hasCounters || state.skipMessageIDCommit || state.requestHash != "" || state.isReplay {
+	commitClaudeContinuityWithResponse(state, messageID, requestID, "", "")
+}
+
+func commitClaudeContinuityWithResponse(state claudeDiagnosticsRequestState, messageID, requestID, responseContentHash, responseDetailHash string) {
+	if state.hasCounters || state.skipMessageIDCommit || state.requestHash != "" || state.isReplay || state.matchHistoryLineage {
 		helps.CommitClaudeContinuityWithRequest(helps.ClaudeContinuityCommitOptions{
 			Key:                   state.key,
 			Sequence:              state.sequence,
@@ -121,6 +127,9 @@ func commitClaudeContinuity(state claudeDiagnosticsRequestState, messageID, requ
 			CommitCounters:        state.hasCounters,
 			CommitMessageID:       !state.skipMessageIDCommit,
 			RequestHash:           state.requestHash,
+			ResponseContentHash:   responseContentHash,
+			ResponseDetailHash:    responseDetailHash,
+			MatchHistoryLineage:   state.matchHistoryLineage,
 			SentPreviousMessageID: state.sentPreviousMessageID,
 			SentPreviousRequestID: state.sentPreviousRequestID,
 			IsReplay:              state.isReplay,
@@ -194,6 +203,7 @@ func observeClaudeSSEEvent(rawEvent []byte, messageID *string, completed *bool, 
 		trimmed := bytes.TrimSpace(rawEvent)
 		if bytes.HasPrefix(trimmed, []byte("{")) && ojson.ValidBytes(trimmed) {
 			observeClaudeStreamJSONPayload(trimmed, false, messageID, completed)
+			observeClaudeStreamError(trimmed, streamErr)
 		}
 		return
 	}
@@ -202,13 +212,110 @@ func observeClaudeSSEEvent(rawEvent []byte, messageID *string, completed *bool, 
 		return
 	}
 	observeClaudeStreamJSONPayload(joined, true, messageID, completed)
-	if streamErr != nil && *streamErr == nil {
-		if util.ParseGJSONBytesNoCopy(joined).Get("type").String() == "error" {
-			*streamErr = statusErr{code: 502, msg: string(joined)}
-		} else if refusalMsg, blocked := clienterror.ClaudePolicyRefusalMessage(joined); blocked {
-			*streamErr = statusErr{code: 400, msg: refusalMsg}
+	observeClaudeStreamError(joined, streamErr)
+}
+
+func observeClaudeStreamError(payload []byte, streamErr *error) {
+	if streamErr == nil || *streamErr != nil {
+		return
+	}
+	if util.ParseGJSONBytesNoCopy(payload).Get("type").String() == "error" {
+		*streamErr = statusErr{code: 502, msg: string(payload)}
+	} else if refusalMsg, blocked := clienterror.ClaudePolicyRefusalMessage(payload); blocked {
+		*streamErr = statusErr{code: 400, msg: refusalMsg}
+	}
+}
+
+// syncClaudeSentPredecessorFromFinalDoc records the actual predecessor IDs
+// present in the final post-payload-config request body without mutating doc.
+func syncClaudeSentPredecessorFromFinalDoc(state *claudeDiagnosticsRequestState, doc *ojson.Doc) {
+	if state == nil || state.key == "" || doc == nil {
+		return
+	}
+	if prevMsg := doc.Get("diagnostics.previous_message_id"); prevMsg.Type == ojson.String {
+		state.sentPreviousMessageID = strings.TrimSpace(prevMsg.String())
+	} else {
+		state.sentPreviousMessageID = ""
+	}
+	finalPrevReq, _ := extractClaudeBillingTagsDoc(doc)
+	state.sentPreviousRequestID = strings.TrimSpace(finalPrevReq)
+}
+
+func isClaudeTerminalSSEEvent(rawEvent []byte) bool {
+	var dataLines [][]byte
+	for _, line := range bytes.Split(rawEvent, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		if !bytes.HasPrefix(trimmed, []byte("data:")) {
+			continue
+		}
+		payload := bytes.TrimSpace(trimmed[len("data:"):])
+		if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
+			dataLines = append(dataLines, payload)
 		}
 	}
+	var payload []byte
+	hasDataPrefix := false
+	if len(dataLines) > 0 {
+		hasDataPrefix = true
+		payload = bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+	} else {
+		trimmed := bytes.TrimSpace(rawEvent)
+		if bytes.HasPrefix(trimmed, []byte("{")) {
+			payload = trimmed
+		}
+	}
+	if len(payload) == 0 || !ojson.ValidBytes(payload) {
+		return false
+	}
+	if _, blocked := clienterror.ClaudePolicyRefusalMessage(payload); blocked {
+		return false
+	}
+	root := util.ParseGJSONBytesNoCopy(payload)
+	switch root.Get("type").String() {
+	case "message_delta":
+		return strings.TrimSpace(root.Get("delta.stop_reason").String()) != ""
+	case "message_stop":
+		return true
+	case "message":
+		return !hasDataPrefix && strings.TrimSpace(root.Get("stop_reason").String()) != ""
+	default:
+		return false
+	}
+}
+
+func classifyClaudeSSELineForStream(line []byte) (isTerminalDelta, isStop, isRefusalOrError bool) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return false, false, false
+	}
+	hasDataPrefix := false
+	payload := trimmed
+	if bytes.HasPrefix(trimmed, []byte("data:")) {
+		hasDataPrefix = true
+		payload = bytes.TrimSpace(trimmed[len("data:"):])
+	} else if !bytes.HasPrefix(trimmed, []byte("{")) {
+		return false, false, false
+	}
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) || !ojson.ValidBytes(payload) {
+		return false, false, false
+	}
+	if _, blocked := clienterror.ClaudePolicyRefusalMessage(payload); blocked {
+		return false, false, true
+	}
+	root := util.ParseGJSONBytesNoCopy(payload)
+	switch root.Get("type").String() {
+	case "error":
+		return false, false, true
+	case "message_delta":
+		return strings.TrimSpace(root.Get("delta.stop_reason").String()) != "", false, false
+	case "message_stop":
+		return false, true, false
+	case "message":
+		if !hasDataPrefix && strings.TrimSpace(root.Get("stop_reason").String()) != "" {
+			return false, true, false
+		}
+	}
+	return false, false, false
 }
 
 func claudeMessageIDFromSSE(data []byte) string {

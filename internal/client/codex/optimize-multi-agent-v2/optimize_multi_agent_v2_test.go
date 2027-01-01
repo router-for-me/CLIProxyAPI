@@ -30,7 +30,7 @@ func TestIsCodexMultiAgentClient(t *testing.T) {
 		},
 		{
 			name:      "codex tui",
-			userAgent: "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)",
+			userAgent: "codex-tui/0.180.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.180.0)",
 			want:      true,
 		},
 		{
@@ -254,7 +254,7 @@ func TestOptimizeCodexMultiAgentV2RequestSkipsNamespaceConflict(t *testing.T) {
 	t.Parallel()
 
 	payload := []byte(`{"tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent"}]},{"type":"namespace","name":"collaboration-optimize","tools":[]}]}`)
-	headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+	headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 	cfg := &config.Config{SDKConfig: config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{OptimizeMultiAgentV2: true}}}}
 	got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
 	if optimized {
@@ -269,7 +269,7 @@ func TestOptimizeCodexMultiAgentV2RequestSkipsDotPrefixConflict(t *testing.T) {
 	t.Parallel()
 
 	payload := []byte(`{"tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent"}]},{"type":"function","name":"collaboration-optimize.tool"}]}`)
-	headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+	headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 	cfg := &config.Config{SDKConfig: config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{OptimizeMultiAgentV2: true}}}}
 	got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
 	if optimized {
@@ -740,13 +740,13 @@ func TestRewriteCodexMultiAgentV2InputConditions(t *testing.T) {
 		{
 			name:      "codex tui enabled",
 			cfg:       &config.Config{SDKConfig: config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{OptimizeMultiAgentV2: true}}}},
-			userAgent: "codex-tui/0.154.0",
+			userAgent: "codex-tui/0.180.0",
 			want:      true,
 		},
 		{
 			name:      "optimization disabled",
 			cfg:       &config.Config{},
-			userAgent: "codex-tui/0.154.0",
+			userAgent: "codex-tui/0.180.0",
 		},
 		{
 			name:      "unrelated client",
@@ -831,7 +831,7 @@ func TestRewriteCodexSpawnAgentDescriptionDisabledLeavesPayloadUnchanged(t *test
 	t.Parallel()
 
 	payload := []byte(`{"tools":[{"type":"function","name":"spawn_agent","description":"unchanged","parameters":{"properties":{"message":{"encrypted":true}}}}]}`)
-	headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+	headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 	got := RewriteCodexSpawnAgentDescription(context.Background(), headers, payload, &config.Config{})
 	if string(got) != string(payload) {
 		t.Fatalf("disabled optimization changed payload: %s", got)
@@ -869,13 +869,13 @@ func TestReplaceCodexSpawnAgentModelsNormalizesSectionsAndPreservesInstructions(
 func TestCodexClientUserAgentPrefersGinRequest(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	request := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	request.Header.Set("User-Agent", "codex-tui/0.154.0")
+	request.Header.Set("User-Agent", "codex-tui/0.180.0")
 	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ginCtx.Request = request
 	ctx := context.WithValue(context.Background(), "gin", ginCtx)
 	headers := http.Header{"User-Agent": []string{"overridden-client/1.0"}}
 
-	if got := codexClientUserAgent(ctx, headers); got != "codex-tui/0.154.0" {
+	if got := codexClientUserAgent(ctx, headers); got != "codex-tui/0.180.0" {
 		t.Fatalf("codexClientUserAgent() = %q, want gin request User-Agent", got)
 	}
 }
@@ -1012,7 +1012,7 @@ func TestOptimizeCodexMultiAgentV2RequestRemovesEncryptionInAdditionalTools(t *t
 			]}
 		]
 	}`)
-	headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+	headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 	cfg := &config.Config{SDKConfig: config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{OptimizeMultiAgentV2: true}}}}
 	got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
 
@@ -1473,7 +1473,7 @@ func TestOptimizeCodexMultiAgentV2RequestWithExtraUserAgents(t *testing.T) {
 		wantOpt   bool
 	}{
 		{name: "configured orca_desktop UA", userAgent: "orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)", wantOpt: true},
-		{name: "built-in codex-tui UA still supported", userAgent: "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)", wantOpt: true},
+		{name: "built-in codex-tui UA still supported", userAgent: "codex-tui/0.180.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.180.0)", wantOpt: true},
 		{name: "prefix collision rejected", userAgent: "orca_desktop_other/1.0", wantOpt: false},
 		{name: "embedded token rejected", userAgent: "proxy orca_desktop/0.177.3", wantOpt: false},
 		{name: "unrelated client rejected", userAgent: "curl/8.7.1", wantOpt: false},

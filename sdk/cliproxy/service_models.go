@@ -29,18 +29,24 @@ func (s *Service) registerModelsForAuth(ctx context.Context, a *coreauth.Auth) b
 // (cancellation, plugin errors, invalid input), so it never by itself
 // proves that models were published.
 func (s *Service) registerModelsForAuthWithCache(ctx context.Context, a *coreauth.Auth, compatCache *openAICompatibilityRegistrationCache) bool {
-	return s.registerModelsForAuthWithConfigAndCache(ctx, s.currentConfig(), a, compatCache)
+	published, _ := s.registerModelsForAuthWithConfigAndCacheOutcome(ctx, s.currentConfig(), a, compatCache, authModelRegistrationOptions{})
+	return published
 }
 
 func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, cfg *config.Config, a *coreauth.Auth, compatCache *openAICompatibilityRegistrationCache) bool {
+	published, _ := s.registerModelsForAuthWithConfigAndCacheOutcome(ctx, cfg, a, compatCache, authModelRegistrationOptions{})
+	return published
+}
+
+func (s *Service) registerModelsForAuthWithConfigAndCacheOutcome(ctx context.Context, cfg *config.Config, a *coreauth.Auth, compatCache *openAICompatibilityRegistrationCache, opts authModelRegistrationOptions) (bool, error) {
 	if a == nil || a.ID == "" {
-		return true
+		return true, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if ctx.Err() != nil {
-		return true
+	if errCtx := ctx.Err(); errCtx != nil {
+		return true, errCtx
 	}
 	// Capture the publication fence before any runtime read or model
 	// resolution: a registration superseded while it is being computed must
@@ -50,14 +56,14 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	if a.Disabled {
 		if s != nil && s.coreManager != nil {
 			if current, ok := s.coreManager.GetByID(a.ID); ok && current != nil && !current.Disabled {
-				return false
+				return false, nil
 			}
 		}
-		return s.unregisterModelsForAuthFenced(a, fence)
+		return s.unregisterModelsForAuthFenced(a, fence), nil
 	}
 	if s != nil && s.coreManager != nil {
 		if current, ok := s.coreManager.GetByID(a.ID); !ok || current == nil || current.Disabled {
-			return true
+			return true, nil
 		}
 	}
 	authKind := a.AuthKind()
@@ -85,13 +91,13 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		}
 	}
 	if !sdkAuth.OAuthProviderEnabled(cfg, provider) {
-		return s.unregisterModelsForAuthFenced(a, fence)
+		return s.unregisterModelsForAuthFenced(a, fence), nil
 	}
-	if handled, published := s.tryRegisterPluginModelsForAuthWithConfigFenced(ctx, cfg, a, fence, provider, authKind, excluded); handled {
-		return published
+	if handled, published, errPlugin := s.tryRegisterPluginModelsForAuthWithConfigFencedOutcome(ctx, cfg, a, fence, provider, authKind, excluded, opts); handled {
+		return published, errPlugin
 	}
-	if ctx.Err() != nil {
-		return true
+	if errCtx := ctx.Err(); errCtx != nil {
+		return true, errCtx
 	}
 	published := true
 	var models []*ModelInfo
@@ -145,7 +151,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				// is pending, including its quota and suspension projections.
 				s.applyAntigravityModelHints(ctx, a, provider, hints, expectedKey, a.RegistrationEpoch, expectedRegEpoch)
 				s.asyncProbeAntigravityCapabilities(ctx, a, provider)
-				return true
+				return true, nil
 			}
 		} else {
 			models = registry.GetAntigravityModels()
@@ -308,12 +314,12 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 							published = s.unregisterModelsForAuthFenced(a, fence)
 						}
 					}
-					return published
+					return published, nil
 				}
 			}
 			if allowConfigCompat {
 				if compat := coreauth.ResolveCatalogOpenAICompatConfig(cfg.OpenAICompatibility, a, compatName); compat != nil && registerCompat(compat) {
-					return published
+					return published, nil
 				}
 			}
 			if isCompatAuth {
@@ -324,12 +330,12 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 					// No matching provider found or models removed entirely; drop any prior registration.
 					published = s.unregisterModelsForAuthFenced(a, fence)
 				}
-				return published
+				return published, nil
 			}
 		}
 	}
-	if ctx.Err() != nil {
-		return true
+	if errCtx := ctx.Err(); errCtx != nil {
+		return true, errCtx
 	}
 	key := provider
 	if key == "" {
@@ -343,8 +349,8 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	}
 	models = publication.ApplyExcludedModels(models, excluded)
 	models = applyOAuthModelAliasForAuth(cfg, provider, authKind, a.Attributes, models)
-	if ctx.Err() != nil {
-		return true
+	if errCtx := ctx.Err(); errCtx != nil {
+		return true, errCtx
 	}
 	models = appendDistinctModels(models, publication.ApplyExcludedModels(staticModels, excluded))
 	if len(models) > 0 {
@@ -353,14 +359,14 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		if strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
 			s.asyncProbeAntigravityCapabilities(ctx, a, key)
 		}
-		return published
+		return published, nil
 	}
 
 	published = s.unregisterModelsForAuthFenced(a, fence)
 	if provider == "antigravity" {
 		s.asyncProbeAntigravityCapabilities(ctx, a, key)
 	}
-	return published
+	return published, nil
 }
 
 // refreshModelRegistrationForAuth re-applies the latest model registration for
