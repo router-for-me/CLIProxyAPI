@@ -3,6 +3,7 @@ package helps
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"io"
 
 	"github.com/MoeForge/moego/ojson"
@@ -75,6 +76,23 @@ func ReadClaudeStreamBootstrap(body io.Reader) ClaudeStreamBootstrap {
 		stream = io.MultiReader(bytes.NewReader(replay), body)
 	}
 	return ClaudeStreamBootstrap{Stream: stream, Held: replay[:heldLen:heldLen], RateLimit: rateLimit}
+}
+
+// PublishFailure records err with the model and usage the held events reported, as the
+// stream loop does for an error that arrives later.
+func (b ClaudeStreamBootstrap) PublishFailure(ctx context.Context, reporter *UsageReporter, err error) {
+	var streamUsage StreamUsageBuffer
+	var event []byte
+	for _, line := range bytes.SplitAfter(b.Held, []byte("\n")) {
+		reporter.ObserveResponseModel(line)
+		streamUsage.ObserveClaudeStream(line)
+		event = append(event, line...)
+		if len(bytes.TrimSpace(line)) == 0 {
+			streamUsage.ObserveClaudeSSEEvent(event)
+			event = event[:0]
+		}
+	}
+	streamUsage.PublishFailure(ctx, reporter, err)
 }
 
 // claudeBootstrapSource remembers the error that ended body. bufio keeps an error that

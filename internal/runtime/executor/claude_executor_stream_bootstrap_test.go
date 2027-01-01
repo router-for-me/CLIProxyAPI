@@ -10,11 +10,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -42,7 +44,7 @@ func executeClaudeBootstrapTestStream(t *testing.T, buffering bool, format sdktr
 	}))
 	t.Cleanup(server.Close)
 	exec := NewClaudeExecutor(&config.Config{Claude: config.ClaudeConfig{StreamBootstrapBuffering: buffering}})
-	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "key-123", "base_url": server.URL}}
+	auth := &cliproxyauth.Auth{ID: t.Name(), Attributes: map[string]string{"api_key": "key-123", "base_url": server.URL}}
 	payload := []byte(`{"model":"claude-opus-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
 	if format != sdktranslator.FormatClaude {
 		payload = []byte(`{"model":"claude-opus-5","messages":[{"role":"user","content":"hi"}],"stream":true}`)
@@ -82,6 +84,34 @@ func TestClaudeStreamBootstrapBufferingFailsOverInStreamRateLimit(t *testing.T) 
 			}
 			if _, errStream := drainClaudeBootstrapTestStream(result); errStream == nil {
 				t.Fatal("buffering off: want the rate limit as an in-stream error")
+			}
+		})
+	}
+}
+
+func TestClaudeStreamBootstrapBufferingKeepsUsageOfFailedAttempt(t *testing.T) {
+	multiLineStart := strings.Replace(claudeBootstrapTestStart, `"message":{`, `"message":`+"\ndata: {", 1)
+	for name, start := range map[string]string{"single line": claudeBootstrapTestStart, "multi-line data": multiLineStart} {
+		t.Run(name, func(t *testing.T) {
+			plugin := &captureAnyProviderUsagePlugin{authID: t.Name(), records: make(chan usage.Record, 4)}
+			usage.RegisterNamedPlugin(t.Name(), plugin)
+			t.Cleanup(func() { usage.RegisterNamedPlugin(t.Name(), noopClaudeUsagePlugin{}) })
+			for _, buffering := range []bool{false, true} {
+				result, err := executeClaudeBootstrapTestStream(t, buffering, sdktranslator.FormatClaude, start+claudeBootstrapTestRateLimit)
+				if (err != nil) != buffering {
+					t.Fatalf("ExecuteStream(buffering=%t) error = %v", buffering, err)
+				}
+				if result != nil {
+					_, _ = drainClaudeBootstrapTestStream(result)
+				}
+				select {
+				case record := <-plugin.records:
+					if !record.Failed || record.Detail.InputTokens != 10 || record.Detail.OutputTokens != 1 {
+						t.Fatalf("buffering=%t: failed = %t with %d input and %d output tokens, want a failure with 10 and 1", buffering, record.Failed, record.Detail.InputTokens, record.Detail.OutputTokens)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("buffering=%t: no usage record", buffering)
+				}
 			}
 		})
 	}

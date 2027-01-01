@@ -426,12 +426,16 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			}
 			// Nothing reached the client yet, so this is the credential's 429, classified
 			// like one on the wire so the request fails over.
+			var errLimit error
 			if fastRequest {
 				header := httpResp.Header.Clone()
 				header.Set("Content-Type", "application/json")
-				return nil, newClaudeFastDirectResponseError(&http.Response{StatusCode: http.StatusTooManyRequests, Header: header}, bootstrap.RateLimit)
+				errLimit = newClaudeFastDirectResponseError(&http.Response{StatusCode: http.StatusTooManyRequests, Header: header}, bootstrap.RateLimit)
+			} else {
+				errLimit = classifyClaudeUpstreamErrorWithCooling(http.StatusTooManyRequests, httpResp.Header, bootstrap.RateLimit, e.modelLevelCooling())
 			}
-			return nil, classifyClaudeUpstreamErrorWithCooling(http.StatusTooManyRequests, httpResp.Header, bootstrap.RateLimit, e.modelLevelCooling())
+			bootstrap.PublishFailure(ctx, reporter, errLimit)
+			return nil, errLimit
 		}
 		decodedBody = struct {
 			io.Reader
