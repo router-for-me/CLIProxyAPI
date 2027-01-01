@@ -78,8 +78,14 @@ func (c *Client) rebalanceCommand(ctx context.Context, address string, args ...a
 	}
 	options.ReadTimeout = -1
 	options.WriteTimeout = -1
-	baseDialer := redis.NewDialer(options)
+	baseDialer := contextRedisDialer(options)
 	options.Dialer = func(dialCtx context.Context, network, dialAddress string) (net.Conn, error) {
+		// The pool can dial on a background context. Cancel that dial, including
+		// a pending TLS handshake, when this command's owner stops waiting.
+		dialCtx, cancelDial := context.WithCancel(dialCtx)
+		defer cancelDial()
+		stop := context.AfterFunc(ctx, cancelDial)
+		defer stop()
 		conn, errDial := baseDialer(dialCtx, network, dialAddress)
 		if errDial != nil {
 			return nil, errDial

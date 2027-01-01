@@ -274,10 +274,12 @@ func TestServiceFailoverSettlesIssuedDispatch(t *testing.T) {
 		reply      string
 		blockProbe bool
 		blockRPop  bool
+		recover    bool
 		wantCode   string
 		ambiguous  bool
 	}{
 		{name: "assigned", reply: fmt.Sprintf("$%d\r\n%s\r\n", len(assigned), assigned)},
+		{name: "brief disconnect", recover: true, reply: fmt.Sprintf("$%d\r\n%s\r\n", len(assigned), assigned)},
 		{name: "empty", reply: "$-1\r\n", wantCode: "auth_not_found"},
 		{name: "disconnect", wantCode: "home_unavailable", ambiguous: true},
 		{name: "blocked RPOP", blockRPop: true, wantCode: "home_unavailable", ambiguous: true},
@@ -315,6 +317,7 @@ func TestServiceFailoverSettlesIssuedDispatch(t *testing.T) {
 				home.ClearCurrent()
 			})
 			client := awaitRebalanceEvent(t, forwarder.bound)
+			awaitRebalanceEvent(t, source.subscribed)
 			registry := manager.HomeExecutionRegistry()
 			pending, errBegin := registry.BeginDispatch()
 			if errBegin != nil {
@@ -347,7 +350,17 @@ func TestServiceFailoverSettlesIssuedDispatch(t *testing.T) {
 				result <- errExecute
 			}()
 			awaitRebalanceEvent(t, source.issued)
-			close(source.migrate) // Lose only the subscription.
+			destination := target
+			if tc.recover {
+				// Only the first subscription should disconnect.
+				source.mu.Lock()
+				source.failoverNodes = ""
+				source.mu.Unlock()
+				destination = source
+			} else if errClose := source.listener.Close(); errClose != nil {
+				t.Fatal(errClose)
+			}
+			close(source.migrate) // The outstanding command connection stays open.
 			if detached := awaitRebalanceEvent(t, forwarder.detached); detached != client {
 				t.Fatal("detached the wrong lifetime")
 			}
@@ -372,10 +385,10 @@ func TestServiceFailoverSettlesIssuedDispatch(t *testing.T) {
 			if ctx.Err() != nil {
 				t.Fatal("dispatch settlement stopped the service")
 			}
-			subscription := awaitRebalanceEvent(t, target.subscribed)
+			subscription := awaitRebalanceEvent(t, destination.subscribed)
 			next := awaitRebalanceEvent(t, forwarder.bound)
 			if next == client || !next.HeartbeatOK() || next.MembershipInstanceID() != client.MembershipInstanceID() {
-				t.Fatal("failed to recover on the standby with the original instance ID")
+				t.Fatal("failed to recover with the original instance ID")
 			}
 			wantRPop := int32(1)
 			if tc.blockProbe {
@@ -391,11 +404,11 @@ func TestServiceFailoverSettlesIssuedDispatch(t *testing.T) {
 				t.Fatalf("takeover=%t drained=%t registry retained=%t", takeover, drained.Load(), retained)
 			}
 			if tc.wantCode == "" {
-				release := awaitRebalanceEvent(t, target.releases)
+				release := awaitRebalanceEvent(t, destination.releases)
 				var frame home.ConcurrencyReleaseFrame
 				if errDecode := json.Unmarshal([]byte(release[2]), &frame); errDecode != nil ||
 					frame.CredentialID != "cred-1" || frame.Model != "test-model" || frame.ReleaseSeq != 1 {
-					t.Fatalf("standby release = %v, error = %v", frame, errDecode)
+					t.Fatalf("release after reconnect = %v, error = %v", frame, errDecode)
 				}
 			}
 		})

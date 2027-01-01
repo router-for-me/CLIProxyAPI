@@ -349,14 +349,29 @@ func (s *Server) homeHeartbeatMiddleware() gin.HandlerFunc {
 				return
 			}
 		}
-		client := home.Current()
-		if client == nil || !client.HeartbeatOK() {
+		if !home.Current().DispatchReady() && !s.waitForHomeReconnect(c) {
 			closeUnconsumedRequestOnAbort(c)
 			c.AbortWithStatus(http.StatusServiceUnavailable)
 			return
 		}
 		c.Next()
 	}
+}
+
+func (s *Server) waitForHomeReconnect(c *gin.Context) bool {
+	if s.handlers == nil || s.handlers.AuthManager == nil || c == nil || c.Request == nil {
+		return false
+	}
+	ctx := home.WithReconnectStart(c.Request.Context(), time.Now())
+	if !s.handlers.AuthManager.WaitForHomeDispatch(ctx) || !home.Current().DispatchReady() {
+		return false
+	}
+	// HTTP admission and credential selection share one wait. Each turn after
+	// a WebSocket upgrade is a separate request on the long-lived connection.
+	if !c.IsWebsocket() {
+		c.Request = c.Request.WithContext(ctx)
+	}
+	return true
 }
 
 func (s *Server) exampleAPIKeySafeModeRequired(cfg *config.Config) bool {

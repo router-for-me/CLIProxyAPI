@@ -69,6 +69,74 @@ func TestHomeSubscriberRetryWaitIsCancellable(t *testing.T) {
 	})
 }
 
+func TestHomeReconnectProbesShareRetryDelay(t *testing.T) {
+	const delay = 75 * time.Millisecond
+	for _, tc := range []struct {
+		name     string
+		pongOn   int
+		silent   bool
+		attempts int
+	}{
+		{name: "immediate recovery", pongOn: 1, attempts: 1},
+		{name: "brief outage", pongOn: 2, attempts: 2},
+		{name: "refused", attempts: 2},
+		{name: "silent", silent: true, attempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start, source := time.Now(), home.New(config.HomeConfig{})
+				var attempts int
+				var stopped bool
+				candidate := waitForHomeReconnect(t.Context(), delay, func(ctx context.Context) *home.Client {
+					attempts++
+					if elapsed := time.Since(start); elapsed != time.Duration(attempts-1)*delay*2/3 {
+						t.Errorf("probe %d at %v", attempts, elapsed)
+					}
+					if tc.silent {
+						<-ctx.Done()
+						stopped = true
+						return source // A late success cannot change the selected target.
+					}
+					if attempts == tc.pongOn {
+						return source
+					}
+					return nil
+				})
+				synctest.Wait()
+				if elapsed := time.Since(start); elapsed != delay || attempts != tc.attempts || stopped != tc.silent {
+					t.Fatalf("elapsed=%v attempts=%d stopped=%t", elapsed, attempts, stopped)
+				}
+				if (candidate == source) != (tc.pongOn != 0) {
+					t.Fatalf("unexpected source selection: %t", candidate == source)
+				}
+			})
+		})
+	}
+}
+
+func TestHomeReconnectCancelsProbeOnShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		start := time.Now()
+		done := make(chan *home.Client, 1)
+		stopped := make(chan struct{})
+		go func() {
+			done <- waitForHomeReconnect(ctx, homeSubscriberFailoverInitial, func(probeCtx context.Context) *home.Client {
+				<-probeCtx.Done()
+				close(stopped)
+				return nil
+			})
+		}()
+		synctest.Wait()
+		cancel()
+		<-stopped
+		if candidate := <-done; candidate != nil || time.Since(start) != 0 {
+			t.Fatal("shutdown did not interrupt the retry window")
+		}
+	})
+}
+
 func TestHomeSubscriberFailoverStillBacksOff(t *testing.T) {
 	var backoff homeSubscriberRetryBackoff
 	for i, want := range []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond} {

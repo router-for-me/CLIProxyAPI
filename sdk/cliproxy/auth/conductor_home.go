@@ -46,18 +46,39 @@ const (
 
 // HomeDispatchBundle is the immutable client and registry pair for one Home lifetime.
 type HomeDispatchBundle struct {
-	client     homeAuthDispatcher
-	registry   *executionregistry.Registry
-	generation uint64
+	client   homeAuthDispatcher
+	registry *executionregistry.Registry
+}
+
+// A single snapshot pairs the current bundle with the next publication.
+// The publishing goroutine alone closes nextPublication, after swapping in its successor.
+type homeDispatchState struct {
+	bundle          *HomeDispatchBundle
+	generation      uint64
+	nextPublication chan struct{}
+	done            <-chan struct{}
 }
 
 // PublishHomeDispatch publishes the selectable Home lifetime as one atomic bundle.
 func (m *Manager) PublishHomeDispatch(client homeAuthDispatcher, registry *executionregistry.Registry, generation uint64) *HomeDispatchBundle {
+	return m.PublishManagedHomeDispatch(nil, client, registry, generation)
+}
+
+// PublishManagedHomeDispatch allows requests to wait for the next publication
+// while the same supervisor is running. Standalone dispatchers pass a nil context.
+func (m *Manager) PublishManagedHomeDispatch(supervisor context.Context, client homeAuthDispatcher, registry *executionregistry.Registry, generation uint64) *HomeDispatchBundle {
 	if m == nil || client == nil || registry == nil {
 		return nil
 	}
-	bundle := &HomeDispatchBundle{client: client, registry: registry, generation: generation}
-	m.homeDispatchBundle.Store(bundle)
+	bundle := &HomeDispatchBundle{client: client, registry: registry}
+	state := &homeDispatchState{bundle: bundle, generation: generation}
+	if supervisor != nil {
+		state.done = supervisor.Done()
+		state.nextPublication = make(chan struct{})
+	}
+	if previous := m.homeDispatch.Swap(state); previous != nil && previous.nextPublication != nil {
+		close(previous.nextPublication)
+	}
 	return bundle
 }
 
@@ -66,7 +87,17 @@ func (m *Manager) ClearHomeDispatchBundle(bundle *HomeDispatchBundle) bool {
 	if m == nil || bundle == nil {
 		return false
 	}
-	return m.homeDispatchBundle.CompareAndSwap(bundle, nil)
+	state := m.homeDispatch.Load()
+	if state == nil || state.bundle != bundle {
+		return false
+	}
+	var detached *homeDispatchState
+	if state.nextPublication != nil {
+		// Preserve the same notification for requests arriving on either side
+		// of detach, without retaining the old client or registry.
+		detached = &homeDispatchState{generation: state.generation, nextPublication: state.nextPublication, done: state.done}
+	}
+	return m.homeDispatch.CompareAndSwap(state, detached)
 }
 
 // HomeDispatchBundle returns the active Home lifetime bundle.
@@ -74,14 +105,99 @@ func (m *Manager) HomeDispatchBundle() *HomeDispatchBundle {
 	if m == nil {
 		return nil
 	}
-	return m.homeDispatchBundle.Load()
+	if state := m.homeDispatch.Load(); state != nil {
+		return state.bundle
+	}
+	return nil
+}
+
+func (s *homeDispatchState) ready() bool {
+	if s == nil || s.bundle == nil {
+		return false
+	}
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	if client, ok := s.bundle.client.(interface{ DispatchReady() bool }); ok {
+		return client.DispatchReady()
+	}
+	return s.bundle.client.HeartbeatOK()
+}
+
+const homeReconnectWait = 300 * time.Millisecond
+
+// WaitForHomeDispatch waits only for a previously published supervisor to
+// reconnect. It neither acquires a credential nor registers a pending dispatch.
+func (m *Manager) WaitForHomeDispatch(ctx context.Context) bool {
+	if m == nil || !m.HomeEnabled() {
+		return false
+	}
+	_, err := m.homeDispatchForRequest(ctx, true)
+	return err == nil
+}
+
+func (m *Manager) homeDispatchForRequest(ctx context.Context, wait bool) (*HomeDispatchBundle, error) {
+	if m == nil {
+		return nil, homeDispatchUnavailable(nil)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	state := m.homeDispatch.Load()
+	if state.ready() {
+		return state.bundle, nil
+	}
+	if !wait || state == nil || state.nextPublication == nil || !m.HomeEnabled() {
+		return nil, homeDispatchUnavailable(state)
+	}
+
+	start := home.ReconnectStart(ctx)
+	if start.IsZero() {
+		start = time.Now()
+	}
+	deadline := start.Add(homeReconnectWait)
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-state.done:
+			return nil, homeDispatchUnavailable(state)
+		case <-timer.C:
+			return nil, homeDispatchUnavailable(state)
+		case <-state.nextPublication:
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		next := m.homeDispatch.Load()
+		if next == nil || next.nextPublication == nil || next.generation != state.generation || next.done != state.done || !m.HomeEnabled() {
+			break
+		}
+		state = next
+		if state.ready() && time.Now().Before(deadline) {
+			return state.bundle, nil
+		}
+	}
+	return nil, homeDispatchUnavailable(state)
+}
+
+func homeDispatchUnavailable(state *homeDispatchState) error {
+	message := "home dispatch bundle unavailable"
+	if state != nil && state.bundle != nil {
+		message = "home control center unavailable"
+	}
+	return &Error{Code: "home_unavailable", Message: message, HTTPStatus: http.StatusServiceUnavailable}
 }
 
 // AuthorizeHomeLocalExecutor uses the currently attached Home lifetime for the
 // authorization and returns its validity check for the executor.
 func (m *Manager) AuthorizeHomeLocalExecutor(ctx context.Context, model string, headers http.Header, query url.Values) (home.LocalExecutorDecision, func() bool, error) {
-	bundle := m.HomeDispatchBundle()
-	if bundle == nil || !bundle.client.HeartbeatOK() {
+	bundle, errDispatch := m.homeDispatchForRequest(ctx, true)
+	if errDispatch != nil {
 		return home.LocalExecutorDecision{}, nil, errors.New("home control center unavailable")
 	}
 	valid := func() bool { return m.HomeEnabled() && m.HomeDispatchBundle() == bundle && bundle.client.HeartbeatOK() }
@@ -1250,15 +1366,15 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		}
 	}
 
-	bundle := m.HomeDispatchBundle()
-	if bundle == nil || bundle.client == nil || bundle.registry == nil {
-		return nil, &Error{Code: "home_unavailable", Message: "home dispatch bundle unavailable", HTTPStatus: http.StatusServiceUnavailable}
+	// Only the first acquisition may wait. Never park a pending dispatch or
+	// replay a request already sent to Home during a lifetime transition.
+	first := retryRound == 0 && homeAuthCountFromMetadata(opts.Metadata) == 1
+	bundle, errDispatch := m.homeDispatchForRequest(ctx, first)
+	if errDispatch != nil {
+		return nil, errDispatch
 	}
 	client := bundle.client
 	registry := bundle.registry
-	if !client.HeartbeatOK() {
-		return nil, &Error{Code: "home_unavailable", Message: "home control center unavailable", HTTPStatus: http.StatusServiceUnavailable}
-	}
 	if pinnedAuthID != "" {
 		if _, excluded := excludedAuthIDs[pinnedAuthID]; excluded {
 			return nil, &Error{Code: "auth_not_found", Message: "pinned auth is unavailable in the current retry round", HTTPStatus: http.StatusServiceUnavailable}

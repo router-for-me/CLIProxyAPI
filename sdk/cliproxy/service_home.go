@@ -493,7 +493,7 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 		close(supervisor.done)
 	}()
 
-	var previousClient *home.Client
+	nextClient := home.New(homeCfg)
 	var retryBackoff homeSubscriberRetryBackoff
 	registry := executionregistry.New()
 	cancelBound := atomic.Int64{}
@@ -517,12 +517,7 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 	for homeCtx.Err() == nil {
 		supervisor.setPublisherCompletion(nil)
 		supervisor.publishedAt.Store(nil)
-		client := previousClient
-		if client == nil {
-			client = home.New(homeCfg)
-		} else {
-			client = client.NewLifetime()
-		}
+		client := nextClient
 		client.SetManagedLifetime(true)
 		releaseCtx, releaseCancel := context.WithCancel(context.WithoutCancel(homeCtx))
 		releaseFlusher.SetConfigProvider(client.LimiterConfig)
@@ -627,16 +622,28 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 				releaseFlusher = home.NewReleaseFlusher(nil, nil)
 				registry.SetReleaseSink(releaseFlusher.MarkDirty)
 			}
-			retryDelay := retryBackoff.afterLifetime(client, errRun, mustDrain, supervisor.publishedAt.Load(), endedAt, rand.Float64())
+			publishedAt := supervisor.publishedAt.Load()
+			retryDelay := retryBackoff.afterLifetime(client, errRun, mustDrain, publishedAt, endedAt, rand.Float64())
 			if plannedRebalance {
 				log.Info("home config subscription reconnecting for load balance")
 			} else {
 				log.Warnf("home config subscription lifetime ended; retrying in %s: %v", retryDelay, errRun)
 			}
-			if retryDelay > 0 && !waitForHomeSubscriberRetry(homeCtx, retryDelay) {
+			// Only the first fast retry after a stable period may stay on the
+			// source. A short-lived recovery keeps the backoff above that tier.
+			var probe func(context.Context) *home.Client
+			if !plannedRebalance && !mustDrain && publishedAt != nil && retryBackoff.delay == homeSubscriberFailoverInitial {
+				probe = client.ReconnectProbe()
+			}
+			nextClient = waitForHomeReconnect(homeCtx, retryDelay, probe)
+			if homeCtx.Err() != nil {
 				return
 			}
-			previousClient = client
+			if nextClient == nil {
+				nextClient = client.NewLifetime()
+			} else {
+				log.Info("home responded during retry backoff; reconnecting to the same node")
+			}
 			continue
 		}
 
@@ -727,10 +734,10 @@ func (s *Service) runHomeConfigWorkerWithSupervisor(lifetimeCtx, homeCtx context
 				s.homeClient = client
 				s.homeRegistry = registry
 				s.homeDrainBound = time.Duration(cancelBound.Load())
-				if s.coreManager != nil {
-					s.homeDispatchBundle = s.coreManager.PublishHomeDispatch(client, registry, generation)
-				}
 				home.SetCurrent(client)
+				if s.coreManager != nil {
+					s.homeDispatchBundle = s.coreManager.PublishManagedHomeDispatch(homeCtx, client, registry, generation)
+				}
 				if s.homeLogForwarder == nil {
 					s.homeLogForwarder = startHomeLogForwarder(0)
 				}

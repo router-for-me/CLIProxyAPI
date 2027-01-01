@@ -263,6 +263,123 @@ func TestRollingRestartBeforeClusterBroadcast(t *testing.T) {
 	})
 }
 
+func TestReconnectProbeUsesServingPeerAndKeepsStandbyPinned(t *testing.T) {
+	peer, commands := newRedisCommandTestClient(t, failoverTestReply)
+	peer.testOperationTimeout = homeRedisOperationTimeout
+	peer.seedHost, peer.seedPort = "seed", 8327
+	peer.homeCfg.DisableClusterDiscovery = false
+	peer.releaseReady = true
+	peer.markMembershipTakeoverEligible()
+	serving, _ := peer.addr()
+	if ok, target := peer.failoverAfterReconnectFailure(io.EOF); !ok || target != "seed:8327" {
+		t.Fatalf("unexpected standby: %s", target)
+	}
+	peer.Close()
+	probe := peer.ReconnectProbe()
+	if probe == nil {
+		t.Fatal("missing probe for unexpected disconnect")
+	}
+	preferred := probe(t.Context())
+	if preferred == nil {
+		t.Fatal("PONG did not select the previous Home")
+	}
+	t.Cleanup(preferred.Close)
+	if got, _ := preferred.addr(); got != serving || preferred.MembershipInstanceID() != peer.MembershipInstanceID() ||
+		recoveryState(preferred.recoveryState.Load()) != recoveryStateSwitchingTakeover || preferred.failedHomes[serving] {
+		t.Fatalf("unexpected source recovery: %s", got)
+	}
+	if preferred.DispatchReady() || preferred.releaseReady || peer.DispatchReady() {
+		t.Fatal("probe bypassed full subscription activation")
+	}
+	if got, _ := peer.NewLifetime().addr(); got != "seed:8327" || !peer.failedHomes[serving] {
+		t.Fatalf("probe modified fallback state: %s", got)
+	}
+	for _, name := range []string{"GET", "SUBSCRIBE", "RPOP"} {
+		if cmd := findRedisCommand(commands.All(), name); cmd != nil {
+			t.Fatalf("probe issued %s", name)
+		}
+	}
+	if cmd := findRedisCommand(commands.All(), "PING"); len(cmd) != 1 {
+		t.Fatalf("expected an independent PING, got %v", cmd)
+	}
+}
+
+func TestReconnectProbeSkipsUnsafeOrUnprovenHomes(t *testing.T) {
+	for _, name := range []string{"bootstrap", "timeout", "legacy", "ambiguous", "disabled", "no standby", "failed handoff"} {
+		t.Run(name, func(t *testing.T) {
+			client := New(config.HomeConfig{Enabled: true, Host: "seed", Port: 8327})
+			client.releaseReady = name != "bootstrap"
+			client.homeCfg.DisableClusterDiscovery = name == "disabled"
+			client.legacyMembership = name == "legacy"
+			if name != "no standby" {
+				client.clusterNodes = []clusterNode{{IP: "peer", Port: 8327}}
+			}
+			err := io.EOF
+			switch name {
+			case "timeout":
+				err = context.DeadlineExceeded
+			case "failed handoff":
+				err = &rebalancePreflightError{target: "other:8327", probe: io.EOF, report: io.EOF}
+			}
+			client.failoverAfterReconnectFailure(err)
+			if name == "ambiguous" {
+				client.AbortAmbiguousDispatch()
+			}
+			if client.ReconnectProbe() != nil {
+				t.Fatal("unexpected reconnect probe")
+			}
+		})
+	}
+}
+
+func TestReconnectProbeCancellationClosesStalledTLSHandshake(t *testing.T) {
+	listener, errListen := net.Listen("tcp", "127.0.0.1:0")
+	if errListen != nil {
+		t.Fatal(errListen)
+	}
+	defer func() { _ = listener.Close() }()
+	client := New(config.HomeConfig{
+		Enabled: true, Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port,
+		TLS: config.HomeTLSConfig{Enable: true},
+	})
+	client.clusterNodes = []clusterNode{{IP: "peer", Port: 8327}}
+	client.releaseReady = true
+	client.markMembershipTakeoverEligible()
+	client.testOperationTimeout = 30 * time.Second
+	client.failoverAfterReconnectFailure(io.EOF)
+	probe := client.ReconnectProbe()
+	if probe == nil {
+		t.Fatal("missing probe")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan *Client, 1)
+	go func() { result <- probe(ctx) }()
+	conn, errAccept := listener.Accept()
+	if errAccept != nil {
+		t.Fatal(errAccept)
+	}
+	defer func() { _ = conn.Close() }()
+	// Wait for ClientHello and leave the handshake incomplete.
+	if _, errRead := io.ReadFull(conn, make([]byte, 1)); errRead != nil {
+		t.Fatal(errRead)
+	}
+	closed := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, conn)
+		close(closed)
+	}()
+	cancel()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled probe retained a TLS handshake connection")
+	}
+	if candidate := <-result; candidate != nil {
+		t.Fatal("canceled handshake selected a candidate")
+	}
+}
+
 func TestFastFailoverRequiresTransportLoss(t *testing.T) {
 	for _, tc := range []struct {
 		err       error

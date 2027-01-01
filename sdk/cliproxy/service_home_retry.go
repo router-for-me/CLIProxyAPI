@@ -1,6 +1,7 @@
 package cliproxy
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -56,4 +57,46 @@ func (b *homeSubscriberRetryBackoff) next(healthyFor, initial, maximum time.Dura
 	b.delay = min(max(initial, b.delay*2), maximum)
 	// Equal jitter keeps a nonzero quiet period even when failures are immediate.
 	return b.delay/2 + time.Duration(random*float64(b.delay/2))
+}
+
+// waitForHomeReconnect spends only the existing retry delay. A fast failure
+// leaves room for one more PING after a brief outage. A silent peer never
+// holds up the standby or causes two concurrent probes.
+func waitForHomeReconnect(ctx context.Context, delay time.Duration, probe func(context.Context) *home.Client) *home.Client {
+	if delay <= 0 {
+		return nil
+	}
+	if probe == nil {
+		waitForHomeSubscriberRetry(ctx, delay)
+		return nil
+	}
+	retryAt := time.Now().Add(delay)
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	result := make(chan *home.Client, 1)
+	go func() {
+		if probeCtx.Err() != nil || !time.Now().Before(retryAt) {
+			return
+		}
+		candidate := probe(probeCtx)
+		if candidate == nil {
+			secondAt := retryAt.Add(-delay / 3)
+			if !waitForHomeSubscriberRetry(probeCtx, time.Until(secondAt)) || !time.Now().Before(retryAt) {
+				return
+			}
+			candidate = probe(probeCtx)
+		}
+		if candidate != nil && time.Now().Before(retryAt) {
+			result <- candidate
+		}
+	}()
+	if !waitForHomeSubscriberRetry(ctx, time.Until(retryAt)) {
+		return nil
+	}
+	select {
+	case candidate := <-result:
+		return candidate
+	default:
+		return nil
+	}
 }

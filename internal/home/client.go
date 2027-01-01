@@ -232,6 +232,7 @@ type Client struct {
 	reconnectFailures    int
 	failedHomes          map[string]bool
 	fastFailover         bool
+	reconnectSource      clusterNode
 	balance              clusterBalanceState
 	latency              *clusterLatencyHistory
 }
@@ -252,6 +253,10 @@ func (c *Client) NewLifetime() *Client {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.newLifetimeLocked()
+}
+
+func (c *Client) newLifetimeLocked() *Client {
 	next := &Client{
 		homeCfg:              c.homeCfg,
 		seedHost:             c.seedHost,
@@ -326,6 +331,11 @@ func (c *Client) HeartbeatOK() bool {
 		return false
 	}
 	return c.heartbeatOK.Load()
+}
+
+// DispatchReady also excludes a fenced membership that can still send releases.
+func (c *Client) DispatchReady() bool {
+	return c != nil && !c.dispatchFenced.Load() && c.HeartbeatOK()
 }
 
 // FenceDispatch stops new credential acquisitions while preserving transports and final concurrency releases.
@@ -980,11 +990,36 @@ func (c *Client) FastFailover() bool {
 	return c.fastFailover
 }
 
+// ReconnectProbe returns a read-only check of the last acknowledged Home.
+// A PONG selects a fresh, pinned lifetime. It never reopens the fenced client
+// or changes the standby selected for a failed or late probe.
+func (c *Client) ReconnectProbe() func(context.Context) *Client {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	source := c.reconnectSource
+	if !c.fastFailover || source.IP == "" || c.legacyMembership || c.ambiguousDispatch.Load() {
+		return nil
+	}
+	candidate := c.newLifetimeLocked()
+	candidate.homeCfg.Host, candidate.homeCfg.Port = source.IP, source.Port
+	delete(candidate.failedHomes, clusterNodeAddress(source))
+	return func(ctx context.Context) *Client {
+		reply, errPing := candidate.rebalanceCommand(ctx, "", "PING")
+		if errPing != nil || reply != "PONG" {
+			return nil
+		}
+		return candidate
+	}
+}
+
 // homeErr is nil for a local failure with no Home transport error.
 func (c *Client) markReconnectFailure(reason string, homeErr error) {
 	from, _ := c.addr()
 	if switched, addr := c.failoverAfterReconnectFailure(homeErr); switched {
-		log.Warnf("home %s failed at %s; switching to %s", reason, from, addr)
+		log.Warnf("home %s failed at %s; selected failover target %s", reason, from, addr)
 	}
 }
 
@@ -998,12 +1033,14 @@ func (c *Client) failoverAfterReconnectFailure(err error) (bool, string) {
 		err = preflight.report
 	}
 	var opErr *net.OpError
-	transport := isTimeoutError(err) || errors.As(err, &opErr) || errors.Is(err, io.EOF) ||
+	timeout := isTimeoutError(err)
+	transport := timeout || errors.As(err, &opErr) || errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.fastFailover = false
+	c.reconnectSource = clusterNode{}
 	if !c.clusterDiscoveryEnabledLocked() || c.ambiguousDispatch.Load() || errors.Is(err, net.ErrClosed) {
 		c.reconnectFailures = 0
 		return false, ""
@@ -1025,6 +1062,11 @@ func (c *Client) failoverAfterReconnectFailure(err error) (bool, string) {
 		return false, ""
 	}
 	c.reconnectFailures = 0
+	// A liveness timeout has already allowed time for transient loss. Only
+	// unexpected disconnects of an established subscription need a second look.
+	if transport && !timeout && preflight == nil && c.releaseReady {
+		c.reconnectSource = clusterNode{IP: strings.TrimSpace(c.homeCfg.Host), Port: c.homeCfg.Port}
+	}
 	return c.switchToNextNodeLocked(transport)
 }
 
@@ -1886,7 +1928,7 @@ func (c *Client) RPushPluginStatus(ctx context.Context, payload []byte) error {
 	// Plugin cancellation owns only this command's transport, never dispatch or release connections.
 	baseDialer := options.Dialer
 	if baseDialer == nil {
-		baseDialer = pluginSyncDialer(options)
+		baseDialer = contextRedisDialer(options)
 	}
 	options.Dialer = func(dialCtx context.Context, network, address string) (net.Conn, error) {
 		conn, errDial := baseDialer(dialCtx, network, address)
@@ -2006,7 +2048,7 @@ func newPluginSyncCommandClient(ctx context.Context, template *redis.Options) *r
 	options.MaintNotificationsConfig = &maintnotifications.Config{Mode: maintnotifications.ModeDisabled}
 	baseDialer := options.Dialer
 	if baseDialer == nil {
-		baseDialer = pluginSyncDialer(options)
+		baseDialer = contextRedisDialer(options)
 	}
 	options.Dialer = func(dialCtx context.Context, network string, address string) (net.Conn, error) {
 		conn, errDial := baseDialer(dialCtx, network, address)
@@ -2020,7 +2062,8 @@ func newPluginSyncCommandClient(ctx context.Context, template *redis.Options) *r
 	return redis.NewClient(options)
 }
 
-func pluginSyncDialer(options *redis.Options) func(context.Context, string, string) (net.Conn, error) {
+// contextRedisDialer keeps both the TCP dial and the TLS handshake cancellable.
+func contextRedisDialer(options *redis.Options) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network string, address string) (net.Conn, error) {
 		dialer := &net.Dialer{Timeout: options.DialTimeout, KeepAlive: 5 * time.Minute}
 		conn, errDial := dialer.DialContext(ctx, network, address)
