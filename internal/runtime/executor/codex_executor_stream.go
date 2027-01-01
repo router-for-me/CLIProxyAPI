@@ -337,9 +337,11 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 
 	sawOutputDelta := false
+	diag := helps.NewCodexSSEDiagnostics(ctx)
 	if buffering {
 		for scanner.Scan() {
 			line := scanner.Bytes()
+			diag.ObserveLine(line)
 			if budgetExhausted {
 				helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap %s exhausted after %d lines / %d bytes / %v, releasing stream without overload probing", exhaustedReason, bufferedFrames, bufferedBytes, nowCodexBootstrap().Sub(bootstrapStart))
 				initialChunks = nil
@@ -481,6 +483,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 
 		if !streamStarted && bootstrapTerminalErr == nil {
 			closeBootstrapBody()
+			diag.End(scanner.Err())
 			if errScan := scanner.Err(); errScan != nil {
 				// A cancelled downstream request must not be recorded as an upstream failure or
 				// penalise the credential; mirror the unbuffered goroutine's guard.
@@ -558,6 +561,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		}()
 		for scanner.Scan() {
 			line := scanner.Bytes()
+			diag.ObserveLine(line)
 			var translatedLine []byte
 			terminalSuccess := false
 			isIncompleteEvent := false
@@ -647,6 +651,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				return
 			}
 		}
+		diag.End(scanner.Err())
 		if errScan := scanner.Err(); errScan != nil {
 			if ctx.Err() != nil {
 				return
