@@ -193,6 +193,7 @@ func PrepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, heade
 }
 
 func prepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, enabled, homeEnabled bool, extraUserAgents ...string) (bool, bool) {
+	clearPreparedCodexToolDefinitions(ctx)
 	if !codexMultiAgentV2ClientEnabled(ctx, headers, enabled, extraUserAgents...) {
 		return false, false
 	}
@@ -205,7 +206,10 @@ func prepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, heade
 		return false, true
 	}
 
-	return prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, homeEnabled, messageToolPaths), true
+	originals := capturePreparedCodexToolDefinitions(doc, ctx, messageToolPaths)
+	changed := prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, homeEnabled, messageToolPaths)
+	rememberPreparedCodexToolDefinitions(doc, ctx, originals)
+	return changed, true
 }
 
 func prepareCodexMultiAgentV2ToolsWithPathsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, homeEnabled bool, messageToolPaths []string) bool {

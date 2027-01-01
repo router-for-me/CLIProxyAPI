@@ -338,6 +338,8 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	if len(original) == 0 {
 		original = req.Payload
 	}
+	original, req.Payload = helps.RestoreCopilotNativeCollaborationTools(ctx, from, to, baseModel, original, req.Payload)
+	opts.OriginalRequest = original
 	turnMode := helps.CopilotFixedModel
 	if resolved.credential != "" {
 		turnMode = helps.CopilotAutoInference
