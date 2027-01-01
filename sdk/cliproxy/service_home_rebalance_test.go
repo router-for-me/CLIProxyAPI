@@ -37,7 +37,9 @@ type rebalanceAdmissionHome struct {
 	pluginTasks    atomic.Bool
 	blockNextProbe atomic.Bool
 	releases       chan []string
+	leaves         chan []string
 	releaseACK     <-chan struct{}
+	rejectRelease  bool
 	issued         chan struct{}
 	transportEnded chan struct{}
 	rpops          atomic.Int32
@@ -95,6 +97,7 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 	defer s.workers.Done()
 	s.mu.Lock()
 	failoverNodes, dispatchReply := s.failoverNodes, s.dispatchReply
+	leaves, rejectRelease := s.leaves, s.rejectRelease
 	s.mu.Unlock()
 	defer func() {
 		_ = conn.Close()
@@ -103,6 +106,10 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 		s.mu.Unlock()
 	}()
 	reader := bufio.NewReader(conn)
+	cancelBound := "5s"
+	if failoverNodes != "" || rejectRelease {
+		cancelBound = "500ms"
+	}
 	for {
 		args, errRead := readRegistryTestRedisCommand(reader)
 		if errRead != nil {
@@ -113,11 +120,10 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 		case "HELLO":
 			reply = "%6\r\n$6\r\nserver\r\n$5\r\nredis\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
 		case "GET":
-			cancelBound := "5s"
-			if failoverNodes != "" {
-				cancelBound = "500ms"
-			}
 			payload := "credential-concurrency:\n  lifecycle-config-revision: 1\n  cpa-heartbeat-timeout: 10s\n  cpa-cancel-bound: " + cancelBound + "\n"
+			if leaves != nil {
+				payload += "home-heartbeat-protocol: 1\nhome-membership-leave-protocol: 1\n"
+			}
 			if args[1] != "config" {
 				payload = "[]"
 				if args[1] == "plugin-tasks" && s.pluginTasks.Load() {
@@ -126,6 +132,11 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 			}
 			reply = fmt.Sprintf("$%d\r\n%s\r\n", len(payload), payload)
 		case "CLUSTER":
+			if args[1] == "LEAVE" && leaves != nil {
+				leaves <- args
+				_, _ = io.WriteString(conn, "+OK\r\n")
+				continue
+			}
 			payload := `{"ok":true,"nodes":[]}`
 			if args[1] == "BALANCE" {
 				payload = `{"ok":true}`
@@ -152,6 +163,10 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 						return
 					}
 				}
+				if rejectRelease {
+					reply = "-ERR release rejected\r\n"
+					break
+				}
 			}
 			reply = ":1\r\n"
 		case "SUBSCRIBE":
@@ -174,6 +189,11 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 			}
 			if _, errWrite := io.WriteString(conn, "*3\r\n$9\r\nsubscribe\r\n$6\r\nconfig\r\n:1\r\n"); errWrite != nil {
 				return
+			}
+			if leaves != nil {
+				_, _ = io.WriteString(conn, "*3\r\n$7\r\nmessage\r\n$12\r\nhome-leave/1\r\n$7\r\nreceipt\r\n")
+				// A live update cannot renegotiate the subscription's receipt.
+				writeRegistryTestMessage(conn, "credential-concurrency:\n  lifecycle-config-revision: 1\n  cpa-heartbeat-timeout: 10s\n  cpa-cancel-bound: "+cancelBound+"\n")
 			}
 			if failoverNodes != "" {
 				select {

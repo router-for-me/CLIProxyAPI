@@ -26,6 +26,7 @@ func (c *Client) updateSchedulerProtocol(raw []byte) error {
 	var features struct {
 		SchedulerProtocol int64 `yaml:"home-scheduler-protocol"`
 		HeartbeatProtocol int   `yaml:"home-heartbeat-protocol"`
+		LeaveProtocol     int   `yaml:"home-membership-leave-protocol"`
 		Decisions         bool  `yaml:"home-decisions"`
 	}
 	if errDecode := yaml.Unmarshal(raw, &features); errDecode != nil {
@@ -33,6 +34,7 @@ func (c *Client) updateSchedulerProtocol(raw []byte) error {
 	}
 	c.decisions.Store(features.Decisions)
 	c.clientHeartbeat.Store(features.HeartbeatProtocol == 1)
+	c.membershipLeave.Store(features.LeaveProtocol == 1)
 	c.schedulerProtocol.Store(features.SchedulerProtocol)
 	return nil
 }

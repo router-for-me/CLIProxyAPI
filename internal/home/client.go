@@ -55,6 +55,7 @@ const (
 	credentialConcurrencyNodeHeartbeatTimeout = 20 * time.Second
 	redisChannelCluster                       = "cluster"
 	clientHeartbeatV1                         = "home-heartbeat/1"
+	membershipLeaveV1                         = "home-leave/1"
 )
 
 const pluginSyncUnsupportedErrorType = "plugin_sync_unsupported"
@@ -210,9 +211,11 @@ type Client struct {
 	releaseReady bool
 	// A live config push cannot change the revision negotiated at SUBSCRIBE.
 	membershipRevision int64
+	leaveToken         string
 
 	schedulerProtocol atomic.Int64
 	clientHeartbeat   atomic.Bool
+	membershipLeave   atomic.Bool
 	decisions         atomic.Bool
 	heartbeatOK       atomic.Bool
 	dispatchFenced    atomic.Bool
@@ -358,6 +361,7 @@ func (c *Client) Close() {
 	c.releaseFenced.Store(true)
 	c.heartbeatOK.Store(false)
 	c.mu.Lock()
+	c.leaveToken = ""
 	commandClient, subscriptionClient, connections := c.detachClientsLocked()
 	releaseClient := c.release
 	c.release = nil
@@ -380,6 +384,7 @@ func (c *Client) closeBootstrapPools() {
 	c.heartbeatOK.Store(false)
 	c.mu.Lock()
 	c.releaseReady = false
+	c.leaveToken = ""
 	commandClient, subscriptionClient, connections := c.detachClientsLocked()
 	c.mu.Unlock()
 	closeDetachedClients(commandClient, subscriptionClient, connections)
@@ -2398,6 +2403,12 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		heartbeatPayload = clientHeartbeatV1
 		subscribeArgs = append(subscribeArgs, heartbeatPayload)
 	}
+	// Only a versioned, managed subscription can request a leave receipt.
+	// Older Homes see exactly their original SUBSCRIBE arguments.
+	leave := len(args) >= 3 && heartbeatPayload != "" && c.membershipLeave.Load() && c.managedLifetime()
+	if leave {
+		subscribeArgs = append(subscribeArgs, membershipLeaveV1)
+	}
 	// Client.Subscribe discards the initial dial/write error when passed channels.
 	pubsub := sub.Subscribe(ctx)
 	if errSubscribe := pubsub.Subscribe(ctx, subscribeArgs...); errSubscribe != nil {
@@ -2407,7 +2418,16 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		return c.endConfigSubscriberLifetimeWithSubscription(errSubscribe, pubsub, "subscribe failure")
 	}
 
-	if errACK := receiveSubscriptionACKs(ctx, pubsub, receiveTimeout, args[:1]); errACK != nil {
+	errACK := receiveSubscriptionACKs(ctx, pubsub, receiveTimeout, args[:1])
+	if leave && IsLegacyMembershipProtocolError(errACK) && ctx.Err() == nil {
+		// A rolling downgrade can replace Home between GET and SUBSCRIBE.
+		// Only an explicit arity rejection proves no membership was created.
+		leave = false
+		if errACK = pubsub.Subscribe(ctx, subscribeArgs[:len(subscribeArgs)-1]...); errACK == nil {
+			errACK = receiveSubscriptionACKs(ctx, pubsub, receiveTimeout, args[:1])
+		}
+	}
+	if errACK != nil {
 		if ctx.Err() == nil {
 			c.markReconnectFailure("subscribe", errACK)
 		}
@@ -2520,6 +2540,15 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 							return
 						}
 					}
+					continue
+				}
+				if msg, ok := event.(*redis.Message); leave && ok && msg != nil && msg.Channel == membershipLeaveV1 {
+					if len(msg.Payload) > 0 && len(msg.Payload) <= 128 {
+						c.mu.Lock()
+						c.leaveToken = msg.Payload
+						c.mu.Unlock()
+					}
+					leave = false
 					continue
 				}
 				select {

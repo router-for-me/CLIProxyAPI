@@ -96,8 +96,12 @@ func (c *Client) canExecuteRebalanceLocked() bool {
 		recoveryState(c.recoveryState.Load()) == recoveryStateStable && !c.balance.moving
 }
 
-// rebalanceCommand owns a cancellable transport independent of issued dispatches.
 func (c *Client) rebalanceCommand(ctx context.Context, address string, args ...any) (string, error) {
+	return c.controlCommand(ctx, address, "rebalance", args...)
+}
+
+// controlCommand owns a cancellable transport independent of issued dispatches.
+func (c *Client) controlCommand(ctx context.Context, address, operation string, args ...any) (string, error) {
 	if errContext := ctx.Err(); errContext != nil {
 		return "", errContext
 	}
@@ -135,12 +139,12 @@ func (c *Client) rebalanceCommand(ctx context.Context, address string, args ...a
 	defer func() {
 		stopCancel()
 		if errClose := command.Close(); errClose != nil && ctx.Err() == nil {
-			log.Debugf("Home rebalance transport close failed: %v", errClose)
+			log.Debugf("Home %s transport close failed: %v", operation, errClose)
 		}
 	}()
 	raw, errCommand := command.Do(ctx, args...).Text()
 	if errCommand != nil {
-		return "", fmt.Errorf("Home rebalance %v: %w", args[0], errCommand)
+		return "", fmt.Errorf("Home %s %v: %w", operation, args[0], errCommand)
 	}
 	return raw, nil
 }

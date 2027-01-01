@@ -567,6 +567,10 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 		// Exclude draining and retry waits from the successful subscription lifetime.
 		endedAt := time.Now()
 		plannedRebalance := errors.Is(errRun, home.ErrRebalanceRequested)
+		// A supervisor replacement cancels only homeCtx. A lost connection
+		// must not become a graceful leave if shutdown races the failure.
+		gracefulStop := homeCtx.Err() == context.Canceled && errors.Is(errRun, context.Cause(homeCtx)) &&
+			(parentCtx.Err() == context.Canceled || s.shutdownCleanupStarted.Load()) && !plannedRebalance
 		settleBound := time.Duration(cancelBound.Load())
 		settlePending := func() error {
 			client.FenceDispatch()
@@ -675,6 +679,10 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 		var errFlush error
 		if errDrain == nil {
 			errFlush = releaseFlusher.Flush(drainCtx)
+			if gracefulStop && errFlush == nil {
+				// Drain prevents further releases. Share the remaining cleanup budget.
+				s.leaveHomeMembership(drainCtx, client)
+			}
 		}
 		cancelDrain()
 		releaseCancel()
@@ -695,6 +703,25 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 			return
 		}
 		return
+	}
+}
+
+func (s *Service) leaveHomeMembership(drainCtx context.Context, client *home.Client) {
+	s.homeMu.Lock()
+	shutdown := s.homeShutdownCtx
+	s.homeMu.Unlock()
+	if shutdown != nil {
+		if shutdown.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithCancel(drainCtx)
+		defer cancel()
+		stop := context.AfterFunc(shutdown, cancel)
+		defer stop()
+		drainCtx = ctx
+	}
+	if errLeave := client.LeaveMembership(drainCtx); errLeave != nil {
+		log.Warn("Home membership leave unconfirmed, falling back to normal cleanup")
 	}
 }
 

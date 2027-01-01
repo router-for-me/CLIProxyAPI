@@ -172,6 +172,7 @@ type Service struct {
 	updateServerClientsContextFn func(context.Context, *config.Config) bool
 	homeSupervisor               *homeSubscriberSupervisor
 	homeMu                       sync.Mutex
+	homeShutdownCtx              context.Context // Only while Shutdown waits for the Home supervisor.
 	homeGeneration               uint64
 	homeClient                   *home.Client
 	homeRegistry                 *executionregistry.Registry
