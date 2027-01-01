@@ -913,6 +913,9 @@ func TestClaudeIssue9432_HeaderlessStreamingCommitsBeforeTerminalEvent(t *testin
 					t.Fatalf("A1 stream chunk error = %v", chunk.Err)
 				}
 				if !triggeredA2 && strings.Contains(string(chunk.Payload), tc.terminalSnippet) {
+					if tc.format == sdktranslator.FormatOpenAI && ojson.GetBytes(chunk.Payload, "choices.0.finish_reason").String() == "" {
+						continue
+					}
 					triggeredA2 = true
 					if _, errA2 := exec.Execute(ctx, auth, cliproxyexecutor.Request{Model: "claude-opus-5-6", Payload: payloadA2}, cliproxyexecutor.Options{
 						SourceFormat: sdktranslator.FormatClaude,
