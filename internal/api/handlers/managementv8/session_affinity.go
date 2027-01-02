@@ -1,5 +1,4 @@
-// Package managementv8 provides v8-only management API handlers isolated from
-// the deprecated /v0/management handler package.
+// Package managementv8 provides handlers specific to the v8 management API.
 package managementv8
 
 import (

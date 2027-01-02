@@ -19,6 +19,7 @@ import (
 	metaauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/meta"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -367,7 +368,7 @@ func TestTargetedOAuthReloginAntigravityRejectsMismatchedAccountAndUpdatesMatchi
 	authDir := t.TempDir()
 	targetFile := "antigravity-a@x.test.json"
 	targetPath := filepath.Join(authDir, targetFile)
-	initialContent := `{"type":"antigravity","email":"a@x.test","access_token":"old-access","refresh_token":"old-refresh"}`
+	initialContent := `{"type":"antigravity","email":"a@x.test","access_token":"old-access","refresh_token":"old-refresh","prefix":"team","note":"keep me"}`
 	if errWrite := os.WriteFile(targetPath, []byte(initialContent), 0o600); errWrite != nil {
 		t.Fatalf("write target file: %v", errWrite)
 	}
@@ -431,7 +432,7 @@ func TestTargetedOAuthReloginAntigravityRejectsMismatchedAccountAndUpdatesMatchi
 	}
 	afterMismatchBytes, _ := os.ReadFile(targetPath)
 	if string(afterMismatchBytes) != initialContent {
-		t.Fatalf("target file changed after mismatched login: %s", string(afterMismatchBytes))
+		t.Fatal("target file changed after mismatched login")
 	}
 
 	// 2. Matching account (a@x.test) updates target file in place and reports adopted status.
@@ -461,8 +462,12 @@ func TestTargetedOAuthReloginAntigravityRejectsMismatchedAccountAndUpdatesMatchi
 		t.Fatalf("expected %s repaired in manager, got %+v", targetFile, repaired)
 	}
 	savedRaw, errRead := os.ReadFile(targetPath)
-	if errRead != nil || !strings.Contains(string(savedRaw), "ag-fresh-token-match") {
-		t.Fatalf("expected target file updated with fresh token, got %q (err=%v)", string(savedRaw), errRead)
+	var saved map[string]any
+	if errRead != nil || json.Unmarshal(savedRaw, &saved) != nil || saved["access_token"] != "ag-fresh-token-match" {
+		t.Fatal("target file was not updated with the new grant")
+	}
+	if saved["prefix"] != "team" || saved["note"] != "keep me" {
+		t.Fatal("re-login discarded existing operator settings")
 	}
 }
 
@@ -809,11 +814,11 @@ func TestTargetedOAuthReloginReviewEdgeCasesAndVerification(t *testing.T) {
 	// Commit-time guard also rejects cross-domain Kimi overwrite.
 	crossDomainState := "kimi-cross-domain-commit"
 	RegisterOAuthSession(crossDomainState, "kimi")
-	SetOAuthSessionTarget(crossDomainState, oauthRecoveryTarget{
-		AuthID:   "kimi-com-target.json",
-		FileName: "kimi-com-target.json",
-		Provider: "kimi",
-	})
+	target, errTarget := sdkAuth.PrepareOAuthReauthorization(kimiComAuth, sdkAuth.OAuthFileCompatibility)
+	if errTarget != nil {
+		t.Fatal(errTarget)
+	}
+	SetOAuthSessionTarget(crossDomainState, oauthRecoveryTarget{OAuthReauthorizationTarget: target})
 	t.Cleanup(func() { CompleteOAuthSession(crossDomainState) })
 	if _, ok := h.commitAndCompleteBuiltinOAuthSession(context.Background(), crossDomainState, "kimi-ai", "", &coreauth.Auth{
 		ID:       "kimi-ai-fresh.json",

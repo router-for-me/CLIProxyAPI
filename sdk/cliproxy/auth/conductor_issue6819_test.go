@@ -659,7 +659,7 @@ func TestCodexClient401OnSIWCAuthRejectsAndRefreshesOuterTokenOnly(t *testing.T)
 	}
 
 	resp, errExec := m.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5.4"}, cliproxyexecutor.Options{
-		Headers: http.Header{"User-Agent": []string{"codex-tui/0.154.0"}},
+		Headers: http.Header{"User-Agent": []string{"codex-tui/0.180.0"}},
 	})
 	if errExec != nil {
 		t.Fatalf("Execute with Codex client after outer 401 refresh error: %v", errExec)

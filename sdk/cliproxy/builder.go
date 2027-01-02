@@ -363,6 +363,8 @@ func (b *Builder) Build() (*Service, error) {
 		api.WithConfigReloadHook(func(_ context.Context, _ *config.Config) {
 			service.reloadConfigFromWatcher()
 		}),
+		api.WithPluginModelRefreshHook(service.RefreshPluginModels),
+		api.WithEnabledPluginsModelRefreshHook(service.RefreshEnabledPluginModels),
 	)
 	return service, nil
 }

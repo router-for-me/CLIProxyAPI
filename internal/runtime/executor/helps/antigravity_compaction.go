@@ -600,8 +600,9 @@ func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 					for _, part := range content.Array() {
 						partType := part.Get("type").String()
 						if partType == "output_text" || partType == "text" {
-							if t := part.Get("text").String(); t != "" {
-								textParts = append(textParts, t)
+							textNode := part.Get("text")
+							if textNode.Type == ojson.String && textNode.String() != "" {
+								textParts = append(textParts, textNode.String())
 							}
 						}
 					}
@@ -610,8 +611,8 @@ func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 				}
 			}
 		}
-		if len(textParts) > 0 {
-			return strings.Clone(strings.Join(textParts, "\n")), nil
+		if joined := strings.Join(textParts, "\n"); strings.TrimSpace(joined) != "" {
+			return strings.Clone(joined), nil
 		}
 	}
 
@@ -628,13 +629,14 @@ func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 				if part.Get("thought").Bool() {
 					continue
 				}
-				if t := part.Get("text").String(); t != "" {
-					textParts = append(textParts, t)
+				textNode := part.Get("text")
+				if textNode.Type == ojson.String && textNode.String() != "" {
+					textParts = append(textParts, textNode.String())
 				}
 			}
 		}
-		if len(textParts) > 0 {
-			return strings.Clone(strings.Join(textParts, "\n")), nil
+		if joined := strings.Join(textParts, "\n"); strings.TrimSpace(joined) != "" {
+			return strings.Clone(joined), nil
 		}
 	}
 
@@ -644,19 +646,22 @@ func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 		var textParts []string
 		for _, block := range content.Array() {
 			if block.Get("type").String() == "text" {
-				if t := block.Get("text").String(); t != "" {
-					textParts = append(textParts, t)
+				textNode := block.Get("text")
+				if textNode.Type == ojson.String && textNode.String() != "" {
+					textParts = append(textParts, textNode.String())
 				}
 			}
 		}
-		if len(textParts) > 0 {
-			return strings.Clone(strings.Join(textParts, "\n")), nil
+		if joined := strings.Join(textParts, "\n"); strings.TrimSpace(joined) != "" {
+			return strings.Clone(joined), nil
 		}
 	}
 
 	// 4. OpenAI Chat format: choices.0.message.content
-	if text := ojson.GetBytesNoCopy(respPayload, "choices.0.message.content").String(); text != "" {
-		return strings.Clone(text), nil
+	if contentNode := ojson.GetBytesNoCopy(respPayload, "choices.0.message.content"); contentNode.Type == ojson.String {
+		if text := contentNode.String(); strings.TrimSpace(text) != "" {
+			return strings.Clone(text), nil
+		}
 	}
 
 	return "", fmt.Errorf("no summary text found in upstream response")
@@ -838,12 +843,49 @@ func ValidateResponsesCompactionSummaryStatus(summaryPayload []byte) error {
 			return fmt.Errorf("compaction summary response contains %s", path)
 		}
 	}
-	if output := ojson.GetBytesNoCopy(summaryPayload, "output"); output.IsArray() {
-		for _, item := range output.Array() {
-			itemStatus := strings.ToLower(strings.TrimSpace(item.Get("status").String()))
-			if itemStatus != "" && itemStatus != "completed" {
-				return fmt.Errorf("compaction summary output item status is %q, want \"completed\"", itemStatus)
+	for _, path := range []string{"output", "response.output"} {
+		if output := ojson.GetBytesNoCopy(summaryPayload, path); output.IsArray() {
+			for _, item := range output.Array() {
+				if errItem := ValidateResponsesCompactionOutputItem(item); errItem != nil {
+					return errItem
+				}
 			}
+		}
+	}
+	return nil
+}
+
+// ValidateResponsesCompactionOutputItemType verifies that a Responses output item type is allowed in compaction summaries.
+func ValidateResponsesCompactionOutputItemType(item ojson.Result) error {
+	typeNode := item.Get("type")
+	itemType := ""
+	if typeNode.Type == ojson.String {
+		itemType = strings.ToLower(strings.TrimSpace(typeNode.String()))
+	}
+	switch itemType {
+	case "message", "reasoning":
+		return nil
+	default:
+		if itemType == "" {
+			itemType = "missing"
+		}
+		return fmt.Errorf("compaction summary output item type is %q, want \"message\" or \"reasoning\"", itemType)
+	}
+}
+
+// ValidateResponsesCompactionOutputItem verifies that a completed Responses output item is a valid summary item.
+func ValidateResponsesCompactionOutputItem(item ojson.Result) error {
+	if errType := ValidateResponsesCompactionOutputItemType(item); errType != nil {
+		return errType
+	}
+	statusNode := item.Get("status")
+	if statusNode.Exists() {
+		if statusNode.Type != ojson.String {
+			return fmt.Errorf("compaction summary output item status is %q, want \"completed\"", strings.TrimSpace(statusNode.Raw))
+		}
+		itemStatus := strings.ToLower(strings.TrimSpace(statusNode.String()))
+		if itemStatus != "" && itemStatus != "completed" {
+			return fmt.Errorf("compaction summary output item status is %q, want \"completed\"", itemStatus)
 		}
 	}
 	return nil

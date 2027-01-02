@@ -81,7 +81,6 @@ func TestClient_RemoteServerInteraction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// The client prefers the v8 contract; it must reach the v8 config route.
 	if requestedPath != "/v8/management/config" {
 		t.Fatalf("expected path /v8/management/config, got %q", requestedPath)
 	}

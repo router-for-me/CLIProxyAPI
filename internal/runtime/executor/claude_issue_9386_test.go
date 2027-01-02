@@ -59,7 +59,16 @@ func TestClaudeIssue9386_CloakedTwoTurnConversationWithToolCalls(t *testing.T) {
 						Request:    req,
 					}, nil
 				}
-				respBody := fmt.Sprintf(`{"id":"%s","type":"message","model":"claude-opus-5-6","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`, msgID)
+				contentJSON := `[{"type":"text","text":"ok"}]`
+				switch call {
+				case 1:
+					contentJSON = `[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"cmd":"pwd"}}]`
+				case 2:
+					contentJSON = `[{"type":"text","text":"You are in /tmp."}]`
+				case 3:
+					contentJSON = `[{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"cmd":"ls"}}]`
+				}
+				respBody := fmt.Sprintf(`{"id":"%s","type":"message","model":"claude-opus-5-6","role":"assistant","content":%s,"usage":{"input_tokens":10,"output_tokens":2}}`, msgID, contentJSON)
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": {"application/json"}, "request-id": {reqID}},
@@ -431,7 +440,14 @@ func TestClaudeIssue9386_HeaderlessInterleavedSamePrefixIsolated(t *testing.T) {
 		}
 		capturedBodies = append(capturedBodies, body)
 		call++
-		respBody := fmt.Sprintf(`{"id":"msg_hl_%d","type":"message","model":"claude-opus-5-6","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`, call)
+		replyText := "ok"
+		switch call {
+		case 1:
+			replyText = "Alpha reply"
+		case 2:
+			replyText = "Beta reply"
+		}
+		respBody := fmt.Sprintf(`{"id":"msg_hl_%d","type":"message","model":"claude-opus-5-6","role":"assistant","content":[{"type":"text","text":%q}],"usage":{"input_tokens":10,"output_tokens":2}}`, call, replyText)
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header: http.Header{
@@ -684,7 +700,14 @@ func TestClaudeIssue9386_EnrichedDerivedSessionLongSystemPromptIsolated(t *testi
 		}
 		capturedBodies = append(capturedBodies, body)
 		call++
-		respBody := fmt.Sprintf(`{"id":"msg_enr_%d","type":"message","model":"claude-opus-5-6","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`, call)
+		replyText := "ok"
+		switch call {
+		case 1:
+			replyText = "Alpha done"
+		case 2:
+			replyText = "Beta done"
+		}
+		respBody := fmt.Sprintf(`{"id":"msg_enr_%d","type":"message","model":"claude-opus-5-6","role":"assistant","content":[{"type":"text","text":%q}],"usage":{"input_tokens":10,"output_tokens":2}}`, call, replyText)
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header: http.Header{

@@ -367,7 +367,7 @@ func TestCodexExecutor_IsCompat_StripsAuthorAndRecipient_Issue6136(t *testing.T)
 		req := cliproxyexecutor.Request{Model: "compat-model", Payload: payload}
 		opts := cliproxyexecutor.Options{
 			SourceFormat: sdktranslator.FromString("openai-response"),
-			Headers:      http.Header{"User-Agent": []string{"Codex Desktop/0.154.0"}},
+			Headers:      http.Header{"User-Agent": []string{"Codex Desktop/0.180.0"}},
 		}
 		if _, errExecute := executor.Execute(ctx, auth, req, opts); errExecute != nil {
 			t.Fatalf("Execute() error = %v", errExecute)
@@ -399,7 +399,7 @@ func TestCodexExecutor_IsCompat_StripsAuthorAndRecipient_Issue6136(t *testing.T)
 		opts := cliproxyexecutor.Options{
 			Stream:       true,
 			SourceFormat: sdktranslator.FromString("openai-response"),
-			Headers:      http.Header{"User-Agent": []string{"Codex Desktop/0.154.0"}},
+			Headers:      http.Header{"User-Agent": []string{"Codex Desktop/0.180.0"}},
 		}
 		streamResult, errStream := executor.ExecuteStream(ctx, auth, req, opts)
 		if errStream != nil {
@@ -433,7 +433,7 @@ func TestCodexExecutor_IsCompat_StripsAuthorAndRecipient_Issue6136(t *testing.T)
 		opts := cliproxyexecutor.Options{
 			Alt:          "responses/compact",
 			SourceFormat: sdktranslator.FromString("openai-response"),
-			Headers:      http.Header{"User-Agent": []string{"Codex Desktop/0.154.0"}},
+			Headers:      http.Header{"User-Agent": []string{"Codex Desktop/0.180.0"}},
 		}
 		if _, errExecute := executor.Execute(ctx, auth, req, opts); errExecute != nil {
 			t.Fatalf("Execute() compact error = %v", errExecute)
@@ -462,7 +462,7 @@ func TestCodexExecutor_IsCompat_StripsAuthorAndRecipient_Issue6136(t *testing.T)
 		req := cliproxyexecutor.Request{Model: "compat-model", Payload: payload}
 		opts := cliproxyexecutor.Options{
 			SourceFormat: sdktranslator.FromString("openai-response"),
-			Headers:      http.Header{"User-Agent": []string{"Codex Desktop/0.154.0"}},
+			Headers:      http.Header{"User-Agent": []string{"Codex Desktop/0.180.0"}},
 		}
 		if _, errExecute := executor.Execute(ctx, auth, req, opts); errExecute != nil {
 			t.Fatalf("Execute() error = %v", errExecute)
@@ -493,7 +493,7 @@ func TestCodexExecutor_IsCompat_StripsAuthorAndRecipient_Issue6136(t *testing.T)
 		req := cliproxyexecutor.Request{Model: "native-model", Payload: payload}
 		opts := cliproxyexecutor.Options{
 			SourceFormat: sdktranslator.FromString("openai-response"),
-			Headers:      http.Header{"User-Agent": []string{"Codex Desktop/0.154.0"}},
+			Headers:      http.Header{"User-Agent": []string{"Codex Desktop/0.180.0"}},
 		}
 		if _, errExecute := executor.Execute(ctx, auth, req, opts); errExecute != nil {
 			t.Fatalf("Execute() error = %v", errExecute)
@@ -644,7 +644,7 @@ func codexSpawnAgentTestPayload() []byte {
 
 func codexSpawnAgentTestContext() context.Context {
 	request := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	request.Header.Set("User-Agent", "codex-tui/0.154.0")
+	request.Header.Set("User-Agent", "codex-tui/0.180.0")
 	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ginCtx.Request = request
 	return context.WithValue(context.Background(), "gin", ginCtx)

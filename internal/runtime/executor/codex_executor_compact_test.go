@@ -3,11 +3,13 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1890,5 +1892,159 @@ func TestCodexExecutor_IsCompatCompactionDuplexDeliveryOrder_Issue7406(t *testin
 				sawSynthCompleted = true
 			}
 		}
+	}
+}
+
+func TestCodexExecutor_CompletedCompactionWithoutTextStopsAccountFallback_Issue9401(t *testing.T) {
+	const wantMsg = "extract summary: no summary text found in upstream response"
+
+	cases := []struct {
+		name         string
+		accounts     int
+		stream       bool
+		useWebsocket bool
+		requestRetry int
+		continueRule bool
+	}{
+		{name: "http_nonstream_accounts_1", accounts: 1},
+		{name: "http_nonstream_accounts_2", accounts: 2},
+		{name: "http_stream_accounts_2_retry_1", accounts: 2, stream: true, requestRetry: 1},
+		{name: "ws_nonstream_accounts_2_continue_rule", accounts: 2, useWebsocket: true, requestRetry: 1, continueRule: true},
+		{name: "ws_stream_accounts_2_continue_rule", accounts: 2, stream: true, useWebsocket: true, requestRetry: 1, continueRule: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model := "synthetic-compaction-model-issue-9401-" + tc.name
+			payload := []byte(`{"model":"` + model + `","input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Cannot summarize."}]}],"usage":{"input_tokens":14,"output_tokens":8,"total_tokens":22}}}`+"\n\n")
+			}))
+			defer server.Close()
+
+			codexKey := config.CodexKey{
+				BaseURL: server.URL,
+				Models:  []config.CodexModel{{Name: model, IsCompat: true}},
+			}
+			cfg := &config.Config{CodexKey: []config.CodexKey{codexKey}}
+
+			manager := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
+			manager.SetConfig(cfg)
+			manager.SetRetryConfig(tc.requestRetry, 0, 0)
+			if tc.useWebsocket {
+				manager.RegisterExecutor(NewCodexWebsocketsExecutor(cfg))
+			} else {
+				manager.RegisterExecutor(NewCodexExecutor(cfg))
+			}
+
+			accountIDs := make([]string, 0, tc.accounts)
+			for i := range tc.accounts {
+				accountID := fmt.Sprintf("issue9401-%s-account-%d", tc.name, i)
+				accountIDs = append(accountIDs, accountID)
+				var metadata map[string]any
+				if tc.continueRule {
+					metadata = map[string]any{
+						"request_scoped_errors": []config.RequestScopedErrorRule{{
+							Status: http.StatusBadGateway,
+							Match:  []string{"extract summary"},
+							Action: cliproxyauth.RequestScopedActionContinue,
+						}},
+					}
+				}
+				account := &cliproxyauth.Auth{
+					ID:         accountID,
+					Provider:   "codex",
+					Status:     cliproxyauth.StatusActive,
+					Attributes: map[string]string{"base_url": server.URL},
+					Metadata:   metadata,
+				}
+				if _, errReg := manager.Register(cliproxyauth.WithSkipPersist(t.Context()), account); errReg != nil {
+					t.Fatalf("register account: %v", errReg)
+				}
+				registry.GetGlobalRegistry().RegisterClient(account.ID, account.Provider, []*registry.ModelInfo{{ID: model}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(account.ID) })
+			}
+
+			capture := &codexResponseModelUsageCapture{alias: model, records: make(chan coreusage.Record, 4)}
+			coreusage.RegisterNamedPlugin(t.Name(), capture)
+			t.Cleanup(func() {
+				coreusage.RegisterNamedPlugin(t.Name(), codexResponseModelNoopUsagePlugin{})
+			})
+			callCtx := t.Context()
+
+			req := cliproxyexecutor.Request{
+				Model:   model,
+				Payload: payload,
+			}
+			opts := cliproxyexecutor.Options{
+				SourceFormat:   sdktranslator.FormatOpenAIResponse,
+				ResponseFormat: sdktranslator.FormatOpenAIResponse,
+				Stream:         tc.stream,
+			}
+
+			var errExec error
+			if tc.stream {
+				var streamRes *cliproxyexecutor.StreamResult
+				streamRes, errExec = manager.ExecuteStream(callCtx, []string{"codex"}, req, opts)
+				if errExec == nil && streamRes != nil {
+					for chunk := range streamRes.Chunks {
+						if chunk.Err != nil {
+							errExec = chunk.Err
+						}
+					}
+				}
+			} else {
+				_, errExec = manager.Execute(callCtx, []string{"codex"}, req, opts)
+			}
+
+			var status interface{ StatusCode() int }
+			if !errors.As(errExec, &status) || status.StatusCode() != http.StatusBadGateway || errExec.Error() != wantMsg {
+				t.Fatalf("unexpected error: %v", errExec)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("model calls = %d, want 1", got)
+			}
+			var stop interface{ IsRequestStop() bool }
+			if !errors.As(errExec, &stop) || !stop.IsRequestStop() {
+				t.Fatalf("error %T does not mark IsRequestStop()=true: %v", errExec, errExec)
+			}
+			var scoped interface{ IsRequestScoped() bool }
+			if !errors.As(errExec, &scoped) || !scoped.IsRequestScoped() {
+				t.Fatalf("error %T does not mark IsRequestScoped()=true: %v", errExec, errExec)
+			}
+
+			rec := capture.await(t)
+			if !rec.Failed {
+				t.Fatalf("usage record Failed = false, want true (rec=%+v)", rec)
+			}
+			if rec.Fail.StatusCode != http.StatusBadGateway || rec.Fail.Code != coreusage.FailureRequestScopedCode {
+				t.Fatalf("unexpected usage failure classification: %+v", rec.Fail)
+			}
+			if rec.Detail.InputTokens != 14 || rec.Detail.OutputTokens != 8 || rec.Detail.TotalTokens != 22 {
+				t.Fatalf("unexpected usage detail: %+v", rec.Detail)
+			}
+			select {
+			case extra := <-capture.records:
+				t.Fatalf("unexpected duplicate usage record emitted: %+v", extra)
+			default:
+			}
+
+			for _, id := range accountIDs {
+				updated, ok := manager.GetByID(id)
+				if !ok || updated == nil {
+					t.Fatalf("account %q missing from manager", id)
+				}
+				if updated.Unavailable || !updated.NextRetryAfter.IsZero() {
+					t.Fatalf("account %q should not be cooled down: unavailable=%v nextRetry=%v", id, updated.Unavailable, updated.NextRetryAfter)
+				}
+				if state := updated.ModelStates[model]; state != nil && (state.Unavailable || !state.NextRetryAfter.IsZero()) {
+					t.Fatalf("account %q model %q should not be cooled down: %+v", id, model, state)
+				}
+			}
+		})
 	}
 }

@@ -310,7 +310,7 @@ func TestOAuthTabConsumerAntigravityStartsWithoutProjectPrompt(t *testing.T) {
 	m := newEnterpriseOAuthTab(t)
 	m.enterpriseProject = "left-over"
 	m.cursor = enterpriseProviderIndex(t) - 1
-	if oauthProviders[m.cursor].enterprise || oauthProviders[m.cursor].apiPath != "antigravity-auth-url" {
+	if oauthProviders[m.cursor].enterprise || oauthProviders[m.cursor].id != "antigravity" {
 		t.Fatalf("provider before the enterprise entry = %+v, want consumer Antigravity", oauthProviders[m.cursor])
 	}
 

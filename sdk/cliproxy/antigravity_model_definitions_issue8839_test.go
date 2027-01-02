@@ -136,13 +136,7 @@ func TestAntigravityDynamicModelsExposedInV8ModelDefinitionsPicker(t *testing.T)
 		}
 	}
 
-	// 2. Deprecated v0 endpoint must remain unchanged (static catalog only).
-	v0Defs := byID(fetchDefs("/v0/management/model-definitions/antigravity"))
-	if _, exists := v0Defs["gemini-4-hydrogen-low"]; exists {
-		t.Fatal("v0 model-definitions must remain unchanged and omit dynamic models")
-	}
-
-	// 3. Routable models must still honor exclusions, aliases, and prefixes.
+	// 2. Routable models must still honor exclusions, aliases, and prefixes.
 	if GlobalModelRegistry().ClientSupportsModel(auth.ID, "corp/gemini-4-hydrogen-low") || GlobalModelRegistry().ClientSupportsModel(auth.ID, "gemini-4-hydrogen-low") {
 		t.Fatal("excluded model gemini-4-hydrogen-low must not be routable")
 	}
@@ -150,7 +144,7 @@ func TestAntigravityDynamicModelsExposedInV8ModelDefinitionsPicker(t *testing.T)
 		t.Fatalf("expected aliased+prefixed route corp/%s to remain routable", aliasName)
 	}
 
-	// 4. Wildcard exclusion (*) removes all routable models but keeps dynamic candidates discoverable in v8 picker.
+	// 3. Wildcard exclusion (*) removes all routable models but keeps dynamic candidates discoverable in v8 picker.
 	svc.cfgMu.Lock()
 	svc.cfg.OAuthExcludedModels["antigravity"] = []string{"*"}
 	svc.cfgMu.Unlock()
@@ -165,7 +159,7 @@ func TestAntigravityDynamicModelsExposedInV8ModelDefinitionsPicker(t *testing.T)
 		}
 	}
 
-	// 5. Disabling the credential removes its dynamic models from the v8 picker.
+	// 4. Disabling the credential removes its dynamic models from the v8 picker.
 	disabled := auth.Clone()
 	disabled.Disabled = true
 	disabled.Status = coreauth.StatusDisabled

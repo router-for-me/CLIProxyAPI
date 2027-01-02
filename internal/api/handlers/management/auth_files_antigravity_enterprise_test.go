@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -265,7 +266,7 @@ func TestAntigravityLoginOptionsKeepEnterpriseModeOnTargetedRelogin(t *testing.T
 		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?"+query, nil)
 		if targeted {
-			ctx.Set(oauthSessionTargetContextKey, oauthRecoveryTarget{AuthID: existing.ID})
+			ctx.Set(oauthSessionTargetContextKey, oauthRecoveryTarget{OAuthReauthorizationTarget: sdkAuth.OAuthReauthorizationTarget{AuthID: existing.ID}})
 		}
 		return h.resolveAntigravityLoginOptions(ctx)
 	}
@@ -300,7 +301,7 @@ func TestAntigravityLoginOptionsRejectProjectConflictingWithQuotaProjectAttribut
 	resolve := func(query string) (antigravityLoginOptions, error) {
 		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?"+query, nil)
-		ctx.Set(oauthSessionTargetContextKey, oauthRecoveryTarget{AuthID: existing.ID})
+		ctx.Set(oauthSessionTargetContextKey, oauthRecoveryTarget{OAuthReauthorizationTarget: sdkAuth.OAuthReauthorizationTarget{AuthID: existing.ID}})
 		return h.resolveAntigravityLoginOptions(ctx)
 	}
 
@@ -720,12 +721,10 @@ func TestListAuthFilesExposesAntigravityAuthModeOnV8Only(t *testing.T) {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(rec)
-		target := "/v0/management/auth-files"
 		if v8 {
-			target = "/v8/management/credentials"
 			ctx.Set(ConfigV8ContextKey, true)
 		}
-		ctx.Request = httptest.NewRequest(http.MethodGet, target, nil)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/credentials", nil)
 		h.ListAuthFiles(ctx)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
@@ -752,6 +751,6 @@ func TestListAuthFilesExposesAntigravityAuthModeOnV8Only(t *testing.T) {
 		t.Fatal("v8 consumer entry must not carry auth_mode")
 	}
 	if _, present := listFiles(false)["enterprise.json"]["auth_mode"]; present {
-		t.Fatal("the frozen v0 listing must not gain auth_mode")
+		t.Fatal("a listing without the v8 contract must not gain auth_mode")
 	}
 }

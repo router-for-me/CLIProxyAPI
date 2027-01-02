@@ -213,7 +213,13 @@ func EqualCredentialCooldowns(a, b []CooldownStateRecord) bool {
 			!left.NonAuthNonQuotaCooldownUntil.Equal(right.NonAuthNonQuotaCooldownUntil) ||
 			!left.IndependentNonAuthNonQuotaCooldownUntil.Equal(right.IndependentNonAuthNonQuotaCooldownUntil) ||
 			!left.NonAuthNonCapacityCooldownUntil.Equal(right.NonAuthNonCapacityCooldownUntil) ||
-			!left.IndependentNonAuthNonCapacityCooldownUntil.Equal(right.IndependentNonAuthNonCapacityCooldownUntil) {
+			!left.IndependentNonAuthNonCapacityCooldownUntil.Equal(right.IndependentNonAuthNonCapacityCooldownUntil) ||
+			!left.TransientNotFoundUntil.Equal(right.TransientNotFoundUntil) ||
+			!left.IndependentTransientNotFoundUntil.Equal(right.IndependentTransientNotFoundUntil) ||
+			!left.NonTransientNotFoundUntil.Equal(right.NonTransientNotFoundUntil) ||
+			!cooldownErrorEqual(left.NonTransientNotFoundError, right.NonTransientNotFoundError) ||
+			!left.IndependentNonTransientNotFoundUntil.Equal(right.IndependentNonTransientNotFoundUntil) ||
+			!cooldownErrorEqual(left.IndependentNonTransientNotFoundError, right.IndependentNonTransientNotFoundError) {
 			return false
 		}
 	}
@@ -286,6 +292,8 @@ func CloneCredentialCooldowns(records []CooldownStateRecord) []CooldownStateReco
 		rec.NonQuota = rec.NonQuota.clone()
 		rec.LastError = cloneError(rec.LastError)
 		rec.NonAuthCredentialLastError = cloneError(rec.NonAuthCredentialLastError)
+		rec.NonTransientNotFoundError = cloneError(rec.NonTransientNotFoundError)
+		rec.IndependentNonTransientNotFoundError = cloneError(rec.IndependentNonTransientNotFoundError)
 		rec.IndependentState = rec.IndependentState.Clone()
 		rec.Quota = rec.Quota.Clone()
 		rec.CooldownSignals = maps.Clone(rec.CooldownSignals)

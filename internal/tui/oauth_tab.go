@@ -14,22 +14,22 @@ import (
 // oauthProvider represents an OAuth provider option.
 type oauthProvider struct {
 	name       string
-	apiPath    string // legacy v0 management path segment (e.g. "codex-auth-url")
+	id         string
 	emoji      string
 	deviceFlow bool // true for RFC 8628 device-code providers
 	enterprise bool // true when the login needs the licence's Google Cloud project first
 }
 
 var oauthProviders = []oauthProvider{
-	{"Claude (Anthropic)", "anthropic-auth-url", "🟧", false, false},
-	{"Codex (OpenAI)", "codex-auth-url", "🟩", false, false},
-	{"Antigravity", "antigravity-auth-url", "🟪", false, false},
-	{"Antigravity (Enterprise)", "antigravity-auth-url", "🟪", false, true},
-	{"Kimi (kimi.com)", "kimi-auth-url", "🟫", true, false},
-	{"Kimi (kimi.ai)", "kimi-ai-auth-url", "🟫", true, false},
-	{"xAI", "xai-auth-url", "⬛", true, false},
-	{"Meta", "meta-auth-url", "🔵", true, false},
-	{"Google AI Ultra", "google-ultra-auth-url", "🔷", false, false},
+	{"Claude (Anthropic)", "claude", "🟧", false, false},
+	{"Codex (OpenAI)", "codex", "🟩", false, false},
+	{"Antigravity", "antigravity", "🟪", false, false},
+	{"Antigravity (Enterprise)", "antigravity", "🟪", false, true},
+	{"Kimi (kimi.com)", "kimi", "🟫", true, false},
+	{"Kimi (kimi.ai)", "kimi-ai", "🟫", true, false},
+	{"xAI", "xai", "⬛", true, false},
+	{"Meta", "meta", "🔵", true, false},
+	{"Google AI Ultra", "google-ultra", "🔷", false, false},
 }
 
 // oauthTabModel handles OAuth login flows.
@@ -369,11 +369,9 @@ func (m oauthTabModel) startOAuth(provider oauthProvider, enterpriseProject stri
 		var data map[string]any
 		var err error
 		if provider.enterprise {
-			// Enterprise options exist only on the v8 endpoint.
 			data, err = m.client.StartAntigravityEnterpriseOAuthFlow(enterpriseProject)
 		} else {
-			// Call the shared v8 auth-url endpoint (falls back to the v0 route).
-			data, err = m.client.StartOAuthFlow(provider.apiPath)
+			data, err = m.client.StartOAuthFlow(provider.id)
 		}
 		if err != nil {
 			return oauthStartMsg{generation: generation, err: fmt.Errorf("failed to start %s login: %w", provider.name, err)}
@@ -397,7 +395,7 @@ func (m oauthTabModel) startOAuth(provider oauthProvider, enterpriseProject stri
 			url:          authURL,
 			state:        state,
 			providerName: provider.name,
-			providerKey:  oauthV8Provider[provider.apiPath],
+			providerKey:  provider.id,
 			userCode:     userCode,
 			deviceFlow:   deviceFlow,
 			expiresIn:    expiresIn,
@@ -443,7 +441,7 @@ func (m oauthTabModel) submitCallback(callbackURL string) tea.Cmd {
 		if providerKey == "" {
 			for _, p := range oauthProviders {
 				if p.name == m.providerName {
-					providerKey = oauthV8Provider[p.apiPath]
+					providerKey = p.id
 					break
 				}
 			}

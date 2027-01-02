@@ -359,6 +359,14 @@ func IsAntigravityIncompleteEnvelopeUnexpectedEOF(statusCode int, body []byte) b
 	return strings.Contains(strings.ToLower(string(unwrapped)), "incomplete envelope: unexpected eof")
 }
 
+// IsAntigravityTransientNotFoundError reports whether an upstream error with
+// statusCode 0 or HTTP 404 represents Google Cloud Code / ESF's generic
+// transient NOT_FOUND ("Requested entity was not found.") without typed
+// ErrorInfo or denial details.
+func IsAntigravityTransientNotFoundError(statusCode int, body []byte) bool {
+	return antigravity.IsAntigravityTransientNotFoundError(statusCode, body)
+}
+
 // IsAntigravityHardBillingReason identifies non-retryable billing, credit,
 // spend-cap or tier-quota reasons, not project or access policy denials.
 func IsAntigravityHardBillingReason(reason string) bool {
