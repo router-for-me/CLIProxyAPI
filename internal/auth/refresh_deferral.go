@@ -27,3 +27,20 @@ func ShouldSkipRefreshReadiness(ctx context.Context) bool {
 	skip, ok := ctx.Value(skipRefreshReadinessContextKey{}).(bool)
 	return ok && skip
 }
+
+type inboundRequestRefreshContextKey struct{}
+
+// WithInboundRequestRefresh marks ctx as a renewal that a client request is
+// waiting on. The Windows standby gate accepts it as evidence the host is awake.
+func WithInboundRequestRefresh(ctx context.Context) context.Context {
+	return context.WithValue(ctx, inboundRequestRefreshContextKey{}, true)
+}
+
+// IsInboundRequestRefresh reports whether a client request is waiting on this renewal.
+func IsInboundRequestRefresh(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	inbound, ok := ctx.Value(inboundRequestRefreshContextKey{}).(bool)
+	return ok && inbound
+}

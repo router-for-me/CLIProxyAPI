@@ -2266,6 +2266,17 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 	}
 
+	// Requests that queued behind another renewal reuse its token or its backoff.
+	if baseauth.IsInboundRequestRefresh(ctx) {
+		checkNow := time.Now()
+		if auth.HasValidAccessToken(checkNow) {
+			return auth, nil
+		}
+		if auth.refreshFailureRetryAfter.After(checkNow) {
+			return nil, errors.New("credential refresh is in failure backoff")
+		}
+	}
+
 	// Do not repeatedly submit an unchanged refresh grant already known to be terminally rejected.
 	if !forceRefresh && authHasUnchangedRejectedRefreshToken(auth) {
 		checkNow := time.Now()
@@ -2520,6 +2531,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 	updated.LastRefreshedAt = refreshedLastRefreshedAt(base, updated, now)
 	updated.NextRefreshAfter = time.Time{}
+	updated.refreshFailureRetryAfter = time.Time{}
 	applyPreservedRenewalState(base, updated, updateModeRefresh, now)
 	if authHasUnchangedRejectedRefreshToken(updated) {
 		if exp, okExp := updated.AccessTokenExpirationTime(); okExp && !exp.IsZero() && exp.After(now) {
@@ -3114,6 +3126,11 @@ func ApplyCredentialRefreshFailure(current *Auth, err error, now time.Time, opts
 			if retryAt := now.Add(*retryAfter); retryAt.After(current.NextRefreshAfter) {
 				current.NextRefreshAfter = retryAt
 			}
+		}
+		// Standby deferrals keep moving NextRefreshAfter, so inbound renewals
+		// need the failure deadline on its own.
+		if !decision.RetainAccess {
+			current.refreshFailureRetryAfter = current.NextRefreshAfter
 		}
 	}
 	decision.notify = decision.Unschedule || decision.tosViolation || decision.accountOnHold || hasUnauthorizedAuthFailure(current) ||
