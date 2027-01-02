@@ -140,6 +140,16 @@ type Capabilities struct {
 	ExecutorInputFormats []string
 	// ExecutorOutputFormats lists response protocols emitted directly by Executor. Executors must declare at least one.
 	ExecutorOutputFormats []string
+	// ExecutorSupportsAntigravityCrossAccountSignatureScrubbing declares that Executor
+	// scrubs foreign Antigravity thought signatures, so it may join signed-history
+	// cross-account failover. Defaults to false.
+	ExecutorSupportsAntigravityCrossAccountSignatureScrubbing bool
+	// ExecutorReportsAntigravityBusinessAttempt declares that Executor explicitly
+	// reports when an Antigravity attempt crosses the business upstream send
+	// boundary. Defaults to false. Only honored for in-process executors,
+	// which receive the host request context; out-of-process RPC executors
+	// have no reporting callback, so the host records their attempts itself.
+	ExecutorReportsAntigravityBusinessAttempt bool
 	// RequestTranslator converts canonical requests into provider-specific payloads.
 	RequestTranslator RequestTranslator
 	// RequestNormalizer converts provider-specific requests into canonical payloads.
