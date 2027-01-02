@@ -676,6 +676,10 @@ func TestAntigravityLateVariantSessionAffinityQuotaHandling(t *testing.T) {
 						Headers:         http.Header{"Session-Id": []string{"ag-observed-override-" + mode + "-" + executedVariant}},
 						SourceFormat:    sdktranslator.FormatGemini,
 						OriginalRequest: highThinkingBody,
+						// The interceptor that reroutes the variant is simulated by the executor above.
+						RequestAfterAuthInterceptor: func(context.Context, cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+							return cliproxyexecutor.RequestAfterAuthInterceptResponse{}
+						},
 					}
 
 					// Turn 1: bind session to authA.
