@@ -427,3 +427,43 @@ func TestIssue9416CountRetryNotPinnedToCrossModelAffinity(t *testing.T) {
 		t.Fatalf("count normalize = %v, want original error", normalized)
 	}
 }
+
+// PR #9421 review: the retry affinity scope must also apply next-round
+// retry eligibility. Codex A (request-retry: 0) bound the session on model
+// X and supports Y, but routing bound Y to Claude B while A was cooling.
+// Once A recovers, the availability-only scope would pin B's retry
+// decision to A and suppress the retry B's budget permits; the next round
+// excludes A via requestRetryRoundExclusions and keeps Y's exact binding.
+func TestIssue9416RetryAffinityExcludesRetryExhaustedProvider(t *testing.T) {
+	subagentAffinity := true
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback:         &FillFirstSelector{},
+		TTL:              time.Minute,
+		SubagentAffinity: &subagentAffinity,
+		RebindOn:         SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	codexAID := "issue9416-retry-codex-a"
+	claudeBID := "issue9416-retry-claude-b"
+	registry.GetGlobalRegistry().RegisterClient(codexAID, "codex", []*registry.ModelInfo{{ID: "gpt-parent"}, {ID: "claude-child"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(codexAID) })
+	registry.GetGlobalRegistry().RegisterClient(claudeBID, "claude", []*registry.ModelInfo{{ID: "claude-child"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(claudeBID) })
+	authA := &Auth{ID: codexAID, Provider: "codex", Status: StatusActive, Metadata: map[string]any{"request_retry": 0}}
+	authB := &Auth{ID: claudeBID, Provider: "claude", Status: StatusActive}
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"main-thread"}},
+		Metadata: map[string]any{},
+	}
+	issue9416Pick(t, selector, "codex", "gpt-parent", opts, []*Auth{authA}, codexAID)
+	issue9416Pick(t, selector, "mixed", "claude-child", opts, []*Auth{authB}, claudeBID)
+	manager := &Manager{
+		selector:  selector,
+		executors: map[string]ProviderExecutor{"codex": schedulerTestExecutor{}, "claude": schedulerTestExecutor{}},
+		auths:     map[string]*Auth{codexAID: authA, claudeBID: authB},
+	}
+	err503 := &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "transient"}
+	if _, shouldRetry := manager.shouldRetryAfterErrorWithAttempted(context.Background(), opts, err503, 0, []string{"codex", "claude"}, "claude-child", 0, -1, 1, nil); !shouldRetry {
+		t.Fatal("shouldRetry = false, want true (retry-exhausted Codex must not shadow exact Claude binding)")
+	}
+}

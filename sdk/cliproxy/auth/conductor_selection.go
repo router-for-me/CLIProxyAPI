@@ -2054,6 +2054,17 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 // otherwise a cooling-down provider's older binding shadows the exact-model
 // binding routing actually used.
 func (m *Manager) availableAffinityProviders(ctx context.Context, providers []string, model string, eligibility authSelectionEligibility, clientHeaders http.Header, pinnedAuthID string, now time.Time) map[string]struct{} {
+	return m.availableAffinityProvidersForRetryRound(ctx, providers, model, eligibility, clientHeaders, pinnedAuthID, now, 0, 0)
+}
+
+// availableAffinityProvidersForRetryRound additionally excludes providers
+// whose credentials are all excluded from the given retry round by their
+// request-retry limit, matching requestRetryRoundExclusions in routing. A
+// retryRound of 0 disables that filter. Without it, a provider that
+// recovered after routing bound the exact model elsewhere, but whose only
+// credential has no retry budget left, would shadow the exact binding in
+// the retry peek and suppress a permitted retry.
+func (m *Manager) availableAffinityProvidersForRetryRound(ctx context.Context, providers []string, model string, eligibility authSelectionEligibility, clientHeaders http.Header, pinnedAuthID string, now time.Time, retryRound int, defaultRequestRetry int) map[string]struct{} {
 	eligible := make(map[string]struct{}, len(providers))
 	if m == nil || len(providers) == 0 {
 		return eligible
@@ -2098,6 +2109,9 @@ func (m *Manager) availableAffinityProviders(ctx context.Context, providers []st
 			continue
 		}
 		if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, m.selectionModelForAuth(auth, model), now, clientHeaders); blocked {
+			continue
+		}
+		if retryRound > 0 && !RequestRetryRoundAllowed(auth, retryRound, defaultRequestRetry) {
 			continue
 		}
 		eligible[providerKey] = struct{}{}
@@ -2193,7 +2207,7 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		if errors.As(err, &authErr) && authErr != nil && authErr.Code == "session_auth_unavailable" {
 			return 0, false
 		}
-		if boundAuthID, present := affinity.peekRequestBindingForEligibleProviders(providers, m.availableAffinityProviders(ctx, providers, model, eligibility, opts.Headers, pinnedAuthID, time.Now()), model, opts); present {
+		if boundAuthID, present := affinity.peekRequestBindingForEligibleProviders(providers, m.availableAffinityProvidersForRetryRound(ctx, providers, model, eligibility, opts.Headers, pinnedAuthID, time.Now(), attempt+1, defaultRequestRetry), model, opts); present {
 			if boundAuthID == "" || (pinnedAuthID != "" && pinnedAuthID != boundAuthID) {
 				return 0, false
 			}
