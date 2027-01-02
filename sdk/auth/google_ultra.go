@@ -84,9 +84,9 @@ func (GoogleUltraAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 		return nil, fmt.Errorf("google-ultra: failed to generate PKCE codes: %w", errPKCE)
 	}
 
-	srv, port, cbChan, errServer := startGoogleUltraCallbackServer(callbackPort, state)
+	srv, port, cbChan, errServer := startGoogleUltraCallbackServer(opts.CallbackHost, callbackPort, state)
 	if errServer != nil && !explicitPort {
-		srv, port, cbChan, errServer = startGoogleUltraCallbackServer(0, state)
+		srv, port, cbChan, errServer = startGoogleUltraCallbackServer(opts.CallbackHost, 0, state)
 	}
 	if errServer != nil {
 		return nil, fmt.Errorf("google-ultra: failed to start callback server: %w", errServer)
@@ -321,9 +321,8 @@ func closeGoogleUltraCallbackServer(srv *http.Server) {
 	}
 }
 
-func startGoogleUltraCallbackServer(port int, expectedState string) (*http.Server, int, <-chan callbackResult, error) {
-	addr := net.JoinHostPort("127.0.0.1", fmt.Sprint(port))
-	listener, errListen := net.Listen("tcp4", addr)
+func startGoogleUltraCallbackServer(host string, port int, expectedState string) (*http.Server, int, <-chan callbackResult, error) {
+	listener, errListen := listenOAuthCallback(host, port)
 	if errListen != nil {
 		return nil, 0, nil, errListen
 	}
