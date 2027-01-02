@@ -2207,16 +2207,12 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if exec == nil && plugin == nil {
 		return nil, errors.New("auth or executor not found")
 	}
-	if plugin == nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
-		if resolver, okResolver := store.(interface {
-			RefreshJournalFor(*Auth) (codex.RefreshJournal, error)
-		}); okResolver {
-			journal, errJournal := resolver.RefreshJournalFor(auth)
-			if errJournal != nil {
-				return nil, fmt.Errorf("resolve credential refresh journal: %w", errJournal)
-			}
-			ctx = codex.WithRefreshJournal(ctx, journal)
-		} else if journal, okJournal := store.(codex.RefreshJournal); okJournal {
+	if provider := strings.TrimSpace(auth.Provider); plugin == nil && (strings.EqualFold(provider, "codex") || strings.EqualFold(provider, "claude")) {
+		journal, errJournal := ResolveStoreRefreshJournal(store, auth)
+		if errJournal != nil {
+			return nil, errJournal
+		}
+		if journal != nil {
 			ctx = codex.WithRefreshJournal(ctx, journal)
 		}
 	}
@@ -3054,6 +3050,13 @@ func ApplyCredentialRefreshFailure(current *Auth, err error, now time.Time, opts
 				}
 				decision.Unschedule = true
 			}
+		} else if isPendingRefreshOutcomeError(err) {
+			current.NextRetryAfter = time.Time{}
+			current.RefreshFailures = 0
+			current.LastError = cloneError(sanitizedRefreshErr)
+			current.StatusMessage = current.LastError.Message
+			current.NextRefreshAfter = now.Add(refreshCheckInterval)
+			decision.Reschedule = true
 		} else if invalidGrant {
 			current.RefreshFailures++
 			current.NextRefreshAfter = now.Add(invalidGrantBackoffDuration(current.RefreshFailures))
