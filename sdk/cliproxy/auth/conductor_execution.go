@@ -2870,7 +2870,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				homeExcludedAuthIDs[auth.ID] = struct{}{}
 				tried[auth.ID] = struct{}{}
 				if selection != nil {
-					if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "image_generation_disabled"); errEnd != nil {
+					if errEnd := m.endHomeSelectionBeforeExcludedRedispatch(ctx, selection, "image_generation_disabled", homeExcludedAuthIDs); errEnd != nil {
 						return nil, errEnd
 					}
 				}

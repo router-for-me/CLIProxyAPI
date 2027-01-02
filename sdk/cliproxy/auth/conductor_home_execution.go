@@ -265,7 +265,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 		}
 		tried[auth.ID] = struct{}{}
 		if eligibility := authSelectionEligibilityForRequest(ctx, opts); eligibility.disallowsForImageGeneration(auth) {
-			if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "image_generation_disabled"); errEnd != nil {
+			if errEnd := m.endHomeSelectionBeforeExcludedRedispatch(ctx, selection, "image_generation_disabled", tried); errEnd != nil {
 				return cliproxyexecutor.Response{}, errEnd
 			}
 			lastErr = keepPreferredCandidateError(lastErr, &Error{

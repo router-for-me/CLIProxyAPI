@@ -34,6 +34,8 @@ type redispatchTestDispatcher struct {
 	fail     func(call int) error
 	// legacy ignores excluded_auth_ids like an older Home server.
 	legacy bool
+	// codexImageOff returns this credential as a Codex one with image generation disabled.
+	codexImageOff string
 }
 
 func (*redispatchTestDispatcher) HeartbeatOK() bool { return true }
@@ -63,6 +65,11 @@ func (d *redispatchTestDispatcher) RPopAuthWithConstraints(_ context.Context, mo
 		if _, skip := excluded[authID]; skip {
 			continue
 		}
+		auth := Auth{ID: authID, Provider: "home-retry-contract", Status: StatusActive}
+		if authID == d.codexImageOff {
+			auth.Provider = "codex"
+			auth.Attributes = map[string]string{AttributeCodexDisableImageGeneration: "true"}
+		}
 		return json.Marshal(struct {
 			Concurrency homeConcurrencyTuple `json:"concurrency"`
 			Model       string               `json:"model"`
@@ -72,7 +79,7 @@ func (d *redispatchTestDispatcher) RPopAuthWithConstraints(_ context.Context, mo
 			Concurrency: homeConcurrencyTuple{Accounted: true, CredentialID: authID, Model: model},
 			Model:       model,
 			AuthIndex:   authID,
-			Auth:        Auth{ID: authID, Provider: "home-retry-contract", Status: StatusActive},
+			Auth:        auth,
 		})
 	}
 	return nil, home.ErrAuthNotFound
@@ -165,11 +172,16 @@ func redispatchTestIsHomeUnavailable(err error) bool {
 }
 
 func redispatchTestRun(manager *Manager, stream bool) ([]string, error) {
-	if stream {
-		result, errStream := manager.ExecuteStream(context.Background(), []string{"home-retry-contract"}, cliproxyexecutor.Request{Model: "gpt"}, cliproxyexecutor.Options{Stream: true})
+	return redispatchTestRunWithOptions(manager, []string{"home-retry-contract"}, cliproxyexecutor.Options{Stream: stream})
+}
+
+func redispatchTestRunWithOptions(manager *Manager, providers []string, opts cliproxyexecutor.Options) ([]string, error) {
+	req := cliproxyexecutor.Request{Model: "gpt"}
+	if opts.Stream {
+		result, errStream := manager.ExecuteStream(context.Background(), providers, req, opts)
 		return redispatchTestStreamOutcome(result, errStream)
 	}
-	response, errExecute := manager.Execute(context.Background(), []string{"home-retry-contract"}, cliproxyexecutor.Request{Model: "gpt"}, cliproxyexecutor.Options{})
+	response, errExecute := manager.Execute(context.Background(), providers, req, opts)
 	if errExecute != nil {
 		return nil, errExecute
 	}
@@ -266,16 +278,43 @@ func TestHomeRedispatchSkipsAckWaitForRefusedCredential(t *testing.T) {
 					return cliproxyexecutor.RequestAfterAuthInterceptResponse{}
 				},
 			}
-			var payloads []string
-			var errRun error
-			if stream {
-				result, errStream := manager.ExecuteStream(context.Background(), []string{"home-retry-contract"}, cliproxyexecutor.Request{Model: "gpt"}, opts)
-				payloads, errRun = redispatchTestStreamOutcome(result, errStream)
-			} else {
-				var response cliproxyexecutor.Response
-				response, errRun = manager.Execute(context.Background(), []string{"home-retry-contract"}, cliproxyexecutor.Request{Model: "gpt"}, opts)
-				payloads = []string{string(response.Payload)}
+			payloads, errRun := redispatchTestRunWithOptions(manager, []string{"home-retry-contract"}, opts)
+			if errRun != nil {
+				t.Fatalf("call error = %T %v, want b to serve it (home_unavailable=%v)", errRun, errRun, redispatchTestIsHomeUnavailable(errRun))
 			}
+			if !reflect.DeepEqual(payloads, []string{redispatchTestAccountB}) {
+				t.Fatalf("payloads = %q, want only account b", payloads)
+			}
+			if blocked.Load() != 1 {
+				t.Fatalf("unacknowledged releases of a = %d, want 1", blocked.Load())
+			}
+			if calls := executor.Calls(); !reflect.DeepEqual(calls, []string{redispatchTestAccountB}) {
+				t.Fatalf("executor calls = %v, want only b", calls)
+			}
+			if active := registry.FreezeInFlight(time.Time{}).Executions; len(active) != 0 {
+				t.Fatalf("execution scopes leaked: %v", active)
+			}
+		})
+	}
+}
+
+// redispatchTestCodexExecutor lets Home hand out a Codex credential; it must never run.
+type redispatchTestCodexExecutor struct{ *retryContractHomeExecutor }
+
+func (redispatchTestCodexExecutor) Identifier() string { return "codex" }
+
+// Account a has image generation disabled, and Home never acknowledges a's release.
+// a is excluded from the redispatch, so the image request is served by b.
+func TestHomeRedispatchSkipsAckWaitForImageDisabledCredential(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		t.Run(map[bool]string{true: "stream", false: "nonstream"}[stream], func(t *testing.T) {
+			var blocked atomic.Int32
+			dispatcher := &redispatchTestDispatcher{authIDs: []string{redispatchTestAccountA, redispatchTestAccountB}, codexImageOff: redispatchTestAccountA}
+			executor := newRedispatchTestRateLimitedExecutor(false)
+			manager, registry := newRedispatchTestManager(dispatcher, executor, redispatchTestReleaseSink(redispatchTestAccountA, nil, &blocked))
+			manager.RegisterExecutor(redispatchTestCodexExecutor{executor})
+			opts := cliproxyexecutor.Options{Stream: stream, Metadata: map[string]any{cliproxyexecutor.RequireImageGenerationMetadataKey: true}}
+			payloads, errRun := redispatchTestRunWithOptions(manager, []string{"codex", "home-retry-contract"}, opts)
 			if errRun != nil {
 				t.Fatalf("call error = %T %v, want b to serve it (home_unavailable=%v)", errRun, errRun, redispatchTestIsHomeUnavailable(errRun))
 			}
