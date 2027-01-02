@@ -257,6 +257,11 @@ routing:
   # session-affinity-rebind-on-models:
   #   - "claude-fable-5-2"
 
+  # Opt-in detection of structured error payloads returned with HTTP 200 status and
+  # pre-commit buffering of empty/role-only/usage-only SSE frames in the OpenAI-compatible
+  # executor so routing can fail over before committing downstream output. Default: false.
+  # detect-http-200-soft-errors: false
+
   # When true, unprefixed model requests only use credentials without a prefix (except when prefix == model name).
   force-model-prefix: false
 
