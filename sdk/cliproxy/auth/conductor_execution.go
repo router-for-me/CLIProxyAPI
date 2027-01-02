@@ -2367,6 +2367,12 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			}
 			result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, startedAt: attemptStart, AccessToken: authAccessTokenForRequest(execCtx, auth, execOpts.Headers), RefreshToken: authRefreshToken(auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			if errExec != nil {
+				if isIncompatibleRouteError(errExec) {
+					result.Error = resultErrorFromError(errExec)
+					m.recordAvailabilityNeutralResult(execCtx, result)
+					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, errExec)
+					continue
+				}
 				recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errExec)
 				result.Error = resultErrorFromError(errExec)
 				if ra := retryAfterFromError(errExec); ra != nil {
@@ -2389,7 +2395,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if shouldWrapRequestScopedContinueError(provider, errExec, action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
-				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) || isIncompatibleRouteError(errExec) {
+				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
 					m.recordAvailabilityNeutralResult(execCtx, result)
 				} else {
 					m.MarkResult(execCtx, result)
@@ -2418,10 +2424,6 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				if isTerminalRequestStopErrorForProvider(provider, errExec) || isResponsesCompactRequestFaultError(execOpts, errExec) || (!isCredentialScopedError(errExec) && isRequestInvalidError(errExec)) {
 					return cliproxyexecutor.Response{}, errExec
-				}
-				if isIncompatibleRouteError(errExec) {
-					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, errExec)
-					continue
 				}
 				authErr = errExec
 				if result.CredentialScope || isImageGenerationDisabledError(errExec) || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
@@ -2744,6 +2746,12 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			}
 			result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, Options: execOpts, SkipQuotaObservation: true, startedAt: attemptStart, AccessToken: authAccessTokenForRequest(execCtx, auth, execOpts.Headers), RefreshToken: authRefreshToken(auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			if errExec != nil {
+				if isIncompatibleRouteError(errExec) {
+					result.Error = resultErrorFromError(errExec)
+					m.recordAvailabilityNeutralResult(execCtx, result)
+					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, errExec)
+					continue
+				}
 				recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errExec)
 				result.Error = resultErrorFromError(errExec)
 				if ra := retryAfterFromError(errExec); ra != nil {
@@ -2796,10 +2804,6 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				}
 				if isTerminalRequestStopErrorForProvider(provider, errExec) || (!isCredentialScopedError(errExec) && isRequestInvalidError(errExec)) {
 					return cliproxyexecutor.Response{}, errExec
-				}
-				if isIncompatibleRouteError(errExec) {
-					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, errExec)
-					continue
 				}
 				authErr = errExec
 				if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {

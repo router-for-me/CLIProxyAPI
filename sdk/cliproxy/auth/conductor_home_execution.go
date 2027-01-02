@@ -542,11 +542,11 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(selection.Provider, result.RetryAfter) {
 				recordRequestRetryRefusedAuth(ctx, auth.ID)
 			}
-			action, okAction := matchRequestScopedErrorAction(preparedAuth, errExecute, m.requestScopedErrorConfig(execCtx))
-			if errExecute != nil && isIncompatibleRouteError(errExecute) {
+			if isIncompatibleRouteError(errExecute) {
 				incompatErr = keepPreferredCandidateError(incompatErr, errExecute)
 				continue
 			}
+			action, okAction := matchRequestScopedErrorAction(preparedAuth, errExecute, m.requestScopedErrorConfig(execCtx))
 			applyRequestScopedActionToResult(errExecute, action, okAction, &result)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				releaseAttempt()

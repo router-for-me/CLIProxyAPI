@@ -340,6 +340,70 @@ func TestManagerExecuteTranscriptionNativeOnlyFailover(t *testing.T) {
 		}
 	})
 
+	t.Run("fails over even with HTTP 400 match-all stop rule configured", func(t *testing.T) {
+		m := NewManager(nil, nil, nil)
+		id1 := t.Name() + "-cred-1"
+		id2 := t.Name() + "-cred-2"
+		var calls1, calls2 atomic.Int32
+		exec := &nativeFailoverTestExecutor{
+			id:         "openai-compatible-rule-dual",
+			failAuthID: id1,
+			callsByID:  map[string]*atomic.Int32{id1: &calls1, id2: &calls2},
+		}
+		m.RegisterExecutor(exec)
+		stopRule := []config.RequestScopedErrorRule{
+			{
+				Status:      http.StatusBadRequest,
+				MatchRegexr: []string{".*"},
+				Action:      RequestScopedActionStop,
+			},
+		}
+		for _, id := range []string{id1, id2} {
+			a := &Auth{
+				ID:       id,
+				Provider: exec.Identifier(),
+				Status:   StatusActive,
+				Metadata: map[string]any{
+					"request_scoped_errors": stopRule,
+				},
+			}
+			if _, err := m.Register(context.Background(), a); err != nil {
+				t.Fatalf("Register(%s): %v", id, err)
+			}
+			registry.GetGlobalRegistry().RegisterClient(id, exec.Identifier(), []*registry.ModelInfo{{ID: "native-rule-asr"}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+			m.RefreshSchedulerEntry(id)
+		}
+
+		// Sanity check: the stop rule matches a real upstream 400 on cred-1.
+		cred1, _ := m.GetByID(id1)
+		if action, ok := MatchRequestScopedErrorAction(cred1, &Error{HTTPStatus: http.StatusBadRequest, Message: "upstream bad request"}, nil); !ok || action != RequestScopedActionStop {
+			t.Fatalf("precondition failed: MatchRequestScopedErrorAction = (%q, %v), want (%q, true)", action, ok, RequestScopedActionStop)
+		}
+
+		req := cliproxyexecutor.Request{
+			Model:   "native-rule-asr",
+			Payload: []byte(`{"model":"native-rule-asr","response_format":"verbose_json","file":{"filename":"clip.wav","data":"QUJD"}}`),
+		}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:   transcription.Format,
+			ResponseFormat: transcription.Format,
+		}
+		resp, err := m.Execute(context.Background(), []string{exec.Identifier()}, req, opts)
+		if err != nil {
+			t.Fatalf("Execute failed under HTTP 400 stop rule: %v", err)
+		}
+		if string(resp.Payload) != `{"text":"native-ok","segments":[]}` {
+			t.Fatalf("payload = %s, want native-ok", resp.Payload)
+		}
+		if calls2.Load() != 1 {
+			t.Fatalf("cred-2 calls = %d, want 1", calls2.Load())
+		}
+		if c1, ok := m.GetByID(id1); !ok || c1.Unavailable || c1.Status != StatusActive {
+			t.Fatalf("cred-1 penalized under stop rule: ok=%v unavailable=%v status=%v", ok, c1.Unavailable, c1.Status)
+		}
+	})
+
 	t.Run("all credentials incompatible returns 400 without retry loop", func(t *testing.T) {
 		m := NewManager(nil, nil, nil)
 		id1 := t.Name() + "-cred-1"
