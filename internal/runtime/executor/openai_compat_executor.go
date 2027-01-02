@@ -14,6 +14,7 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -26,6 +27,7 @@ import (
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials/bedrock"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -47,12 +49,13 @@ func ensureOpenAICompatUserAgent(r *http.Request, clientHeaders ...http.Header) 
 	misc.EnsureHeader(r.Header, util.ResolveClientHeaders(r, clientHeaders...), "User-Agent", openAICompatDefaultUserAgent)
 }
 
-// OpenAICompatExecutor implements a stateless executor for OpenAI-compatible providers.
+// OpenAICompatExecutor executes requests for OpenAI-compatible providers.
 // It performs request/response translation and executes against the provider base URL
-// using per-auth credentials (API key) and per-auth HTTP transport (proxy) from context.
+// using per-auth credentials and per-auth HTTP transport (proxy) from context.
 type OpenAICompatExecutor struct {
 	provider string
 	cfg      *config.Config
+	profiles sync.Map // [profile name, base URL] -> *bedrock.Profile
 }
 
 // NewOpenAICompatExecutor creates an executor bound to a provider key (e.g., "openrouter").
@@ -72,6 +75,9 @@ func (e *OpenAICompatExecutor) UsesConfig(cfg *config.Config) bool {
 func (e *OpenAICompatExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
 	if req == nil {
 		return nil
+	}
+	if auth != nil && auth.Attributes["bedrock_profile"] != "" {
+		return errors.New("Bedrock profiles support Chat Completions only")
 	}
 	_, apiKey := e.resolveCredentials(auth)
 	if strings.TrimSpace(apiKey) != "" {
@@ -102,12 +108,40 @@ func (e *OpenAICompatExecutor) HttpRequest(ctx context.Context, auth *cliproxyau
 	return httpClient.Do(httpReq)
 }
 
+// doChatRequest signs only the final payload of the selected local configuration.
+// Name-based fallbacks, files and Home credentials cannot select host profiles.
+func (e *OpenAICompatExecutor) doChatRequest(client *http.Client, req *http.Request, payload []byte, auth *cliproxyauth.Auth, compat *config.OpenAICompatibility) (*http.Response, error) {
+	if auth == nil || auth.Attributes["bedrock_profile"] == "" {
+		return client.Do(req)
+	}
+	index, err := strconv.Atoi(auth.Attributes["config_index"])
+	if err != nil || e.cfg == nil || e.cfg.Home.Enabled || auth.AuthSourceKind() != cliproxyauth.AuthSourceConfig ||
+		index < 0 || index >= len(e.cfg.OpenAICompatibility) || compat != &e.cfg.OpenAICompatibility[index] ||
+		compat.Disabled || compat.Name != auth.Attributes["compat_name"] || compat.BedrockProfile != auth.Attributes["bedrock_profile"] ||
+		strings.TrimSpace(compat.BaseURL) != auth.Attributes["base_url"] || len(compat.APIKeyEntries) != 0 {
+		return nil, errors.New("bedrock: selected credential does not match a local AWS profile group")
+	}
+	key := [2]string{compat.BedrockProfile, compat.BaseURL}
+	profile, ok := e.profiles.Load(key)
+	if !ok {
+		p, errProfile := bedrock.NewProfile(compat.BedrockProfile, compat.BaseURL)
+		if errProfile != nil {
+			return nil, errProfile
+		}
+		profile, _ = e.profiles.LoadOrStore(key, p)
+	}
+	return profile.(*bedrock.Profile).Do(client, req, payload)
+}
+
 func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	if opts.SourceFormat == sdktranslator.FormatOpenAIDecisions {
 		return resp, statusErr{code: http.StatusNotFound, msg: "OpenAI-compatible providers do not support Decisions"}
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
+		if auth != nil && auth.Attributes["bedrock_profile"] != "" {
+			return resp, statusErr{code: http.StatusBadRequest, msg: "Bedrock profiles support Chat Completions only"}
+		}
 		return e.executeImages(ctx, auth, req, opts, endpointPath)
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
@@ -227,7 +261,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, err := httpClient.Do(httpReq)
+	httpResp, err := e.doChatRequest(httpClient, httpReq, translated, auth, compat)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
@@ -405,6 +439,9 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
+		if auth != nil && auth.Attributes["bedrock_profile"] != "" {
+			return nil, statusErr{code: http.StatusBadRequest, msg: "Bedrock profiles support Chat Completions only"}
+		}
 		return e.executeImagesStream(ctx, auth, req, opts, endpointPath)
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
@@ -513,7 +550,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	// Early role/empty frames are only first-packet fallbacks, not effective tokens.
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
-	httpResp, err := httpClient.Do(httpReq)
+	httpResp, err := e.doChatRequest(httpClient, httpReq, translated, auth, compat)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return nil, err

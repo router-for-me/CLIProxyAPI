@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials/bedrock"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
@@ -104,6 +105,9 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errValidate := cfg.ValidateCredentialWeights(); errValidate != nil {
 		return nil, errValidate
 	}
+	if errValidate := cfg.ValidateBedrockProfiles(); errValidate != nil {
+		return nil, errValidate
+	}
 	if errValidate := cfg.Codex.LiveMediaRelay.Validate(); errValidate != nil {
 		return nil, errValidate
 	}
@@ -168,6 +172,22 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	}
 
 	return &startupConfig{cfg: &cfg, docs: docs}, nil
+}
+
+// ValidateBedrockProfiles checks local profile groups before startup and SDK synthesis.
+func (cfg *Config) ValidateBedrockProfiles() error {
+	for i, group := range cfg.OpenAICompatibility {
+		if group.BedrockProfile == "" {
+			continue
+		}
+		if cfg.Home.Enabled || len(group.APIKeyEntries) != 0 {
+			return fmt.Errorf("openai-compatibility[%d]: bedrock-profile requires standalone configuration and empty keys", i)
+		}
+		if _, err := bedrock.NewProfile(group.BedrockProfile, group.BaseURL); err != nil {
+			return fmt.Errorf("openai-compatibility[%d]: %w", i, err)
+		}
+	}
+	return nil
 }
 
 func (cfg *Config) sanitizeStartupConfig() {

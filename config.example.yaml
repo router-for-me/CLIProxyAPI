@@ -1107,6 +1107,16 @@ upstream:
 #   # OpenAI compatibility providers
 #
 #   openai-compatibility:
+#     # Local AWS shared profile. Use a regional Bedrock Chat Completions base URL.
+#     # Leave keys empty and do not add Authorization or AWS signing headers.
+#     - name: "bedrock"
+#       base-url: "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+#       bedrock-profile: "my-profile"
+#       keys: []
+#       models:
+#         - name: "openai.gpt-oss-20b-1:0"
+#           alias: "managed-chat"
+#
 #     - name: "openrouter" # The name of the provider; it will be used in the user agent and other places.
 #       disabled: false # optional: set to true to disable this provider without removing it
 #       prefix: "test" # optional: require calls like "test/kimi-k2" to target this provider's credentials
