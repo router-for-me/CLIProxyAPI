@@ -320,6 +320,10 @@ func unwrapStoppedStreamError(err error) error {
 
 func roundPickFailureError(lastErr, upstreamErr, errPick error) error {
 	preferred := preferredExecutionAttemptError(lastErr, upstreamErr)
+	var cooldownErr *modelCooldownError
+	if errors.As(errPick, &cooldownErr) && cooldownErr != nil && isPositiveQuotaRejectionError(preferred) {
+		return errPick
+	}
 	if isSchedulerRejectError(errPick) {
 		return markRoundEndedBySchedulerReject(preferred)
 	}
