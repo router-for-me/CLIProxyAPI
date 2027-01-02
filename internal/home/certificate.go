@@ -311,7 +311,10 @@ func requestClientCertificate(ctx context.Context, claims homeJWTClaims, csrPEM 
 	dialCtx, cancel := context.WithTimeout(ctx, homeCertificateRequestTimeout)
 	defer cancel()
 	addr := net.JoinHostPort(strings.TrimSpace(claims.IP), strconv.Itoa(claims.Port))
-	conn, errDial := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	// Enrollment may consume a one-time secret. Never replay a sent request.
+	conn, errDial := retryBootstrap(dialCtx, "certificate dial", func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	})
 	if errDial != nil {
 		return response, errDial
 	}

@@ -38,7 +38,7 @@ func TestHeartbeatFailoverDiscoveryKeepsReachableTarget(t *testing.T) {
 	client := New(config.HomeConfig{Enabled: true, Host: "127.0.0.1", Port: 1})
 	client.clusterNodes = []clusterNode{{IP: backup.homeCfg.Host, Port: backup.homeCfg.Port}}
 	client.markMembershipTakeoverEligible()
-	client.markSubscriptionTimeout()
+	client.markReconnectFailure("subscription", context.DeadlineExceeded)
 	next := client.NewLifetime()
 	defer next.Close()
 	switched, errRefresh := next.refreshClusterNodes(t.Context())

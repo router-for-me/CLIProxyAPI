@@ -255,7 +255,6 @@ func run() (exitStatus int) {
 	var configLoadedFromHome bool
 	var homeClient *home.Client
 	var homePluginSyncReport homeplugins.SyncReport
-	var homePluginStatusReady bool
 	var (
 		usePostgresStore                 bool
 		pgStoreDSN                       string
@@ -397,7 +396,7 @@ func run() (exitStatus int) {
 		}()
 
 		ctxHomeConfig, cancelHomeConfig := context.WithTimeout(context.Background(), 30*time.Second)
-		raw, errGetConfig := homeClient.GetConfig(ctxHomeConfig)
+		raw, errGetConfig := homeClient.BootstrapConfig(ctxHomeConfig)
 		cancelHomeConfig()
 		if errGetConfig != nil {
 			log.Errorf("failed to fetch config from home: %v", errGetConfig)
@@ -423,9 +422,7 @@ func run() (exitStatus int) {
 			ctxHomePlugins, cancelHomePlugins := context.WithTimeout(context.Background(), 30*time.Second)
 			installedVersions, errInstalledPlugins := homeplugins.InstalledVersions(&pluginSyncCfg)
 			if errInstalledPlugins != nil {
-				homePluginStatusReady = true
 				errHomePlugins = errInstalledPlugins
-				homePluginSyncReport = homeplugins.CompletedSyncReport(platform, errInstalledPlugins)
 			} else {
 				pluginSyncRequest := sdkpluginstore.PluginSyncRequest{
 					SchemaVersion:     sdkpluginstore.PluginSyncSchemaVersion,
@@ -433,37 +430,23 @@ func run() (exitStatus int) {
 					GOARCH:            platform.GOARCH,
 					InstalledVersions: installedVersions,
 				}
-				pluginSyncResponse, errFetchPlugins := homeClient.GetPluginSync(ctxHomePlugins, pluginSyncRequest)
+				pluginSyncResponse, errFetchPlugins := homeClient.BootstrapPluginSync(ctxHomePlugins, pluginSyncRequest)
 				errHomePlugins = errFetchPlugins
 				switch {
 				case errHomePlugins == nil:
-					homePluginStatusReady = true
 					homePluginSyncReport, errHomePlugins = homeplugins.SyncResolvedWithReport(ctxHomePlugins, &pluginSyncCfg, pluginSyncResponse.Items, pluginSyncResponse.ExpiresAt, pluginSyncRequest.InstalledVersions, pluginHost)
 				case errors.Is(errHomePlugins, home.ErrPluginSyncUnsupported):
-					homePluginStatusReady = true
 					homePluginSyncReport, errHomePlugins = homeplugins.SyncWithReport(ctxHomePlugins, &pluginSyncCfg, pluginHost)
-				default:
-					homePluginStatusReady = true
-					homePluginSyncReport = homeplugins.CompletedSyncReport(platform, errHomePlugins)
 				}
 				pluginSyncRequest.Clear()
 				pluginSyncResponse.Clear()
 			}
 			cancelHomePlugins()
 		} else {
-			homePluginStatusReady = true
 			homePluginSyncReport = homeplugins.CompletedSyncReport(platform, nil)
 		}
 		if errHomePlugins != nil {
 			log.Errorf("failed to sync plugins from home: %v", errHomePlugins)
-		}
-		if homePluginStatusReady {
-			errReportPlugins := home.ReportPluginStatus(context.Background(), homeClient, homeCfg.NodeID, homePluginSyncReport)
-			if errReportPlugins != nil {
-				log.Warnf("failed to report home plugin sync status: %v", errReportPlugins)
-			}
-		}
-		if errHomePlugins != nil {
 			return 1
 		}
 		cfg = parsed
@@ -682,22 +665,16 @@ func run() (exitStatus int) {
 	// Register built-in access providers before constructing services.
 	configaccess.Register(&cfg.SDKConfig)
 	pluginHost.ApplyConfig(context.Background(), cfg)
-	if configLoadedFromHome && homePluginStatusReady {
-		errHomePluginLoad := homeplugins.MarkLoadResults(&homePluginSyncReport, pluginHost)
-		errReportPlugins := home.ReportPluginStatus(context.Background(), homeClient, cfg.Home.NodeID, homePluginSyncReport)
-		if errHomePluginLoad != nil {
+	if configLoadedFromHome {
+		// Validate startup locally. The runtime config worker reports the current
+		// plugin state after SUBSCRIBE and its fresh controlled command probe.
+		if errHomePluginLoad := homeplugins.MarkLoadResults(&homePluginSyncReport, pluginHost); errHomePluginLoad != nil {
 			logStartupErrorf("failed to load home plugins: %v", errHomePluginLoad)
-		}
-		if errReportPlugins != nil {
-			log.Warnf("failed to report home plugin load status: %v", errReportPlugins)
-		}
-		if errHomePluginLoad != nil {
 			return 1
 		}
 	}
 	if homeClient != nil {
-		// The bootstrap client is not owned by the runtime service. Close it after
-		// the final startup report so it cannot retain an idle RESP connection.
+		// The bootstrap client is not owned by the runtime service.
 		homeClient.Close()
 		homeClient = nil
 	}

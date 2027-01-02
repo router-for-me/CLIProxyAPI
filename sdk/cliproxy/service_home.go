@@ -26,6 +26,10 @@ type homeSubscriberSupervisor struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
+	// Written between lifetimes, read by just the current config worker.
+	recoveryStarted time.Time
+	recoveryPlan    string
+
 	publisherMu   sync.Mutex
 	publisherDone <-chan struct{}
 	publishedAt   atomic.Pointer[time.Time]
@@ -493,8 +497,8 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 		close(supervisor.done)
 	}()
 
-	var previousClient *home.Client
-	var retryBackoff homeSubscriberRetryBackoff
+	nextClient := home.New(homeCfg)
+	retryBackoff := homeSubscriberRetryBackoff{startupUntil: time.Now().Add(30 * time.Second)}
 	registry := executionregistry.New()
 	cancelBound := atomic.Int64{}
 	cancelBound.Store(int64(internalconfig.CredentialConcurrencyConfig{}.WithDefaults().CPACancelBound))
@@ -517,12 +521,7 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 	for homeCtx.Err() == nil {
 		supervisor.setPublisherCompletion(nil)
 		supervisor.publishedAt.Store(nil)
-		client := previousClient
-		if client == nil {
-			client = home.New(homeCfg)
-		} else {
-			client = client.NewLifetime()
-		}
+		client := nextClient
 		client.SetManagedLifetime(true)
 		releaseCtx, releaseCancel := context.WithCancel(context.WithoutCancel(homeCtx))
 		releaseFlusher.SetConfigProvider(client.LimiterConfig)
@@ -568,14 +567,21 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 		// Exclude draining and retry waits from the successful subscription lifetime.
 		endedAt := time.Now()
 		plannedRebalance := errors.Is(errRun, home.ErrRebalanceRequested)
+		// A supervisor replacement cancels only homeCtx. A lost connection
+		// must not become a graceful leave if shutdown races the failure.
+		gracefulStop := homeCtx.Err() == context.Canceled && errors.Is(errRun, context.Cause(homeCtx)) &&
+			(parentCtx.Err() == context.Canceled || s.shutdownCleanupStarted.Load()) && !plannedRebalance
 		settleBound := time.Duration(cancelBound.Load())
+		settlePending := func() error {
+			client.FenceDispatch()
+			settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(parentCtx), settleBound)
+			defer cancelSettle()
+			return registry.WaitPending(settleCtx)
+		}
 		var errPending error
 		if plannedRebalance {
 			// Settle issued dispatches before deciding between target takeover and source drain/flush.
-			client.FenceDispatch()
-			settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(parentCtx), settleBound)
-			errPending = registry.WaitPending(settleCtx)
-			cancelSettle()
+			errPending = settlePending()
 		}
 		lifetimeCancel()
 		<-workerDone
@@ -583,16 +589,28 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 			<-publisherDone
 		}
 
+		if published.Load() && homeCtx.Err() == nil {
+			supervisor.recoveryStarted = endedAt
+			supervisor.recoveryPlan = ""
+			if plannedRebalance {
+				supervisor.recoveryPlan = client.RebalancePlanID()
+			}
+		}
 		s.detachHomeSubscriberLifetime(client, registry)
 		retry := errRun != nil && homeCtx.Err() == nil
 		if retry {
 			releaseCancel()
 			<-releaseDone
-			client.Close()
 			if !plannedRebalance {
-				settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(parentCtx), settleBound)
-				errPending = registry.WaitPending(settleCtx)
-				cancelSettle()
+				// Losing the subscription does not imply that an issued dispatch
+				// lost its reply on the independent command connection.
+				errPending = settlePending()
+			}
+			client.Close()
+			if errPending != nil && !plannedRebalance {
+				// Close interrupts stuck commands. Let their owners distinguish a
+				// failed probe from an RPOP with an unknown outcome before draining.
+				errPending = settlePending()
 			}
 			if errPending != nil {
 				log.WithError(errPending).Error("failed to settle pending Home dispatches before subscriber replacement")
@@ -603,7 +621,14 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 			if legacyProtocol {
 				client.EnableLegacyMembership()
 			}
-			if client.AmbiguousDispatch() || home.IsMembershipTakeoverUnavailableError(errRun) || legacyProtocol || client.LegacyMembership() {
+			mustDrain := client.AmbiguousDispatch() || home.IsMembershipTakeoverUnavailableError(errRun) || legacyProtocol || client.LegacyMembership()
+			// Keep the original admission budget for one safe return to the
+			// source. A failed return or a lost ownership claim ends the plan.
+			rollback := !mustDrain && !home.IsMembershipConflictError(errRun) && client.RebalanceRollback()
+			if s.coreManager != nil && (mustDrain || (!plannedRebalance && !rollback)) {
+				s.coreManager.AbortHomeRebalance(homeCtx, generation)
+			}
+			if mustDrain {
 				registry.SetReleaseSink(nil)
 				drainCtx, cancelDrain := context.WithTimeout(context.WithoutCancel(parentCtx), settleBound)
 				errDrain := registry.Drain(drainCtx)
@@ -618,20 +643,33 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 				releaseFlusher = home.NewReleaseFlusher(nil, nil)
 				registry.SetReleaseSink(releaseFlusher.MarkDirty)
 			}
-			var healthyFor time.Duration
-			if publishedAt := supervisor.publishedAt.Load(); publishedAt != nil {
-				healthyFor = endedAt.Sub(*publishedAt)
-			}
-			retryDelay := retryBackoff.next(healthyFor, plannedRebalance, rand.Float64())
-			if plannedRebalance {
-				log.Info("home config subscription reconnecting for load balance")
+			publishedAt := supervisor.publishedAt.Load()
+			var retryDelay time.Duration
+			if rollback {
+				log.Warnf("Home rebalance target unavailable, returning to source: plan=%q error=%v", supervisor.recoveryPlan, errRun)
 			} else {
-				log.Warnf("home config subscription lifetime ended; retrying in %s: %v", retryDelay, errRun)
+				retryDelay = retryBackoff.afterLifetime(client, errRun, mustDrain, publishedAt, endedAt, rand.Float64())
+				if plannedRebalance {
+					log.Info("home config subscription reconnecting for load balance")
+				} else {
+					log.Warnf("home config subscription lifetime ended; retrying in %s: %v", retryDelay, errRun)
+				}
 			}
-			if retryDelay > 0 && !waitForHomeSubscriberRetry(homeCtx, retryDelay) {
+			// Only the first fast retry after a stable period may stay on the
+			// source. A short-lived recovery keeps the backoff above that tier.
+			var probe func(context.Context) *home.Client
+			if !plannedRebalance && !mustDrain && publishedAt != nil && retryBackoff.delay == homeSubscriberFailoverInitial {
+				probe = client.ReconnectProbe()
+			}
+			nextClient = waitForHomeReconnect(homeCtx, retryDelay, probe)
+			if homeCtx.Err() != nil {
 				return
 			}
-			previousClient = client
+			if nextClient == nil {
+				nextClient = client.NewLifetime()
+			} else {
+				log.Info("home responded during retry backoff; reconnecting to the same node")
+			}
 			continue
 		}
 
@@ -641,6 +679,10 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 		var errFlush error
 		if errDrain == nil {
 			errFlush = releaseFlusher.Flush(drainCtx)
+			if gracefulStop && errFlush == nil {
+				// Drain prevents further releases. Share the remaining cleanup budget.
+				s.leaveHomeMembership(drainCtx, client)
+			}
 		}
 		cancelDrain()
 		releaseCancel()
@@ -661,6 +703,25 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
 			return
 		}
 		return
+	}
+}
+
+func (s *Service) leaveHomeMembership(drainCtx context.Context, client *home.Client) {
+	s.homeMu.Lock()
+	shutdown := s.homeShutdownCtx
+	s.homeMu.Unlock()
+	if shutdown != nil {
+		if shutdown.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithCancel(drainCtx)
+		defer cancel()
+		stop := context.AfterFunc(shutdown, cancel)
+		defer stop()
+		drainCtx = ctx
+	}
+	if errLeave := client.LeaveMembership(drainCtx); errLeave != nil {
+		log.Warn("Home membership leave unconfirmed, falling back to normal cleanup")
 	}
 }
 
@@ -722,10 +783,10 @@ func (s *Service) runHomeConfigWorkerWithSupervisor(lifetimeCtx, homeCtx context
 				s.homeClient = client
 				s.homeRegistry = registry
 				s.homeDrainBound = time.Duration(cancelBound.Load())
-				if s.coreManager != nil {
-					s.homeDispatchBundle = s.coreManager.PublishHomeDispatch(client, registry, generation)
-				}
 				home.SetCurrent(client)
+				if s.coreManager != nil {
+					s.homeDispatchBundle = s.coreManager.PublishManagedHomeDispatch(homeCtx, client, registry, generation)
+				}
 				if s.homeLogForwarder == nil {
 					s.homeLogForwarder = startHomeLogForwarder(0)
 				}
@@ -758,6 +819,9 @@ func (s *Service) runHomeConfigWorkerWithSupervisor(lifetimeCtx, homeCtx context
 			return
 		}
 		if publish != nil {
+			if supervisor != nil && !supervisor.recoveryStarted.IsZero() {
+				log.Infof("Home dispatch restored: plan=%q elapsed=%s", supervisor.recoveryPlan, supervisor.publishedAt.Load().Sub(supervisor.recoveryStarted))
+			}
 			s.startHomeInFlightPublisher(lifetimeCtx, client, registry, supervisor)
 			s.startHomeUsageForwarder(lifetimeCtx, client)
 		}

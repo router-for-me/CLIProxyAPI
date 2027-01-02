@@ -25,7 +25,9 @@ func TestServiceRebalanceReleaseOwnershipAcrossCancellation(t *testing.T) {
 				target := newRebalanceAdmissionHome(t, false)
 				ack := make(chan struct{})
 				var ackOnce sync.Once
+				leaves := make(chan []string, 4)
 				source.mu.Lock()
+				source.leaves = leaves
 				source.target = target.listener.Addr().String()
 				if mode != "success" {
 					source.releaseACK = ack
@@ -211,6 +213,9 @@ func TestServiceRebalanceReleaseOwnershipAcrossCancellation(t *testing.T) {
 				}
 				if canceledBySupervisor.Load() != 0 || (mode != "shutdown" && ctx.Err() != nil) {
 					t.Fatal("final release failed and canceled the parent service")
+				}
+				if len(leaves) != 0 {
+					t.Fatal("source membership was surrendered during planned migration")
 				}
 				if _, errLate := client.RPopAuth(context.Background(), "late", "", nil, 1); !errors.Is(errLate, home.ErrDispatchFenced) {
 					t.Fatalf("old lifetime reopened dispatch: %v", errLate)

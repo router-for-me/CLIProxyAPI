@@ -7,12 +7,20 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 func balanceTestRedisReply(args []string) string {
+	if strings.EqualFold(args[0], "GET") && len(args) > 1 && args[1] == redisKeyConfig {
+		const config = "credential-concurrency:\n  lifecycle-config-revision: 1\n"
+		return fmt.Sprintf("$%d\r\n%s\r\n", len(config), config)
+	}
+	if strings.EqualFold(args[0], "CLUSTER") && len(args) > 1 && args[1] == "NODES" {
+		return "$22\r\n{\"ok\":true,\"nodes\":[]}\r\n"
+	}
 	if strings.EqualFold(args[0], "HELLO") {
 		return "%6\r\n$6\r\nserver\r\n$5\r\nredis\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
 	}
@@ -178,15 +186,23 @@ func TestClusterBalanceOldHomeAndResultRetry(t *testing.T) {
 
 func TestRunConfigSubscriberLifetimeExecutesHomePlanAndReportsSuccess(t *testing.T) {
 	var directive atomic.Value
+	readyForReport := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	target, targetCommands := newRedisCommandTestClient(t, func(args []string) string {
 		switch strings.ToUpper(args[0]) {
 		case "CLUSTER":
 			if args[1] == "BALANCE" {
+				select {
+				case <-readyForReport:
+				case <-ctx.Done():
+					return ""
+				}
 				return "$11\r\n{\"ok\":true}\r\n"
 			}
 			return "$22\r\n{\"ok\":true,\"nodes\":[]}\r\n"
 		case "GET":
-			return "$3\r\n{}\n\r\n"
+			return balanceTestRedisReply(args)
 		case "SUBSCRIBE":
 			return "*3\r\n$9\r\nsubscribe\r\n$6\r\nconfig\r\n:1\r\n"
 		default:
@@ -227,9 +243,21 @@ func TestRunConfigSubscriberLifetimeExecutesHomePlanAndReportsSuccess(t *testing
 	next.SetManagedLifetime(true)
 	t.Cleanup(next.Close)
 	ready := false
-	_ = next.RunConfigSubscriberLifetime(context.Background(), func([]byte) error {
+	_ = next.RunConfigSubscriberLifetime(ctx, func([]byte) error {
 		return next.SetLifecycleConfig(config.CredentialConcurrencyConfig{LifecycleConfigRevision: 1})
-	}, func() { ready = next.HeartbeatOK(); next.Close() })
+	}, func() {
+		ready = next.HeartbeatOK()
+		next.mu.Lock()
+		reporting := next.balance.reporting
+		next.mu.Unlock()
+		close(readyForReport)
+		select {
+		case <-reporting:
+		case <-ctx.Done():
+			t.Error("report did not finish after readiness")
+		}
+		cancel()
+	})
 	if !ready || next.balance.moving || next.balance.result != "" {
 		t.Fatal("target ACK/probe/result did not complete")
 	}
@@ -255,7 +283,7 @@ func TestClusterBalanceBootstrapTieAndNormalization(t *testing.T) {
 		t.Fatalf("nodes = %#v", nodes)
 	}
 	for index, draw := range []float64{0, 0.9} {
-		node, ok := client.chooseClusterNodeLocked(nodes, false, draw)
+		node, ok := client.chooseClusterNodeLocked(nodes, nil, draw)
 		if !ok || node.IP != fmt.Sprintf("home-%d", index) {
 			t.Fatalf("choice = %#v", node)
 		}
