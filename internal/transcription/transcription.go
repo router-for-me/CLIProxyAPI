@@ -65,14 +65,81 @@ func PayloadAudioFormat(payload []byte) string {
 	return AudioFormat(file.Get("filename").String(), file.Get("content_type").String())
 }
 
-// ChatAudioFormat extracts the normalized audio format from an adapted chat
-// transcription payload, falling back to PayloadAudioFormat for an unadapted
-// internal transcription payload.
-func ChatAudioFormat(payload []byte) string {
-	if format := strings.ToLower(strings.TrimSpace(util.ParseGJSONBytesNoCopy(payload).Get("messages.0.content.1.input_audio.format").String())); format != "" {
-		return format
+type chatMessagePayload struct {
+	Content json.RawMessage `json:"content"`
+}
+
+type chatContentPartPayload struct {
+	Type       string `json:"type"`
+	InputAudio *struct {
+		Format string `json:"format"`
+	} `json:"input_audio"`
+}
+
+type chatEnvelopePayload struct {
+	Messages []chatMessagePayload `json:"messages"`
+}
+
+// ChatAudioFormats extracts all normalized input_audio formats from an adapted
+// chat transcription payload by scanning all messages and content parts without
+// assuming fixed offsets. If no chat input_audio parts are found, it falls back
+// to PayloadAudioFormat for an unadapted internal transcription payload.
+func ChatAudioFormats(payload []byte) []string {
+	var envelope chatEnvelopePayload
+	if err := json.Unmarshal(payload, &envelope); err == nil && len(envelope.Messages) > 0 {
+		var formats []string
+		for _, msg := range envelope.Messages {
+			if len(msg.Content) == 0 {
+				continue
+			}
+			var parts []chatContentPartPayload
+			if errParts := json.Unmarshal(msg.Content, &parts); errParts != nil {
+				continue
+			}
+			for _, part := range parts {
+				if part.InputAudio == nil && !strings.EqualFold(strings.TrimSpace(part.Type), "input_audio") {
+					continue
+				}
+				format := ""
+				if part.InputAudio != nil {
+					format = strings.ToLower(strings.TrimSpace(part.InputAudio.Format))
+				}
+				formats = append(formats, format)
+			}
+		}
+		if len(formats) > 0 {
+			return formats
+		}
 	}
-	return PayloadAudioFormat(payload)
+	if format := PayloadAudioFormat(payload); format != "" {
+		return []string{format}
+	}
+	return nil
+}
+
+// ChatAudioFormat extracts the first normalized audio format from an adapted
+// chat transcription payload, falling back to PayloadAudioFormat for an
+// unadapted internal transcription payload.
+func ChatAudioFormat(payload []byte) string {
+	formats := ChatAudioFormats(payload)
+	if len(formats) == 0 {
+		return ""
+	}
+	return formats[0]
+}
+
+// ValidateChatRouteFormats validates every extracted audio format against the
+// target chat route so trailing or reordered input_audio parts are all checked.
+func ValidateChatRouteFormats(provider string, toFormat translator.Format, audioFormats []string) error {
+	if len(audioFormats) == 0 {
+		return ValidateChatRoute(provider, toFormat, "")
+	}
+	for _, audioFormat := range audioFormats {
+		if err := ValidateChatRoute(provider, toFormat, audioFormat); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ValidateChatRoute rejects target routes that drop input_audio or cannot

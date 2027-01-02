@@ -121,7 +121,7 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 		// Retry on the same credential before the manager can mark the model unavailable.
 		req, opts, err = transcription.ChatRequest(req, opts)
 		if err != nil {
-			return resp, cliproxyauth.NewRequestScopedError(err.Error(), http.StatusBadRequest)
+			return resp, cliproxyauth.NewIncompatibleRouteError(err.Error())
 		}
 		transcription.ReportMode(ctx, transcription.ModeChat)
 	}

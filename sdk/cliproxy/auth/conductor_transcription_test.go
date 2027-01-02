@@ -254,3 +254,129 @@ func TestManagerExecuteTranscriptionSkipsDynamicIncompatibleRoute(t *testing.T) 
 		}
 	})
 }
+
+type nativeFailoverTestExecutor struct {
+	id         string
+	failAuthID string
+	callsByID  map[string]*atomic.Int32
+}
+
+func (e *nativeFailoverTestExecutor) Identifier() string { return e.id }
+
+func (e *nativeFailoverTestExecutor) SupportsAudioTranscriptions() bool { return true }
+
+func (e *nativeFailoverTestExecutor) Execute(_ context.Context, a *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if c := e.callsByID[a.ID]; c != nil {
+		c.Add(1)
+	}
+	if a.ID == e.failAuthID {
+		return cliproxyexecutor.Response{}, NewIncompatibleRouteError("chat transcription supports only json or text without timestamps")
+	}
+	return cliproxyexecutor.Response{Payload: []byte(`{"text":"native-ok","segments":[]}`)}, nil
+}
+
+func (e *nativeFailoverTestExecutor) ExecuteStream(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, nil
+}
+
+func (e *nativeFailoverTestExecutor) Refresh(_ context.Context, a *Auth) (*Auth, error) {
+	return a, nil
+}
+
+func (e *nativeFailoverTestExecutor) CountTokens(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+
+func (e *nativeFailoverTestExecutor) HttpRequest(_ context.Context, _ *Auth, _ *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func TestManagerExecuteTranscriptionNativeOnlyFailover(t *testing.T) {
+	t.Run("fails over to second credential and keeps first healthy", func(t *testing.T) {
+		m := NewManager(nil, nil, nil)
+		id1 := t.Name() + "-cred-1"
+		id2 := t.Name() + "-cred-2"
+		var calls1, calls2 atomic.Int32
+		exec := &nativeFailoverTestExecutor{
+			id:         "openai-compatible-dual",
+			failAuthID: id1,
+			callsByID:  map[string]*atomic.Int32{id1: &calls1, id2: &calls2},
+		}
+		m.RegisterExecutor(exec)
+		for _, id := range []string{id1, id2} {
+			if _, err := m.Register(context.Background(), &Auth{
+				ID:       id,
+				Provider: exec.Identifier(),
+				Status:   StatusActive,
+			}); err != nil {
+				t.Fatalf("Register(%s): %v", id, err)
+			}
+			registry.GetGlobalRegistry().RegisterClient(id, exec.Identifier(), []*registry.ModelInfo{{ID: "native-asr"}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+			m.RefreshSchedulerEntry(id)
+		}
+
+		req := cliproxyexecutor.Request{
+			Model:   "native-asr",
+			Payload: []byte(`{"model":"native-asr","response_format":"verbose_json","file":{"filename":"clip.wav","data":"QUJD"}}`),
+		}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:   transcription.Format,
+			ResponseFormat: transcription.Format,
+		}
+		resp, err := m.Execute(context.Background(), []string{exec.Identifier()}, req, opts)
+		if err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if string(resp.Payload) != `{"text":"native-ok","segments":[]}` {
+			t.Fatalf("payload = %s, want native-ok", resp.Payload)
+		}
+		if calls2.Load() != 1 {
+			t.Fatalf("cred-2 calls = %d, want 1", calls2.Load())
+		}
+		if cred1, ok := m.GetByID(id1); !ok || cred1.Unavailable || cred1.Status != StatusActive {
+			t.Fatalf("cred-1 penalized after incompatible route: ok=%v unavailable=%v status=%v", ok, cred1.Unavailable, cred1.Status)
+		}
+	})
+
+	t.Run("all credentials incompatible returns 400 without retry loop", func(t *testing.T) {
+		m := NewManager(nil, nil, nil)
+		id1 := t.Name() + "-cred-1"
+		var calls1 atomic.Int32
+		exec := &nativeFailoverTestExecutor{
+			id:         "openai-compatible-solo",
+			failAuthID: id1,
+			callsByID:  map[string]*atomic.Int32{id1: &calls1},
+		}
+		m.RegisterExecutor(exec)
+		if _, err := m.Register(context.Background(), &Auth{
+			ID:       id1,
+			Provider: exec.Identifier(),
+			Status:   StatusActive,
+		}); err != nil {
+			t.Fatalf("Register(%s): %v", id1, err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(id1, exec.Identifier(), []*registry.ModelInfo{{ID: "native-asr"}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id1) })
+		m.RefreshSchedulerEntry(id1)
+
+		req := cliproxyexecutor.Request{
+			Model:   "native-asr",
+			Payload: []byte(`{"model":"native-asr","response_format":"verbose_json","file":{"filename":"clip.wav","data":"QUJD"}}`),
+		}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:   transcription.Format,
+			ResponseFormat: transcription.Format,
+		}
+		_, err := m.Execute(context.Background(), []string{exec.Identifier()}, req, opts)
+		if err == nil {
+			t.Fatal("expected 400 error, got nil")
+		}
+		if status := statusCodeFromError(err); status != http.StatusBadRequest {
+			t.Fatalf("status = %d (%v), want 400", status, err)
+		}
+		if calls1.Load() != 1 {
+			t.Fatalf("cred-1 calls = %d, want 1", calls1.Load())
+		}
+	})
+}

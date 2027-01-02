@@ -123,6 +123,21 @@ func TestChatAudioFormat(t *testing.T) {
 	if got := ChatAudioFormat(chatPayload); got != "webm" {
 		t.Fatalf("ChatAudioFormat(chat) = %q, want webm", got)
 	}
+	reorderedPayload := []byte(`{"messages":[{"role":"system","content":"You are a transcriber."},{"role":"user","content":[{"type":"input_audio","input_audio":{"format":"wav","data":"QUJD"}},{"type":"text","text":"hi"}]}]}`)
+	if got := ChatAudioFormat(reorderedPayload); got != "wav" {
+		t.Fatalf("ChatAudioFormat(reordered) = %q, want wav", got)
+	}
+	multiAudioPayload := []byte(`{"messages":[{"role":"system","content":"sys"},{"role":"user","content":[{"type":"input_audio","input_audio":{"format":"wav","data":"QUJD"}},{"type":"text","text":"and"},{"type":"input_audio","input_audio":{"format":"webm","data":"QUJD"}}]}]}`)
+	gotFormats := ChatAudioFormats(multiAudioPayload)
+	if len(gotFormats) != 2 || gotFormats[0] != "wav" || gotFormats[1] != "webm" {
+		t.Fatalf("ChatAudioFormats(multi) = %v, want [wav webm]", gotFormats)
+	}
+	if err := ValidateChatRouteFormats("gemini-interactions", translator.FormatInteractions, gotFormats); err == nil {
+		t.Fatal("ValidateChatRouteFormats(interactions, [wav webm]) = nil, want error for trailing webm")
+	}
+	if err := ValidateChatRouteFormats("gemini", translator.FormatGemini, gotFormats); err != nil {
+		t.Fatalf("ValidateChatRouteFormats(gemini, [wav webm]) = %v, want nil", err)
+	}
 	rawPayload := []byte(`{"model":"asr","file":{"filename":"clip.ogg","data":"QUJD"}}`)
 	if got := ChatAudioFormat(rawPayload); got != "ogg" {
 		t.Fatalf("ChatAudioFormat(raw) = %q, want ogg", got)

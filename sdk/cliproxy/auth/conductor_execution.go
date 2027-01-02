@@ -1622,6 +1622,20 @@ func (e *incompatibleRouteError) StatusCode() int {
 	return http.StatusBadRequest
 }
 
+// NewIncompatibleRouteError marks a candidate-scoped capability mismatch
+// (such as a credential lacking native audio transcription support for a
+// native-only response_format). Execution skips the current credential without
+// penalizing its availability and falls back to other eligible candidates,
+// surfacing HTTP 400 only when no usable route remains.
+func NewIncompatibleRouteError(message string) error {
+	return &incompatibleRouteError{err: NewRequestScopedError(message, http.StatusBadRequest)}
+}
+
+func isIncompatibleRouteError(err error) bool {
+	var target *incompatibleRouteError
+	return errors.As(err, &target) && target != nil
+}
+
 func validateTranscriptionExecutorRoute(provider string, executor ProviderExecutor, req cliproxyexecutor.Request, chatOpts cliproxyexecutor.Options, payload []byte, audioFormat string) error {
 	if native, ok := unwrapProviderExecutor(executor).(transcription.Native); ok && native.SupportsAudioTranscriptions() {
 		return nil
@@ -2365,6 +2379,8 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				if statusCodeFromError(errExec) == http.StatusPaymentRequired && auth != nil {
 					recordRequestRefusedAuth(ctx, auth.ID)
+				} else if isIncompatibleRouteError(errExec) && auth != nil {
+					recordRequestRefusedAuth(ctx, auth.ID)
 				} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					recordRequestRetryRefusedAuth(ctx, auth.ID)
 				}
@@ -2377,7 +2393,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if shouldWrapRequestScopedContinueError(provider, errExec, action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
-				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
+				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) || isIncompatibleRouteError(errExec) {
 					m.recordAvailabilityNeutralResult(execCtx, result)
 				} else {
 					m.MarkResult(execCtx, result)
@@ -2408,7 +2424,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					return cliproxyexecutor.Response{}, errExec
 				}
 				authErr = errExec
-				if result.CredentialScope || isImageGenerationDisabledError(errExec) || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
+				if result.CredentialScope || isImageGenerationDisabledError(errExec) || isIncompatibleRouteError(errExec) || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					break
 				}
 				continue
@@ -2727,6 +2743,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					result.RetryAfter = ra
 				}
 				if statusCodeFromError(errExec) == http.StatusPaymentRequired && auth != nil {
+					recordRequestRefusedAuth(ctx, auth.ID)
+				} else if isIncompatibleRouteError(errExec) && auth != nil {
 					recordRequestRefusedAuth(ctx, auth.ID)
 				} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					recordRequestRetryRefusedAuth(ctx, auth.ID)

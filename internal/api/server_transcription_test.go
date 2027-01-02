@@ -559,3 +559,49 @@ func TestAudioTranscriptionSkipsIncompatibleRouteToGemini(t *testing.T) {
 		})
 	}
 }
+
+func TestAudioTranscriptionNativeOnlyFailover(t *testing.T) {
+	for _, probeStatus := range []int{http.StatusNotFound, http.StatusNotImplemented} {
+		t.Run(http.StatusText(probeStatus), func(t *testing.T) {
+			var badCalls, goodCalls, chatCalls atomic.Int32
+			badUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == transcriptionPath {
+					badCalls.Add(1)
+					w.WriteHeader(probeStatus)
+					return
+				}
+				chatCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer badUpstream.Close()
+
+			goodUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == transcriptionPath {
+					goodCalls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"text":"native-ok","segments":[]}`)
+					return
+				}
+				chatCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer goodUpstream.Close()
+
+			s := newTestServer(t)
+			cfg := &config.Config{}
+			provider := executor.NewOpenAICompatExecutor("openai-compatible-mimo", cfg)
+			registerTranscriptionProvider(t, s, provider, "native-failover-asr", badUpstream.URL+"/v1", "bad-key")
+			registerTranscriptionProvider(t, s, provider, "native-failover-asr", goodUpstream.URL+"/v1", "good-key")
+
+			fields := url.Values{"model": {"native-failover-asr"}, "response_format": {"verbose_json"}}
+			w := httptest.NewRecorder()
+			s.engine.ServeHTTP(w, transcriptionRequest(t, fields, "clip.wav", "audio"))
+			if w.Code != http.StatusOK || w.Body.String() != `{"text":"native-ok","segments":[]}` {
+				t.Fatalf("got %d %s, want 200 native-ok", w.Code, w.Body)
+			}
+			if goodCalls.Load() != 1 || chatCalls.Load() != 0 {
+				t.Fatalf("bad=%d good=%d chat=%d", badCalls.Load(), goodCalls.Load(), chatCalls.Load())
+			}
+		})
+	}
+}

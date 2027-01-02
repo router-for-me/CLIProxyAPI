@@ -1123,11 +1123,11 @@ func (a *executorAdapter) selectExecutorFormatsForRequest(req coreexecutor.Reque
 	inputRequested = executorInputFormat(req, opts)
 	requestedFormat = executorRequestedFormat(req, opts)
 	if isChatTranscriptionRequest(opts) {
-		audioFormat := transcription.ChatAudioFormat(req.Payload)
-		if audioFormat == "" {
-			audioFormat = transcription.ChatAudioFormat(opts.OriginalRequest)
+		audioFormats := transcription.ChatAudioFormats(req.Payload)
+		if len(audioFormats) == 0 {
+			audioFormats = transcription.ChatAudioFormats(opts.OriginalRequest)
 		}
-		inputFormat, outputFormat, err = a.selectTranscriptionExecutorFormats(inputRequested, requestedFormat, audioFormat)
+		inputFormat, outputFormat, err = a.selectTranscriptionExecutorFormats(inputRequested, requestedFormat, audioFormats)
 		return inputRequested, requestedFormat, inputFormat, outputFormat, err
 	}
 	inputFormat, err = a.selectExecutorInputFormat(inputRequested)
@@ -1141,7 +1141,7 @@ func (a *executorAdapter) selectExecutorFormatsForRequest(req coreexecutor.Reque
 	return inputRequested, requestedFormat, inputFormat, outputFormat, nil
 }
 
-func (a *executorAdapter) selectTranscriptionExecutorFormats(inputRequested, requestedFormat sdktranslator.Format, audioFormat string) (sdktranslator.Format, sdktranslator.Format, error) {
+func (a *executorAdapter) selectTranscriptionExecutorFormats(inputRequested, requestedFormat sdktranslator.Format, audioFormats []string) (sdktranslator.Format, sdktranslator.Format, error) {
 	if len(a.inputFormats) == 0 {
 		return "", "", fmt.Errorf("plugin executor %s declares no input formats", a.Identifier())
 	}
@@ -1150,7 +1150,7 @@ func (a *executorAdapter) selectTranscriptionExecutorFormats(inputRequested, req
 	}
 	var firstRouteErr, firstOutputErr error
 	tryFormat := func(candidate sdktranslator.Format) (sdktranslator.Format, bool) {
-		if errRoute := transcription.ValidateChatRoute(a.provider, candidate, audioFormat); errRoute != nil {
+		if errRoute := transcription.ValidateChatRouteFormats(a.provider, candidate, audioFormats); errRoute != nil {
 			if firstRouteErr == nil {
 				firstRouteErr = errRoute
 			}

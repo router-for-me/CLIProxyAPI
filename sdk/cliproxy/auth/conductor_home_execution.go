@@ -543,6 +543,10 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				recordRequestRetryRefusedAuth(ctx, auth.ID)
 			}
 			action, okAction := matchRequestScopedErrorAction(preparedAuth, errExecute, m.requestScopedErrorConfig(execCtx))
+			if errExecute != nil && isIncompatibleRouteError(errExecute) {
+				incompatErr = errExecute
+				break
+			}
 			applyRequestScopedActionToResult(errExecute, action, okAction, &result)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				releaseAttempt()

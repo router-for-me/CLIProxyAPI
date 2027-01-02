@@ -414,3 +414,96 @@ func TestAudioTranscriptionRealPluginHostMultiFormatSelectsCompatibleInput(t *te
 		})
 	}
 }
+
+type transcriptionAfterAuthInterceptor struct {
+	afterAuth func(context.Context, pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error)
+}
+
+func (i *transcriptionAfterAuthInterceptor) InterceptRequestBeforeAuth(_ context.Context, _ pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error) {
+	return pluginapi.RequestInterceptResponse{}, nil
+}
+
+func (i *transcriptionAfterAuthInterceptor) InterceptRequestAfterAuth(ctx context.Context, req pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error) {
+	if i.afterAuth == nil {
+		return pluginapi.RequestInterceptResponse{}, nil
+	}
+	return i.afterAuth(ctx, req)
+}
+
+func TestAudioTranscriptionRealPluginHostInteractionsAfterInterceptorMessageEdits(t *testing.T) {
+	var interceptorCalls, executorCalls atomic.Int32
+	var gotReq pluginapi.ExecutorRequest
+	host := newHostWithRecords(
+		capabilityRecord{
+			id: "message-reorder-interceptor",
+			plugin: pluginapi.Plugin{
+				Capabilities: pluginapi.Capabilities{
+					RequestInterceptor: &transcriptionAfterAuthInterceptor{
+						afterAuth: func(_ context.Context, req pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error) {
+							interceptorCalls.Add(1)
+							textPart := ojson.GetBytesNoCopy(req.Body, "messages.0.content.0").Raw
+							audioPart := ojson.GetBytesNoCopy(req.Body, "messages.0.content.1").Raw
+							edited := `{"model":"interactions-asr","messages":[{"role":"system","content":"You are a verbatim transcriber."},{"role":"user","content":[` + audioPart + `,` + textPart + `]}]}`
+							return pluginapi.RequestInterceptResponse{Body: []byte(edited)}, nil
+						},
+					},
+				},
+			},
+		},
+		capabilityRecord{
+			id: "interactions-only-plugin",
+			plugin: pluginapi.Plugin{
+				Capabilities: pluginapi.Capabilities{
+					ModelRouter: modelRouterFunc(func(_ context.Context, req pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, error) {
+						if req.RequestedModel == "interactions-asr" {
+							return pluginapi.ModelRouteResponse{
+								Handled:    true,
+								TargetKind: pluginapi.ModelRouteTargetSelf,
+							}, nil
+						}
+						return pluginapi.ModelRouteResponse{}, nil
+					}),
+					Executor: &fakeExecutor{
+						identifier: "interactions-only-plugin",
+						execute: func(_ context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+							executorCalls.Add(1)
+							gotReq = req
+							return pluginapi.ExecutorResponse{
+								Payload: []byte(`{"choices":[{"message":{"role":"assistant","content":"bonjour"}}]}`),
+							}, nil
+						},
+					},
+					ExecutorInputFormats:  []string{sdktranslator.FormatInteractions.String()},
+					ExecutorOutputFormats: []string{sdktranslator.FormatOpenAI.String()},
+					ExecutorModelScope:    pluginapi.ExecutorModelScopeStatic,
+				},
+			},
+		},
+	)
+
+	handler := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, coreauth.NewManager(nil, nil, nil))
+	handler.SetPluginHost(host)
+	handler.SetModelRouterHost(host)
+
+	payload := []byte(`{"model":"interactions-asr","file":{"filename":"clip.wav","data":"QUJD"}}`)
+	body, _, errMsg := handler.ExecuteWithAuthManager(t.Context(), transcription.Format, "interactions-asr", payload, "")
+	if errMsg != nil {
+		t.Fatalf("ExecuteWithAuthManager failed: status=%d err=%v", errMsg.StatusCode, errMsg.Error)
+	}
+	if interceptorCalls.Load() != 1 {
+		t.Fatalf("interceptor calls = %d, want 1", interceptorCalls.Load())
+	}
+	if executorCalls.Load() != 1 {
+		t.Fatalf("executor calls = %d, want 1", executorCalls.Load())
+	}
+	if gotReq.SourceFormat != sdktranslator.FormatInteractions.String() {
+		t.Fatalf("executor SourceFormat = %q, want %q", gotReq.SourceFormat, sdktranslator.FormatInteractions)
+	}
+	audio := ojson.GetBytesNoCopy(gotReq.Payload, "input.0.content.0")
+	if audio.Get("type").String() != "audio" || audio.Get("mime_type").String() != "audio/wav" || audio.Get("data").String() != "QUJD" {
+		t.Fatalf("unexpected interactions payload after interceptor edit: %s", gotReq.Payload)
+	}
+	if got := ojson.GetBytesNoCopy(body, "choices.0.message.content").String(); got != "bonjour" {
+		t.Fatalf("response content = %q, want bonjour (body=%s)", got, body)
+	}
+}
