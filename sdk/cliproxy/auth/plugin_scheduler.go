@@ -89,7 +89,7 @@ func (p PluginSchedulerPlan) Pick(ctx context.Context, request PluginSchedulerRe
 		Model:      request.Model,
 		Stream:     request.Options.Stream,
 		Options:    schedulerOptions(request.Options),
-		Candidates: schedulerAuthCandidates(candidates),
+		Candidates: schedulerAuthCandidates(candidates, pluginSchedulerWantsQuotaSignals(p.scheduler)),
 	}
 	if len(req.Candidates) == 0 {
 		return decision, nil
