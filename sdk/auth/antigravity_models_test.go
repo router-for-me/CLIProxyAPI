@@ -551,8 +551,8 @@ func TestFetchAntigravityAvailableModels_EnforcesHTTP11WithoutALPN(t *testing.T)
 			gotProxyCount := proxyConnCount
 			mu.Unlock()
 
-			if len(gotHelloProtos) != 0 {
-				t.Fatalf("ClientHello ALPN = %v, want no ALPN extension", gotHelloProtos)
+			if len(gotHelloProtos) != 1 || gotHelloProtos[0] != "http/1.1" {
+				t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", gotHelloProtos)
 			}
 			if gotProto != "HTTP/1.1" {
 				t.Fatalf("request protocol = %q, want HTTP/1.1", gotProto)
@@ -560,8 +560,8 @@ func TestFetchAntigravityAvailableModels_EnforcesHTTP11WithoutALPN(t *testing.T)
 			if gotTLSVersion != tls.VersionTLS13 {
 				t.Fatalf("TLS version = %#x, want TLS 1.3", gotTLSVersion)
 			}
-			if gotNegotiated != "" {
-				t.Fatalf("negotiated ALPN = %q, want empty", gotNegotiated)
+			if gotNegotiated == "h2" {
+				t.Fatalf("negotiated ALPN = %q, must not negotiate h2", gotNegotiated)
 			}
 			if gotProxyCount != tc.wantProxy {
 				t.Fatalf("proxy CONNECT count = %d, want %d", gotProxyCount, tc.wantProxy)
@@ -634,8 +634,8 @@ func TestNewAntigravityProbeTransport_HTTP11AndNoALPN(t *testing.T) {
 		if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 			t.Fatalf("TLSNextProto = %#v, want non-nil empty map", tr.TLSNextProto)
 		}
-		if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
-			t.Fatalf("TLSClientConfig = %#v, want non-nil config with empty NextProtos", tr.TLSClientConfig)
+		if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 1 || tr.TLSClientConfig.NextProtos[0] != "http/1.1" {
+			t.Fatalf("TLSClientConfig = %#v, want non-nil config with NextProtos [http/1.1]", tr.TLSClientConfig)
 		}
 	})
 
@@ -665,8 +665,8 @@ func TestNewAntigravityProbeTransport_HTTP11AndNoALPN(t *testing.T) {
 			if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 				t.Fatalf("proxy %q TLSNextProto = %#v, want non-nil empty map", proxyURL, tr.TLSNextProto)
 			}
-			if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
-				t.Fatalf("proxy %q TLSClientConfig = %#v, want non-nil config with empty NextProtos", proxyURL, tr.TLSClientConfig)
+			if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 1 || tr.TLSClientConfig.NextProtos[0] != "http/1.1" {
+				t.Fatalf("proxy %q TLSClientConfig = %#v, want non-nil config with NextProtos [http/1.1]", proxyURL, tr.TLSClientConfig)
 			}
 			tr.CloseIdleConnections()
 		}
@@ -739,14 +739,14 @@ func TestNewAntigravityProbeTransport_HTTP11AndNoALPN(t *testing.T) {
 		gotNegotiated := negotiatedProtocol
 		mu.Unlock()
 
-		if len(gotHelloProtos) != 0 {
-			t.Fatalf("ClientHello ALPN = %v, want no ALPN extension", gotHelloProtos)
+		if len(gotHelloProtos) != 1 || gotHelloProtos[0] != "http/1.1" {
+			t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", gotHelloProtos)
 		}
 		if gotProto != "HTTP/1.1" {
 			t.Fatalf("request protocol = %q, want HTTP/1.1", gotProto)
 		}
-		if gotNegotiated != "" {
-			t.Fatalf("negotiated ALPN = %q, want empty", gotNegotiated)
+		if gotNegotiated == "h2" {
+			t.Fatalf("negotiated ALPN = %q, must not negotiate h2", gotNegotiated)
 		}
 		if baseTransport.Protocols == nil || !baseTransport.Protocols.HTTP2() {
 			t.Fatalf("default transport Protocols mutated: %v", baseTransport.Protocols)

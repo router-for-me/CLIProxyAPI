@@ -182,8 +182,8 @@ func TestResolveAntigravityGroundingURLsWithTokenUsesAuthenticatedRewriteURI(t *
 		if sawProto != "HTTP/1.1" {
 			t.Fatalf("protocol = %q, want HTTP/1.1", sawProto)
 		}
-		if len(sawClientALPN) != 0 {
-			t.Fatalf("TLS ALPN SupportedProtos = %v, want empty (no ALPN)", sawClientALPN)
+		if len(sawClientALPN) != 1 || sawClientALPN[0] != "http/1.1" {
+			t.Fatalf("TLS ALPN SupportedProtos = %v, want [http/1.1]", sawClientALPN)
 		}
 		if sawOriginalURI != redirectURL {
 			t.Fatalf("originalUri = %q, want %q", sawOriginalURI, redirectURL)
@@ -254,8 +254,8 @@ func TestResolveAntigravityGroundingURLsWithTokenUsesAuthenticatedRewriteURI(t *
 		if sawProto != "HTTP/1.1" {
 			t.Fatalf("protocol = %q, want HTTP/1.1 even with active decorator", sawProto)
 		}
-		if len(sawClientALPN) != 0 {
-			t.Fatalf("TLS ALPN SupportedProtos = %v, want empty (no ALPN) even with active decorator", sawClientALPN)
+		if len(sawClientALPN) != 1 || sawClientALPN[0] != "http/1.1" {
+			t.Fatalf("TLS ALPN SupportedProtos = %v, want [http/1.1] even with active decorator", sawClientALPN)
 		}
 	})
 

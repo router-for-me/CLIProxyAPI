@@ -226,7 +226,7 @@ func TestAICodeControlPlaneFetchHelpers(t *testing.T) {
 		}
 	})
 
-	t.Run("default probe transport uses HTTP/1.1 with ALPN omitted", func(t *testing.T) {
+	t.Run("default probe transport uses HTTP/1.1 with ALPN http/1.1", func(t *testing.T) {
 		tr, errTr := newAntigravityProbeTransport("")
 		if errTr != nil {
 			t.Fatalf("newAntigravityProbeTransport error: %v", errTr)
@@ -237,8 +237,8 @@ func TestAICodeControlPlaneFetchHelpers(t *testing.T) {
 		if tr.ForceAttemptHTTP2 || tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 			t.Fatalf("probe transport must enforce HTTP/1.1: ForceAttemptHTTP2=%v TLSNextProto=%#v", tr.ForceAttemptHTTP2, tr.TLSNextProto)
 		}
-		if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
-			t.Fatalf("probe transport must omit ALPN NextProtos: %#v", tr.TLSClientConfig)
+		if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 1 || tr.TLSClientConfig.NextProtos[0] != "http/1.1" {
+			t.Fatalf("probe transport must advertise ALPN [http/1.1]: %#v", tr.TLSClientConfig)
 		}
 	})
 }

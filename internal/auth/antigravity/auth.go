@@ -1026,8 +1026,9 @@ func NewAntigravityAuth(cfg *config.Config, httpClient *http.Client) *Antigravit
 	}
 }
 
-// newAntigravityAuthHTTPClient returns an isolated HTTP/1.1 no-ALPN client for
-// OAuth login and onboarding requests, matching native Antigravity Hub 2.35.2.
+// newAntigravityAuthHTTPClient returns an isolated HTTP/1.1 client advertising
+// ALPN ["http/1.1"] for OAuth login and onboarding requests, matching native
+// Antigravity Hub 2.43.0/2.43.1.
 func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 	client := util.SetProxy(&cfg.SDKConfig, &http.Client{})
 	if client == nil {
@@ -1062,7 +1063,7 @@ func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 	} else {
 		owned.TLSClientConfig = &tls.Config{}
 	}
-	owned.TLSClientConfig.NextProtos = nil
+	owned.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	owned.MaxIdleConnsPerHost = -1
 	client.Transport = owned
 	return client

@@ -207,8 +207,8 @@ func TestNewAntigravityAuthUsesIsolatedHTTP11NoALPNTransport(t *testing.T) {
 	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 		t.Fatalf("TLSNextProto = %#v, want non-nil empty map", tr.TLSNextProto)
 	}
-	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
-		t.Fatalf("TLSClientConfig.NextProtos = %#v, want empty", tr.TLSClientConfig)
+	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 1 || tr.TLSClientConfig.NextProtos[0] != "http/1.1" {
+		t.Fatalf("TLSClientConfig.NextProtos = %#v, want [http/1.1]", tr.TLSClientConfig)
 	}
 	if tr.MaxIdleConnsPerHost != -1 {
 		t.Fatalf("MaxIdleConnsPerHost = %d, want -1", tr.MaxIdleConnsPerHost)
@@ -250,14 +250,14 @@ func TestNewAntigravityAuthUsesIsolatedHTTP11NoALPNTransport(t *testing.T) {
 		}
 	}()
 
-	if len(advertisedALPN) != 0 {
-		t.Fatalf("ClientHello ALPN = %v, want empty (no ALPN)", advertisedALPN)
+	if len(advertisedALPN) != 1 || advertisedALPN[0] != "http/1.1" {
+		t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", advertisedALPN)
 	}
 	if reqProto != "HTTP/1.1" {
 		t.Fatalf("request proto = %q, want HTTP/1.1", reqProto)
 	}
-	if negotiatedProto != "" {
-		t.Fatalf("negotiated ALPN = %q, want empty", negotiatedProto)
+	if negotiatedProto == "h2" {
+		t.Fatalf("negotiated ALPN = %q, must not negotiate h2", negotiatedProto)
 	}
 }
 
@@ -320,14 +320,14 @@ func TestNewAntigravityAuthOverridesBaseTransportHTTP2Protocols(t *testing.T) {
 		}
 	}()
 
-	if len(advertisedALPN) != 0 {
-		t.Fatalf("ClientHello ALPN = %v, want empty (no ALPN)", advertisedALPN)
+	if len(advertisedALPN) != 1 || advertisedALPN[0] != "http/1.1" {
+		t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", advertisedALPN)
 	}
 	if reqProto != "HTTP/1.1" {
 		t.Fatalf("request proto = %q, want HTTP/1.1", reqProto)
 	}
-	if negotiatedProto != "" {
-		t.Fatalf("negotiated ALPN = %q, want empty", negotiatedProto)
+	if negotiatedProto == "h2" {
+		t.Fatalf("negotiated ALPN = %q, must not negotiate h2", negotiatedProto)
 	}
 }
 
