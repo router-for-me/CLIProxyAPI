@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -184,20 +188,103 @@ func TestClaudeExecutorPrepareRequestAuthIgnoresFreshTimestampWithoutIdentity(t 
 	}
 
 	prepared, errPrepare := executor.PrepareRequestAuth(context.Background(), auth)
-	if errPrepare == nil {
-		t.Fatal("PrepareRequestAuth() error = nil, want missing account identity failure")
+	if errPrepare != nil {
+		t.Fatalf("PrepareRequestAuth() error = %v, want the request to continue without account identity", errPrepare)
 	}
-	if prepared != nil {
-		t.Fatalf("PrepareRequestAuth() auth = %#v, want nil on missing account identity", prepared)
+	if prepared != auth {
+		t.Fatalf("PrepareRequestAuth() auth = %p, want the same auth %p", prepared, auth)
 	}
 	if calls != 1 {
 		t.Fatalf("profile calls = %d, want 1", calls)
 	}
 	if !executor.ShouldPrepareRequestAuth(auth) {
-		t.Fatal("ShouldPrepareRequestAuth() = false after failed profile lookup; failure must remain retryable")
+		t.Fatal("ShouldPrepareRequestAuth() = false after failed profile lookup; lookup must remain retryable")
 	}
 	if got := claudeauth.ReadMetadataString(&auth.Metadata, claudeAccountProfileCheckedAtKey); got != previousCheckedAt {
 		t.Fatalf("profile checked timestamp = %q, want prior value preserved without suppressing retry", got)
+	}
+	if got := claudeauth.ReadMetadataString(&auth.Metadata, "account_uuid"); got != "" {
+		t.Fatalf("account_uuid = %q, want it left empty so a later selection retries the lookup", got)
+	}
+}
+
+// A failed profile lookup says nothing about the access token. The request must still
+// reach Messages with the caller's identity untouched, and Messages decides: a valid
+// token succeeds, an invalid one comes back as the upstream 401.
+func TestClaudeExecutorProfileFailureStillLetsMessagesDecideAuthentication(t *testing.T) {
+	const callerUserID = "user_caller-account_account_caller-session_session_caller-device"
+	testCases := []struct {
+		name       string
+		profileErr error
+		status     int
+	}{
+		{name: "profile 401", profileErr: statusErr{code: http.StatusUnauthorized, msg: "profile unauthorized"}, status: http.StatusOK},
+		{name: "profile 503", profileErr: statusErr{code: http.StatusServiceUnavailable, msg: "profile unavailable"}, status: http.StatusServiceUnavailable},
+		{name: "profile transport failure", profileErr: errors.New("profile endpoint unreachable"), status: http.StatusOK},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			messagesCalls := 0
+			receivedPath := ""
+			receivedUserID := ""
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				messagesCalls++
+				receivedPath = r.URL.Path
+				body, errRead := io.ReadAll(r.Body)
+				if errRead != nil {
+					t.Errorf("read Messages request: %v", errRead)
+					return
+				}
+				receivedUserID = ojson.GetBytesNoCopy(body, "metadata.user_id").String()
+				if testCase.status != http.StatusOK {
+					w.WriteHeader(testCase.status)
+					_, _ = io.WriteString(w, `{"error":{"type":"authentication_error","message":"mock unauthorized"}}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_mock","type":"message","role":"assistant","model":"claude-sonnet-5","content":[{"type":"text","text":"mock ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+			}))
+			defer server.Close()
+
+			executor := NewClaudeExecutor(&config.Config{})
+			executor.oauthProfileFetcher = func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.OAuthProfile, error) {
+				return nil, testCase.profileErr
+			}
+			auth := &cliproxyauth.Auth{
+				Provider:   "claude",
+				Attributes: map[string]string{"api_key": "sk-ant-oat-profile-failure", "base_url": server.URL},
+				Metadata:   map[string]any{claudeauth.ClaudeDeviceIDsMetadataKey: []string{"0000000000000000000000000000000000000000000000000000000000000000"}},
+			}
+			prepared, errPrepare := executor.PrepareRequestAuth(context.Background(), auth)
+			if errPrepare != nil || prepared != auth {
+				t.Fatalf("PrepareRequestAuth() = (%#v, %v), want original auth and no error", prepared, errPrepare)
+			}
+			resp, errExecute := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "claude-sonnet-5",
+				Payload: []byte(`{"model":"claude-sonnet-5","max_tokens":16,"messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"` + callerUserID + `"}}`),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+
+			if messagesCalls != 1 {
+				t.Fatalf("Messages calls = %d, want 1 (path %q)", messagesCalls, receivedPath)
+			}
+			if receivedUserID != callerUserID {
+				t.Fatalf("metadata.user_id sent upstream = %q, want the caller's %q", receivedUserID, callerUserID)
+			}
+			if testCase.status != http.StatusOK {
+				var status interface{ StatusCode() int }
+				if !errors.As(errExecute, &status) || status.StatusCode() != testCase.status {
+					t.Fatalf("Execute() error = %T %v, want upstream %d", errExecute, errExecute, testCase.status)
+				}
+				return
+			}
+			if errExecute != nil {
+				t.Fatalf("Execute() error = %v, want Messages success", errExecute)
+			}
+			if !strings.Contains(string(resp.Payload), "mock ok") {
+				t.Fatalf("response payload = %s, want mock success", resp.Payload)
+			}
+		})
 	}
 }
 
