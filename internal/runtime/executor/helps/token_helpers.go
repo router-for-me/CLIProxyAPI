@@ -104,7 +104,11 @@ func collectOpenAIContent(content ojson.Result, segments *[]string) {
 			case "text", "input_text", "output_text":
 				addIfNotEmpty(segments, part.Get("text").String())
 			case "image_url":
-				addIfNotEmpty(segments, part.Get("image_url.url").String())
+				addMediaURL(segments, part.Get("image_url.url").String())
+			case "video_url":
+				addMediaURL(segments, part.Get("video_url.url").String())
+			case "file":
+				addIfNotEmpty(segments, part.Get("file.filename").String())
 			case "input_audio", "output_audio", "audio":
 				addIfNotEmpty(segments, part.Get("id").String())
 			case "tool_result":
@@ -224,6 +228,13 @@ func appendToolPayload(tool ojson.Result, segments *[]string) {
 		if params := function.Get("parameters"); params.Exists() {
 			addIfNotEmpty(segments, params.Raw)
 		}
+	}
+}
+
+// addMediaURL skips inline data URLs: their base64 bytes are not prompt text.
+func addMediaURL(segments *[]string, url string) {
+	if !strings.HasPrefix(url, "data:") {
+		addIfNotEmpty(segments, url)
 	}
 }
 
