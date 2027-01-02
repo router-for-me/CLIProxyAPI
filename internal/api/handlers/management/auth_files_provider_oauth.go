@@ -250,6 +250,9 @@ func (h *Handler) requestAnthropicToken(c *gin.Context, alwaysTrackOutcome bool)
 		if tokenStorage.OrganizationName != "" {
 			metadata["organization_name"] = tokenStorage.OrganizationName
 		}
+		if tokenStorage.RefreshTokenExpiresAt != "" {
+			metadata["refresh_token_expires_at"] = tokenStorage.RefreshTokenExpiresAt
+		}
 		if tokenStorage.OrganizationType != "" {
 			metadata["organization_type"] = tokenStorage.OrganizationType
 		}

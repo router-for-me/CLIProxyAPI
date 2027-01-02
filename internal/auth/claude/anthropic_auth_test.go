@@ -27,6 +27,20 @@ func TestNewAnthropicHttpClientDoesNotSetRequestTimeout(t *testing.T) {
 	}
 }
 
+func TestRefreshTokenExpiry(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, raw := range []string{`3600`, `"3600"`} {
+		if got := refreshTokenExpiry([]byte(`{"refresh_token_expires_in":`+raw+`}`), now); got != "2026-01-01T01:00:00Z" {
+			t.Fatalf("expiry for %s = %q", raw, got)
+		}
+	}
+	for _, raw := range []string{`null`, `0`, `-1`, `"bad"`, `9223372036854775807`} {
+		if got := refreshTokenExpiry([]byte(`{"refresh_token_expires_in":`+raw+`}`), now); got != "" {
+			t.Fatalf("unexpected expiry for %s: %q", raw, got)
+		}
+	}
+}
+
 func TestRefreshTokens_UsesIndependentTimeout(t *testing.T) {
 	resetClaudeRefreshState()
 	defer resetClaudeRefreshState()
