@@ -99,6 +99,10 @@ func TestOpenAICompatExecutorPropagatesRetryAfter(t *testing.T) {
 		Model:   "compatible-model",
 		Payload: []byte(`{"model":"compatible-model","messages":[{"role":"user","content":"hi"}]}`),
 	}
+	imageRequest := cliproxyexecutor.Request{
+		Model:   "compatible-image",
+		Payload: []byte(`{"model":"compatible-image","prompt":"a red square"}`),
+	}
 	tests := []struct {
 		name   string
 		invoke func() error
@@ -117,6 +121,25 @@ func TestOpenAICompatExecutorPropagatesRetryAfter(t *testing.T) {
 			invoke: func() error {
 				_, errExecute := executor.ExecuteStream(context.Background(), auth, request, cliproxyexecutor.Options{
 					SourceFormat: sdktranslator.FromString("openai"),
+					Stream:       true,
+				})
+				return errExecute
+			},
+		},
+		{
+			name: "images nonstream",
+			invoke: func() error {
+				_, errExecute := executor.Execute(context.Background(), auth, imageRequest, cliproxyexecutor.Options{
+					SourceFormat: sdktranslator.FromString("openai-image"),
+				})
+				return errExecute
+			},
+		},
+		{
+			name: "images stream bootstrap",
+			invoke: func() error {
+				_, errExecute := executor.ExecuteStream(context.Background(), auth, imageRequest, cliproxyexecutor.Options{
+					SourceFormat: sdktranslator.FromString("openai-image"),
 					Stream:       true,
 				})
 				return errExecute
