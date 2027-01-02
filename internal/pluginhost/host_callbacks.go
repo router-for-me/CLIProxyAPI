@@ -228,7 +228,7 @@ func (h *Host) handleHostHTTPDo(ctx context.Context, req rpcHostHTTPRequest) (an
 		return nil, errAcquire
 	}
 	defer operation.finish()
-	resp, errDo := h.newHTTPClientWithProxy(nil, oauthProxyURLFromContext(operation.ctx)).Do(operation.ctx, httpReq)
+	resp, errDo := h.newHTTPClientWithProxy(callbackAuthFromContext(operation.ctx), oauthProxyURLFromContext(operation.ctx)).Do(operation.ctx, httpReq)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -273,7 +273,7 @@ func (h *Host) handleHostHTTPDoStream(ctx context.Context, req rpcHostHTTPReques
 		operation.finish()
 	}()
 
-	resp, errDo := h.newHTTPClientWithProxy(nil, oauthProxyURLFromContext(streamCtx)).DoStream(streamCtx, httpReq)
+	resp, errDo := h.newHTTPClientWithProxy(callbackAuthFromContext(streamCtx), oauthProxyURLFromContext(streamCtx)).DoStream(streamCtx, httpReq)
 	if errDo != nil {
 		return nil, errDo
 	}

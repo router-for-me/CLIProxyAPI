@@ -533,7 +533,7 @@ func (h *Host) callQuotaFetch(ctx context.Context, record capabilityRecord, prov
 			err = fmt.Errorf("plugin %s panicked during FetchQuota: %v", record.id, recovered)
 		}
 	}()
-	quotaResp, errFetch := provider.FetchQuota(ctx, req)
+	quotaResp, errFetch := provider.FetchQuota(withCallbackAuth(ctx, authRecord), req)
 	if errFetch != nil {
 		return pluginapi.QuotaFetchResponse{}, true, errFetch
 	}
@@ -577,7 +577,7 @@ func (h *Host) callQuotaReset(ctx context.Context, record capabilityRecord, prov
 			err = fmt.Errorf("plugin %s panicked during ResetQuota: %v", record.id, recovered)
 		}
 	}()
-	resetResp, errReset := provider.ResetQuota(ctx, req)
+	resetResp, errReset := provider.ResetQuota(withCallbackAuth(ctx, authRecord), req)
 	if errReset != nil {
 		return pluginapi.QuotaResetResponse{}, true, errReset
 	}
