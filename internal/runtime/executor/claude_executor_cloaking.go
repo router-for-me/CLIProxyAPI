@@ -57,12 +57,11 @@ func getWorkloadFromContext(ctx context.Context) string {
 }
 
 // getCloakConfigFromAuth extracts cloak configuration from the auth's attributes,
-// falling back to its stored metadata (the raw OAuth/token JSON). Returns
-// (cloakMode, strictMode, sensitiveWords, cacheUserID); an empty cloakMode means
-// the credential did not explicitly configure a mode.
-func getCloakConfigFromAuth(auth *cliproxyauth.Auth) (cloakMode string, strictMode bool, sensitiveWords []string, cacheUserID bool) {
+// falling back to its stored metadata (the raw OAuth/token JSON). An empty mode
+// or nil relaxed option means the credential did not explicitly configure it.
+func getCloakConfigFromAuth(auth *cliproxyauth.Auth) (cloakMode string, strictMode bool, relaxedSystemPrompt *bool, sensitiveWords []string, cacheUserID bool) {
 	if auth == nil {
-		return "", false, nil, false
+		return "", false, nil, nil, false
 	}
 
 	// lookupCloakAttr prefers the executor-facing Attributes, then falls back to the
@@ -85,6 +84,7 @@ func getCloakConfigFromAuth(auth *cliproxyauth.Auth) (cloakMode string, strictMo
 	cloakMode = lookupCloakAttr("cloak_mode")
 
 	strictMode = strings.EqualFold(lookupCloakAttr("cloak_strict_mode"), "true")
+	relaxedSystemPrompt = getCloakOptionalBoolFromAuth(auth, "cloak_relaxed_system_prompt")
 
 	if metaWords := claudeauth.ReadMetadataStringSlice(&auth.Metadata, "cloak_sensitive_words"); len(metaWords) > 0 {
 		sensitiveWords = metaWords
@@ -97,7 +97,7 @@ func getCloakConfigFromAuth(auth *cliproxyauth.Auth) (cloakMode string, strictMo
 
 	cacheUserID = strings.EqualFold(lookupCloakAttr("cloak_cache_user_id"), "true")
 
-	return cloakMode, strictMode, sensitiveWords, cacheUserID
+	return cloakMode, strictMode, relaxedSystemPrompt, sensitiveWords, cacheUserID
 }
 
 // getCloakProfileFromAuth reads per-credential cloak entrypoint, inline
@@ -124,26 +124,19 @@ func getCloakProfileFromAuth(auth *cliproxyauth.Auth) (entrypoint, systemPromptP
 	return entrypoint, systemPromptPrefix, cacheTTL
 }
 
-// getCloakCallerSystemAsReminderFromAuth reads the optional per-credential
-// cloak_caller_system_as_reminder setting from auth attributes or metadata.
-// Returns nil when unset or invalid so global defaults still apply.
-func getCloakCallerSystemAsReminderFromAuth(auth *cliproxyauth.Auth) *bool {
+// getCloakOptionalBoolFromAuth prefers a valid executor attribute and then
+// reads the same boolean setting from credential metadata.
+func getCloakOptionalBoolFromAuth(auth *cliproxyauth.Auth, key string) *bool {
 	if auth == nil {
 		return nil
 	}
-	if auth.Attributes != nil {
-		if raw := strings.TrimSpace(auth.Attributes["cloak_caller_system_as_reminder"]); raw != "" {
-			switch strings.ToLower(raw) {
-			case "true":
-				v := true
-				return &v
-			case "false":
-				v := false
-				return &v
-			}
-		}
+	switch strings.ToLower(strings.TrimSpace(auth.Attributes[key])) {
+	case "true":
+		return new(true)
+	case "false":
+		return new(false)
 	}
-	return claudeauth.ReadMetadataBoolPtr(&auth.Metadata, "cloak_caller_system_as_reminder")
+	return claudeauth.ReadMetadataBoolPtr(&auth.Metadata, key)
 }
 
 func getCloakReplacementsFromAuth(auth *cliproxyauth.Auth) map[string]string {
@@ -2042,7 +2035,7 @@ func checkSystemInstructionsWithSigningModeAtDoc(
 ) bool {
 	return checkSystemInstructionsWithOptionsDoc(
 		doc,
-		strictMode,
+		claudeCloakSettings{strictMode: strictMode},
 		cchSigning,
 		version,
 		entrypoint,
@@ -2059,7 +2052,7 @@ func checkSystemInstructionsWithSigningModeAtDoc(
 
 func checkSystemInstructionsWithOptionsDoc(
 	doc *ojson.Doc,
-	strictMode bool,
+	settings claudeCloakSettings,
 	cchSigning bool,
 	version, entrypoint, workload string,
 	currentDate string,
@@ -2076,7 +2069,7 @@ func checkSystemInstructionsWithOptionsDoc(
 	explicitFlag := len(turnOrigin) > 1 && turnOrigin[1] == "explicit_cache_mode"
 	return checkSystemInstructionsWithTurnOptionsDoc(
 		doc,
-		strictMode,
+		settings,
 		cchSigning,
 		version,
 		entrypoint,
@@ -2090,7 +2083,6 @@ func checkSystemInstructionsWithOptionsDoc(
 		1,
 		false,
 		keepCallerSystemTopLevel,
-		false,
 		systemPromptPrefixBlocks,
 		explicitFlag,
 	)
@@ -2098,7 +2090,7 @@ func checkSystemInstructionsWithOptionsDoc(
 
 func checkSystemInstructionsWithTurnOptionsDoc(
 	doc *ojson.Doc,
-	strictMode bool,
+	settings claudeCloakSettings,
 	cchSigning bool,
 	version, entrypoint, workload string,
 	currentDate string,
@@ -2107,7 +2099,6 @@ func checkSystemInstructionsWithTurnOptionsDoc(
 	promptIndex, turnIndex int,
 	includeTurnCounters bool,
 	keepCallerSystemTopLevel bool,
-	callerSystemAsReminder bool,
 	systemPromptPrefixBlocks []string,
 	explicitFlag bool,
 ) bool {
@@ -2115,15 +2106,22 @@ func checkSystemInstructionsWithTurnOptionsDoc(
 		return false
 	}
 	system := doc.Get("system")
+	relaxed := settings.relaxedSystemPrompt && !settings.strictMode
+	var relaxedCallerBlocks []string
+	if relaxed {
+		relaxedCallerBlocks = collectRelaxedClaudeSystemPromptBlocks(system)
+	}
 	messageText := claudeBillingFingerprintMessageTextDoc(doc)
 
 	billingText := generateBillingHeaderWithTurn(cchSigning, version, messageText, entrypoint, workload, isSubagent, prevReq, promptID, turnOrigin, promptIndex, turnIndex, includeTurnCounters)
 	billingBlock := buildTextBlock(billingText, nil)
 
 	isExplicit := explicitFlag || isExplicitPromptCacheModeDoc(doc)
-	var agentCC *claudeCacheControl = &claudeCodeCacheControl
-	if isExplicit {
-		agentCC = nil
+	// With relaxed caller blocks, let the common cache stage honor caller
+	// markers or place its default breakpoint at the end of the system array.
+	var agentCC *claudeCacheControl
+	if !isExplicit && len(relaxedCallerBlocks) == 0 {
+		agentCC = &claudeCodeCacheControl
 	}
 	agentBlock := buildTextBlock(claudeCodeIdentityForEntrypoint(entrypoint), agentCC)
 
@@ -2137,12 +2135,17 @@ func checkSystemInstructionsWithTurnOptionsDoc(
 			systemBlocks = append(systemBlocks, buildTextBlock(prefixText, prefixCC))
 		}
 	}
+	if relaxed {
+		systemBlocks = append(systemBlocks, relaxedCallerBlocks...)
+		_ = doc.SetRawBytes("system", []byte("["+strings.Join(systemBlocks, ",")+"]"))
+		return true
+	}
 	model := strings.ToLower(strings.TrimSpace(doc.Get("model").String()))
 	if isClaudeFable51Model(model) && !isClaudeProbeOrHelperRequestDoc(doc) {
 		systemBlocks = append(systemBlocks, buildTextBlock(claudeCodeFableReportingOutcomes, nil))
 	}
 	_ = doc.SetRawBytes("system", []byte("["+strings.Join(systemBlocks, ",")+"]"))
-	if strictMode {
+	if settings.strictMode {
 		injectClaudeCodeCurrentDateInternalDoc(doc, currentDate, isExplicit)
 		return true
 	}
@@ -2160,14 +2163,14 @@ func checkSystemInstructionsWithTurnOptionsDoc(
 		injectClaudeCodeCurrentDateInternalDoc(doc, currentDate, isExplicit)
 		return true
 	}
-	if claudeUsesLegacySystemReminderDoc(doc) || callerSystemAsReminder {
+	if claudeUsesLegacySystemReminderDoc(doc) || settings.callerSystemAsReminder {
 		injectCurrentDateBeforeSystemReminderDoc(doc, currentDate, isExplicit)
 		prependClaudeSystemReminderBlocksToFirstUserMessageWithOptionsDoc(
 			doc,
 			forwardedSystemBlocks,
 			isExplicit,
 			claudeSystemReminderInsertOptions{
-				preserveCallerCacheControl: callerSystemAsReminder,
+				preserveCallerCacheControl: settings.callerSystemAsReminder,
 				afterLeadingCurrentDate:    true,
 			},
 		)
@@ -2193,6 +2196,26 @@ func checkSystemInstructionsWithTurnOptionsDoc(
 	}
 	injectClaudeCodeCurrentDateInternalDoc(doc, currentDate, isExplicit)
 	return true
+}
+
+// collectRelaxedClaudeSystemPromptBlocks preserves the supplied fields and order
+// of nonempty caller text blocks, excluding already injected attribution.
+func collectRelaxedClaudeSystemPromptBlocks(system ojson.Result) []string {
+	var blocks []string
+	shouldForward := func(text string) bool {
+		return strings.TrimSpace(text) != "" && !util.IsClaudeCodeAttributionSystemText(text) && !isClaudeCodeIdentitySystemText(text)
+	}
+	if system.IsArray() {
+		system.ForEach(func(_, part ojson.Result) bool {
+			if part.Get("type").String() == "text" && shouldForward(part.Get("text").String()) {
+				blocks = append(blocks, part.Raw)
+			}
+			return true
+		})
+	} else if system.Type == ojson.String && shouldForward(system.String()) {
+		blocks = append(blocks, buildTextBlock(system.String(), nil))
+	}
+	return blocks
 }
 
 // relocateClaudeSystemPromptForCountTokens keeps a cloaked count_tokens request
@@ -3966,6 +3989,7 @@ type claudeWirePolicy struct {
 }
 
 type claudeCloakSettings struct {
+	relaxedSystemPrompt      bool
 	strictMode               bool
 	sensitiveWords           []string
 	sensitiveWordsReplace    map[string]string
@@ -4164,9 +4188,9 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 		cfg = cfg.ForAPIKey()
 	}
 	cloakCfg := resolveClaudeKeyCloakConfig(cfg, auth)
-	attrMode, attrStrict, attrWords, attrCache := getCloakConfigFromAuth(auth)
+	attrMode, attrStrict, attrRelaxedSystemPrompt, attrWords, attrCache := getCloakConfigFromAuth(auth)
 	attrEntrypoint, attrPrefix, attrCacheTTL := getCloakProfileFromAuth(auth)
-	attrCallerSystemAsReminder := getCloakCallerSystemAsReminderFromAuth(auth)
+	attrCallerSystemAsReminder := getCloakOptionalBoolFromAuth(auth, "cloak_caller_system_as_reminder")
 	attrWordsReplace := getCloakReplacementsFromAuth(auth)
 	attrPatternsReplace := getCloakPatternReplacementsFromAuth(auth)
 
@@ -4181,6 +4205,9 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 		sensitivePatternsReplace: attrPatternsReplace,
 		cacheUserID:              attrCache,
 		serverSideFallback:       cfg != nil && cfg.Claude.ServerSideFallback,
+	}
+	if attrRelaxedSystemPrompt != nil {
+		settings.relaxedSystemPrompt = *attrRelaxedSystemPrompt
 	}
 	if cfg != nil {
 		settings.entrypoint = cfg.Claude.Cloak.Entrypoint
@@ -4214,6 +4241,9 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 		if cloakCfg.StrictMode {
 			settings.strictMode = true
 		}
+		if cloakCfg.RelaxedSystemPrompt != nil {
+			settings.relaxedSystemPrompt = *cloakCfg.RelaxedSystemPrompt
+		}
 		if len(cloakCfg.SensitiveWords) > 0 {
 			settings.sensitiveWords = cloakCfg.SensitiveWords
 		}
@@ -4244,7 +4274,10 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 	settings.cacheTTL = resolveConfiguredClaudeCloakCacheTTL(settings.cacheTTL)
 
 	fp := resolveClaudeFingerprintPolicy(cfg, auth, apiKey)
-	cloakConfigured := cloakCfg != nil || attrMode != "" || attrStrict || len(attrWords) > 0 || len(attrWordsReplace) > 0 || len(attrPatternsReplace) > 0 || attrCache || attrEntrypoint != "" || strings.TrimSpace(attrPrefix) != "" || attrCacheTTL != "" || (attrCallerSystemAsReminder != nil && *attrCallerSystemAsReminder)
+	cloakConfigured := cloakCfg != nil || attrMode != "" || attrStrict || attrRelaxedSystemPrompt != nil ||
+		len(attrWords) > 0 || len(attrWordsReplace) > 0 || len(attrPatternsReplace) > 0 ||
+		attrCache || attrEntrypoint != "" || strings.TrimSpace(attrPrefix) != "" || attrCacheTTL != "" ||
+		(attrCallerSystemAsReminder != nil && *attrCallerSystemAsReminder)
 	trimmedMode := strings.ToLower(strings.TrimSpace(cloakMode))
 	uncloak := !fp.ProfileClaudeCodeCLI && (explicitMode == "never" || explicitMode == "uncloak")
 	explicitNever := trimmedMode == "never" && !uncloak
@@ -4375,7 +4408,7 @@ func applyCloakingInternalDoc(
 	if pinnedDate == "" {
 		pinnedDate = claudeCodeLocalDate(claudeCodeCurrentTime(cfg, auth))
 	}
-	if !isProbeOrHelper && claudeSessionDatePinEnabled(cfg) {
+	if !isProbeOrHelper && (!settings.relaxedSystemPrompt || settings.strictMode) && claudeSessionDatePinEnabled(cfg) {
 		// Strip a string-form caller reminder before the pipeline turns the
 		// content into blocks, so user text is never dropped with it.
 		stripFirstUserClaudeCodeCurrentDateReminderDoc(doc)
@@ -4396,7 +4429,7 @@ func applyCloakingInternalDoc(
 	}
 	checkSystemInstructionsWithTurnOptionsDoc(
 		doc,
-		settings.strictMode,
+		settings,
 		cchSigning,
 		billingVersion,
 		effectiveEntrypoint,
@@ -4410,7 +4443,6 @@ func applyCloakingInternalDoc(
 		turnIndex,
 		includeTurnCounters,
 		!policy.OAuth, // OAuth top-level caller prompts trigger Anthropic's third-party classifier (#6432).
-		settings.callerSystemAsReminder,
 		prefixBlocks,
 		isExplicit,
 	)

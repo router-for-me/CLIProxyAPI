@@ -248,3 +248,26 @@ func TestReadMetadataBoolPtrAndHomeCloakCallerSystemAsReminder(t *testing.T) {
 		t.Fatalf("home bool false = %v, want false", got)
 	}
 }
+
+func TestReadMetadataHomeCloakRelaxedSystemPromptPresence(t *testing.T) {
+	for _, setting := range []struct {
+		name  string
+		value *bool
+	}{
+		{name: "omitted"},
+		{name: "disabled", value: new(false)},
+		{name: "enabled", value: new(true)},
+	} {
+		t.Run(setting.name, func(t *testing.T) {
+			cloak := map[string]any{}
+			if setting.value != nil {
+				cloak["relaxed-system-prompt"] = *setting.value
+			}
+			metadata := map[string]any{"credential_options": map[string]any{"cloak": cloak}}
+			_, _, got, _, _, _, present := ReadMetadataHomeCloak(&metadata)
+			if !present || (got == nil) != (setting.value == nil) || (got != nil && *got != *setting.value) {
+				t.Fatalf("relaxed-system-prompt = %v, present=%t, want %v", got, present, setting.value)
+			}
+		})
+	}
+}
