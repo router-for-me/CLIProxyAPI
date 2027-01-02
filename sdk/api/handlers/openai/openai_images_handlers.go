@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -468,13 +469,61 @@ func xaiImagesAspectRatioFromSize(size string, fallback string) string {
 		return "9:20"
 	case "20:9":
 		return "20:9"
+	case "4:3":
+		return "4:3"
+	case "3:4":
+		return "3:4"
 	case "1536x1024", "3:2":
 		return "3:2"
 	case "1024x1536", "2:3":
 		return "2:3"
 	default:
-		return fallback
+		// An explicit aspect ratio wins over one derived from an unlisted pixel size.
+		if fallback != "" {
+			return fallback
+		}
+		return xaiImagesClosestAspectRatio(size)
 	}
+}
+
+// xaiImagesAspectRatios lists the aspect ratios accepted by xaiImagesAspectRatio.
+var xaiImagesAspectRatios = []struct {
+	name  string
+	value float64
+}{
+	{"1:1", 1},
+	{"4:3", 4.0 / 3},
+	{"3:4", 3.0 / 4},
+	{"3:2", 3.0 / 2},
+	{"2:3", 2.0 / 3},
+	{"16:9", 16.0 / 9},
+	{"9:16", 9.0 / 16},
+	{"20:9", 20.0 / 9},
+	{"9:20", 9.0 / 20},
+}
+
+// xaiImagesClosestAspectRatio returns the supported aspect ratio closest to a
+// "WIDTHxHEIGHT" size, or an empty string when size is not in that form.
+func xaiImagesClosestAspectRatio(size string) string {
+	widthText, heightText, ok := strings.Cut(size, "x")
+	if !ok {
+		return ""
+	}
+	width, errWidth := strconv.ParseUint(widthText, 10, 32)
+	height, errHeight := strconv.ParseUint(heightText, 10, 32)
+	if errWidth != nil || errHeight != nil || width == 0 || height == 0 {
+		return ""
+	}
+
+	// Compare on a log scale so that landscape and portrait sizes are treated alike.
+	target := math.Log(float64(width) / float64(height))
+	closest, closestDistance := "", math.Inf(1)
+	for _, ratio := range xaiImagesAspectRatios {
+		if distance := math.Abs(target - math.Log(ratio.value)); distance < closestDistance {
+			closest, closestDistance = ratio.name, distance
+		}
+	}
+	return closest
 }
 
 func xaiImagesResolution(raw string, size string, fallback string) string {
