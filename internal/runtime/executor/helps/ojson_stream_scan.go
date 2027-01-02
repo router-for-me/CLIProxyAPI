@@ -299,8 +299,9 @@ func docHasCodexSessionInstructionMarker(doc *ojson.Doc) (bool, error) {
 }
 
 // docExtractLastConfigurationUpdateEffort streams doc to extract the last non-empty
-// reasoning.effort string from input items with type == "configuration_update",
-// skipping large input payloads in O(1) memory.
+// reasoning.effort string (or "persistent" when reasoning.experimental.persistent.deadline
+// is a non-empty string and reasoning.effort is absent or empty) from input items with
+// type == "configuration_update", skipping large input payloads in O(1) memory.
 func docExtractLastConfigurationUpdateEffort(doc *ojson.Doc) string {
 	if doc == nil || doc.Len() == 0 {
 		return ""
@@ -328,10 +329,12 @@ func docExtractLastConfigurationUpdateEffort(doc *ojson.Doc) string {
 			for {
 				if elemFirst == '{' {
 					var (
-						itemType  string
-						hasType   bool
-						effort    string
-						hasEffort bool
+						itemType              string
+						hasType               bool
+						effort                string
+						hasEffort             bool
+						persistentDeadline    string
+						hasPersistentDeadline bool
 					)
 					errItem := s.scanObjectEntries(func(ik string, ikTrunc bool, ivFirst byte) (bool, error) {
 						if !ikTrunc && ik == "type" && !hasType {
@@ -348,7 +351,7 @@ func docExtractLastConfigurationUpdateEffort(doc *ojson.Doc) string {
 							}
 							return false, s.skipValue(ivFirst)
 						}
-						if !ikTrunc && ik == "reasoning" && !hasEffort {
+						if !ikTrunc && ik == "reasoning" && (!hasEffort || !hasPersistentDeadline) {
 							if ivFirst == '{' {
 								return false, s.scanObjectEntries(func(rk string, rkTrunc bool, rvFirst byte) (bool, error) {
 									if !rkTrunc && rk == "effort" && !hasEffort {
@@ -365,6 +368,30 @@ func docExtractLastConfigurationUpdateEffort(doc *ojson.Doc) string {
 										}
 										return false, s.skipValue(rvFirst)
 									}
+									if !rkTrunc && rk == "experimental" && !hasPersistentDeadline && rvFirst == '{' {
+										return false, s.scanObjectEntries(func(ek string, ekTrunc bool, evFirst byte) (bool, error) {
+											if !ekTrunc && ek == "persistent" && !hasPersistentDeadline && evFirst == '{' {
+												return false, s.scanObjectEntries(func(pk string, pkTrunc bool, pvFirst byte) (bool, error) {
+													if !pkTrunc && pk == "deadline" && !hasPersistentDeadline {
+														hasPersistentDeadline = true
+														if pvFirst == '"' {
+															val, vTrunc, errStr := s.readSmallString(docScannerMaxSmallString)
+															if errStr != nil {
+																return true, errStr
+															}
+															if !vTrunc {
+																persistentDeadline = val
+															}
+															return false, nil
+														}
+														return false, s.skipValue(pvFirst)
+													}
+													return false, s.skipValue(pvFirst)
+												})
+											}
+											return false, s.skipValue(evFirst)
+										})
+									}
 									return false, s.skipValue(rvFirst)
 								})
 							}
@@ -378,6 +405,8 @@ func docExtractLastConfigurationUpdateEffort(doc *ojson.Doc) string {
 					if itemType == "configuration_update" {
 						if normalized := strings.ToLower(strings.TrimSpace(effort)); normalized != "" {
 							lastEffort = normalized
+						} else if strings.TrimSpace(persistentDeadline) != "" {
+							lastEffort = "persistent"
 						}
 					}
 				} else if errSkip := s.skipValue(elemFirst); errSkip != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 )
 
 func buildTestOJSONDocs(t *testing.T) []struct {
@@ -217,6 +218,57 @@ func TestDocJSONScannerEdgeCases(t *testing.T) {
 		firstEmptyEffort := ojson.NewDoc([]byte(`{"input":[{"type":"configuration_update","reasoning":{"effort":""},"reasoning":{"effort":"high"}}]}`))
 		if got := docExtractLastConfigurationUpdateEffort(firstEmptyEffort); got != "" {
 			t.Fatalf("first empty effort = %q, want empty", got)
+		}
+
+		persistentDoc := ojson.NewDoc([]byte(`{"reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{"effort":null,"experimental":{"persistent":{"deadline":"24h"}}}},{"type":"configuration_update","text":{"format":{"type":"text"}}}]}`))
+		if got := docExtractLastConfigurationUpdateEffort(persistentDoc); got != "persistent" {
+			t.Fatalf("persistent configuration_update = %q, want persistent", got)
+		}
+		persistentToHigh := ojson.NewDoc([]byte(`{"reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"2026-12-30T10:00:00Z"}}}},{"type":"configuration_update","reasoning":{"effort":"high"}}]}`))
+		if got := docExtractLastConfigurationUpdateEffort(persistentToHigh); got != "high" {
+			t.Fatalf("persistent->high configuration_update = %q, want high", got)
+		}
+
+		// Blank, whitespace, null, and numeric deadlines must not produce "persistent".
+		invalidDeadlines := ojson.NewDoc([]byte(`{"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":""}}}},{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"   "}}}},{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":null}}}},{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":24}}}}]}`))
+		if got := docExtractLastConfigurationUpdateEffort(invalidDeadlines); got != "" {
+			t.Fatalf("invalid deadlines = %q, want empty", got)
+		}
+
+		// Non-empty reasoning.effort takes precedence over persistent deadline in the same object.
+		bothPresent := ojson.NewDoc([]byte(`{"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"}},"effort":"low"}}]}`))
+		if got := docExtractLastConfigurationUpdateEffort(bothPresent); got != "low" {
+			t.Fatalf("both effort and persistent deadline = %q, want low", got)
+		}
+
+		// Duplicate parent keys continue past objects lacking deadline; first deadline key wins.
+		dupReasoning := ojson.NewDoc([]byte(`{"input":[{"type":"configuration_update","reasoning":{},"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}]}`))
+		if got := docExtractLastConfigurationUpdateEffort(dupReasoning); got != "persistent" {
+			t.Fatalf("duplicate reasoning parent for persistent = %q, want persistent", got)
+		}
+		dupExperimental := ojson.NewDoc([]byte(`{"input":[{"type":"configuration_update","reasoning":{"experimental":{},"experimental":{"persistent":{"deadline":"24h"}}}}]}`))
+		if got := docExtractLastConfigurationUpdateEffort(dupExperimental); got != "persistent" {
+			t.Fatalf("duplicate experimental parent = %q, want persistent", got)
+		}
+		dupPersistent := ojson.NewDoc([]byte(`{"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{},"persistent":{"deadline":"24h"}}}}]}`))
+		if got := docExtractLastConfigurationUpdateEffort(dupPersistent); got != "persistent" {
+			t.Fatalf("duplicate persistent parent = %q, want persistent", got)
+		}
+		firstEmptyDeadline := ojson.NewDoc([]byte(`{"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"","deadline":"24h"}}}}]}`))
+		if got := docExtractLastConfigurationUpdateEffort(firstEmptyDeadline); got != "" {
+			t.Fatalf("first empty deadline = %q, want empty", got)
+		}
+
+		// End-to-end doc extraction wiring docExtractLastConfigurationUpdateEffort.
+		if got := thinking.ExtractCodexTranslatedReasoningEffortDoc(persistentDoc, nil, "openai-response", docExtractLastConfigurationUpdateEffort); got != "persistent" {
+			t.Fatalf("ExtractCodexTranslatedReasoningEffortDoc(persistentDoc) = %q, want persistent", got)
+		}
+		if got := thinking.ExtractCodexTranslatedReasoningEffortDoc(persistentToHigh, nil, "openai-response", docExtractLastConfigurationUpdateEffort); got != "high" {
+			t.Fatalf("ExtractCodexTranslatedReasoningEffortDoc(persistentToHigh) = %q, want high", got)
+		}
+		topLevelPersistent := ojson.NewDoc([]byte(`{"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"input":[{"role":"user","content":"hi"}]}`))
+		if got := thinking.ExtractCodexTranslatedReasoningEffortDoc(topLevelPersistent, nil, "openai-response", docExtractLastConfigurationUpdateEffort); got != "persistent" {
+			t.Fatalf("ExtractCodexTranslatedReasoningEffortDoc(topLevelPersistent) = %q, want persistent", got)
 		}
 	})
 
