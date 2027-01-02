@@ -49,6 +49,18 @@ server:
     # Non-streaming responses smaller than this many bytes are sent uncompressed.
     min-bytes: 1024
 
+  # Opt-in resource budgets for downstream /v1/responses WebSocket traffic.
+  # All fields default to 0 (unlimited).
+  responses-websocket:
+    # Maximum global active downstream WebSocket connections (0 = unlimited).
+    max-connections: 0
+    # Maximum active downstream WebSocket connections per caller API key / token scope (0 = unlimited).
+    max-connections-per-token: 0
+    # Maximum global active WebSocket execution sessions (0 = unlimited).
+    max-sessions: 0
+    # Maximum process-wide retained WebSocket transcript bytes (0 = unlimited).
+    max-transcript-bytes: 0
+
   # Global token for GitHub requests (for example, release and asset downloads).
   # A non-empty config token takes precedence over the GITHUB_TOKEN environment variable.
   # Leave empty to use GITHUB_TOKEN, or unauthenticated requests if neither is set.
