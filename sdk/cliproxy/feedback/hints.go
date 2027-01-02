@@ -10,6 +10,32 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
+// CodexUsageLimitMaxCooldown bounds a usage-limit cooldown so a secondary
+// window cannot stall credential recovery for multiple days.
+const CodexUsageLimitMaxCooldown = 6 * time.Hour
+
+// CodexUsageLimitHints applies the shared Codex usage-limit cooldown policy.
+// An absolute reset is preferred while it remains within the cap. Longer
+// resets are represented by the capped relative delay.
+func CodexUsageLimitHints(now time.Time, resetAt *time.Time, relative *time.Duration) (*time.Duration, *time.Time) {
+	if resetAt != nil && resetAt.After(now) {
+		delay := resetAt.Sub(now)
+		if delay <= CodexUsageLimitMaxCooldown {
+			return &delay, resetAt
+		}
+		capped := CodexUsageLimitMaxCooldown
+		return &capped, nil
+	}
+	if relative != nil && *relative > 0 {
+		delay := *relative
+		if delay > CodexUsageLimitMaxCooldown {
+			delay = CodexUsageLimitMaxCooldown
+		}
+		return &delay, nil
+	}
+	return nil, resetAt
+}
+
 // FailureRetryHints prefers the executor's measured delay, including an explicit zero.
 // Providers may instead supply an absolute reset in their upstream response.
 func FailureRetryHints(provider string, failure usage.Failure) (*time.Duration, *time.Time) {
@@ -54,7 +80,9 @@ func retryHints(provider, body string, statusCode int) (*time.Duration, *time.Ti
 		}
 		return retryAfter, resetAt
 	case "codex":
-		if strings.TrimSpace(ojson.Get(body, "error.type").String()) != "usage_limit_reached" {
+		error := ojson.Get(body, "error")
+		if !strings.EqualFold(strings.TrimSpace(error.Get("type").String()), "usage_limit_reached") &&
+			!strings.EqualFold(strings.TrimSpace(error.Get("code").String()), "usage_limit_reached") {
 			return nil, nil
 		}
 		var resetAt *time.Time
@@ -67,7 +95,7 @@ func retryHints(provider, body string, statusCode int) (*time.Duration, *time.Ti
 			duration := time.Duration(seconds) * time.Second
 			retryAfter = &duration
 		}
-		return retryAfter, resetAt
+		return CodexUsageLimitHints(time.Now(), resetAt, retryAfter)
 	default:
 		return nil, nil
 	}
