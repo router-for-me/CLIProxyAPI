@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -291,6 +293,188 @@ func TestClassifyClaudeUpstreamError_OtherStatusesUnaffected(t *testing.T) {
 	err := classifyClaudeUpstreamError(http.StatusInternalServerError, nil, body)
 	if scoped, ok := err.(cliproxyexecutor.RequestScopedError); ok && scoped.IsRequestScoped() {
 		t.Fatal("non-429 status was misclassified as request-scoped")
+	}
+}
+
+// kimiModelRoute401Body is how Kimi's Anthropic-compatible endpoint answers an unknown
+// model ID. error.type claims an authentication failure, but the message describes a
+// model-routing problem that no other credential can fix.
+const kimiModelRoute401Body = `{"type":"error","error":{"type":"authentication_error","message":"Your model id does not exist, recognized as other:kimi-k3-256k. Please set model id as ` + "`k3`" + `."}}`
+
+// The generic pipeline reads a 401 as a rejected key: it cools the credential down and
+// rotates to the next one, which answers the same way. One misrouted request would
+// disable every credential that points at that upstream.
+func TestClassifyClaudeUpstreamError_KimiModelRoute401IsRequestScoped(t *testing.T) {
+	err := classifyClaudeUpstreamError(http.StatusUnauthorized, nil, []byte(kimiModelRoute401Body))
+
+	scoped, ok := err.(cliproxyexecutor.RequestScopedError)
+	if !ok || !scoped.IsRequestScoped() {
+		t.Fatalf("Kimi model-route 401 = %T, want a request-scoped error", err)
+	}
+	var status cliproxyexecutor.StatusError
+	if !errors.As(err, &status) || status.StatusCode() != http.StatusUnauthorized {
+		t.Fatalf("Kimi model-route status = %v, want 401", err)
+	}
+	if err.Error() != kimiModelRoute401Body {
+		t.Fatalf("Kimi model-route body = %q, want exact upstream body", err.Error())
+	}
+}
+
+// A rejected key must keep cooling the credential. So must a response that lacks any
+// part of the proof: the parsed error object, one of the three routing phrases, or the
+// 401 status.
+func TestClassifyClaudeUpstreamError_UnconfirmedModelRouteStaysCredentialScoped(t *testing.T) {
+	testCases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "rejected key", status: http.StatusUnauthorized, body: `{"type":"error","error":{"type":"authentication_error","message":"invalid api key"}}`},
+		{name: "empty body", status: http.StatusUnauthorized},
+		{name: "malformed JSON", status: http.StatusUnauthorized, body: `{"type":"error"`},
+		{name: "type only", status: http.StatusUnauthorized, body: `{"type":"error","error":{"type":"authentication_error"}}`},
+		{name: "two of three phrases", status: http.StatusUnauthorized, body: `{"type":"error","error":{"type":"authentication_error","message":"Your model id does not exist, recognized as other:kimi-k3-256k."}}`},
+		{name: "error is not an object", status: http.StatusUnauthorized, body: `{"type":"error","error":"Your model id does not exist, recognized as other. Please set model id as k3."}`},
+		{name: "other status", status: http.StatusInternalServerError, body: kimiModelRoute401Body},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			err := classifyClaudeUpstreamError(testCase.status, nil, []byte(testCase.body))
+			if scoped, ok := err.(cliproxyexecutor.RequestScopedError); ok && scoped.IsRequestScoped() {
+				t.Fatalf("unconfirmed model-route response = %T, want credential-scoped", err)
+			}
+			var status cliproxyexecutor.StatusError
+			if !errors.As(err, &status) || status.StatusCode() != testCase.status {
+				t.Fatalf("status = %v, want %d", err, testCase.status)
+			}
+		})
+	}
+}
+
+// Streaming and non-streaming Messages requests must both hand the Kimi model-route 401
+// to the classifier, so the caller receives it unchanged either way.
+func TestClaudeExecutorKimiModelRoute401IsRequestScopedOnEveryPath(t *testing.T) {
+	testCases := []struct {
+		name string
+		run  func(context.Context, *ClaudeExecutor, *cliproxyauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) error
+	}{
+		{
+			name: "execute",
+			run: func(ctx context.Context, executor *ClaudeExecutor, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) error {
+				_, errExecute := executor.Execute(ctx, auth, req, opts)
+				return errExecute
+			},
+		},
+		{
+			name: "stream",
+			run: func(ctx context.Context, executor *ClaudeExecutor, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) error {
+				_, errStream := executor.ExecuteStream(ctx, auth, req, opts)
+				return errStream
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				attempts.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(kimiModelRoute401Body)),
+					Request:    req,
+				}, nil
+			})
+			ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", http.RoundTripper(transport))
+			auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "kimi-api-key"}}
+			request := cliproxyexecutor.Request{
+				Model:   "kimi-k3-256k",
+				Payload: []byte(`{"model":"kimi-k3-256k","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`),
+			}
+			options := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude}
+
+			errExecute := testCase.run(ctx, NewClaudeExecutor(&config.Config{}), auth, request, options)
+			if got := attempts.Load(); got != 1 {
+				t.Fatalf("upstream attempts = %d, want 1", got)
+			}
+			scoped, ok := errExecute.(cliproxyexecutor.RequestScopedError)
+			if !ok || !scoped.IsRequestScoped() {
+				t.Fatalf("Kimi model-route 401 = %T %v, want a request-scoped error", errExecute, errExecute)
+			}
+			var status cliproxyexecutor.StatusError
+			if !errors.As(errExecute, &status) || status.StatusCode() != http.StatusUnauthorized {
+				t.Fatalf("Kimi model-route status = %v, want 401", errExecute)
+			}
+			if errExecute.Error() != kimiModelRoute401Body {
+				t.Fatalf("Kimi model-route body = %q, want exact upstream body", errExecute.Error())
+			}
+		})
+	}
+}
+
+// The point of the classification is what the auth manager does with it. Driven through
+// the real manager, the model-route 401 must leave the credential in rotation, while a
+// rejected key on the same endpoint must still take it out.
+func TestClaudeExecutorKimiModelRoute401KeepsCredentialAvailable(t *testing.T) {
+	testCases := []struct {
+		name       string
+		id         string
+		body       string
+		wantStatus cliproxyauth.Status
+	}{
+		{name: "model route", id: "route", body: kimiModelRoute401Body, wantStatus: cliproxyauth.StatusActive},
+		{name: "rejected key", id: "rejected", body: `{"type":"error","error":{"type":"authentication_error","message":"invalid api key"}}`, wantStatus: cliproxyauth.StatusError},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				attempts.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(testCase.body)),
+					Request:    req,
+				}, nil
+			})
+			ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", http.RoundTripper(transport))
+			manager := cliproxyauth.NewManager(nil, nil, nil)
+			manager.SetConfig(&config.Config{})
+			auth := &cliproxyauth.Auth{
+				ID:         "kimi-model-route-" + testCase.id,
+				Provider:   "claude",
+				Status:     cliproxyauth.StatusActive,
+				Attributes: map[string]string{"api_key": "kimi-api-key", "base_url": "https://api.kimi.com/coding"},
+			}
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: "kimi-k3-256k"}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+			if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+				t.Fatalf("Register() error = %v", errRegister)
+			}
+			manager.RegisterExecutor(NewClaudeExecutor(&config.Config{}))
+
+			_, errExecute := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{
+				Model:   "kimi-k3-256k",
+				Payload: []byte(`{"model":"kimi-k3-256k","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude})
+			if got := attempts.Load(); got != 1 {
+				t.Fatalf("upstream attempts = %d, want 1", got)
+			}
+			var status cliproxyexecutor.StatusError
+			if !errors.As(errExecute, &status) || status.StatusCode() != http.StatusUnauthorized {
+				t.Fatalf("Execute() error = %T %v, want upstream 401", errExecute, errExecute)
+			}
+			if errExecute.Error() != testCase.body {
+				t.Fatalf("Execute() error body = %q, want exact upstream body", errExecute.Error())
+			}
+
+			got, _ := manager.GetByID(auth.ID)
+			if got.Status != testCase.wantStatus {
+				t.Fatalf("credential status = %v, want %v", got.Status, testCase.wantStatus)
+			}
+		})
 	}
 }
 
