@@ -422,8 +422,8 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
 				var incompatRouteErr *incompatibleRouteError
 				if errors.As(errIntercept, &incompatRouteErr) {
-					incompatErr = incompatRouteErr.err
-					break
+					incompatErr = keepPreferredCandidateError(incompatErr, incompatRouteErr)
+					continue
 				}
 				if isCredentialTerminatedError(errIntercept) {
 					refusedErr = errIntercept
@@ -544,8 +544,8 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			}
 			action, okAction := matchRequestScopedErrorAction(preparedAuth, errExecute, m.requestScopedErrorConfig(execCtx))
 			if errExecute != nil && isIncompatibleRouteError(errExecute) {
-				incompatErr = errExecute
-				break
+				incompatErr = keepPreferredCandidateError(incompatErr, errExecute)
+				continue
 			}
 			applyRequestScopedActionToResult(errExecute, action, okAction, &result)
 			if errCtx := execCtx.Err(); errCtx != nil {

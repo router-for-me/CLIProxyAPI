@@ -605,3 +605,54 @@ func TestAudioTranscriptionNativeOnlyFailover(t *testing.T) {
 		})
 	}
 }
+
+func TestAudioTranscriptionAliasPoolNativeOnlyFailover(t *testing.T) {
+	var seenModels []string
+	var chatCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != transcriptionPath {
+			chatCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		model := r.FormValue("model")
+		seenModels = append(seenModels, model)
+		if model == "asr-no-native" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"text":"pool-ok","segments":[]}`)
+	}))
+	defer upstream.Close()
+
+	s := newTestServer(t)
+	cfg := &config.Config{
+		OpenAICompatibility: []config.OpenAICompatibility{
+			{
+				Name: "mimo",
+				Models: []config.OpenAICompatibilityModel{
+					{Name: "asr-no-native", Alias: "voice-pool"},
+					{Name: "asr-native", Alias: "voice-pool"},
+				},
+			},
+		},
+	}
+	s.handlers.AuthManager.SetConfig(cfg)
+	registerTranscriptionProvider(t, s, executor.NewOpenAICompatExecutor("openai-compatible-mimo", cfg), "voice-pool", upstream.URL+"/v1", "pool-key")
+
+	fields := url.Values{"model": {"voice-pool"}, "response_format": {"verbose_json"}}
+	w := httptest.NewRecorder()
+	s.engine.ServeHTTP(w, transcriptionRequest(t, fields, "clip.wav", "audio"))
+	if w.Code != http.StatusOK || w.Body.String() != `{"text":"pool-ok","segments":[]}` {
+		t.Fatalf("got %d %s, want 200 pool-ok", w.Code, w.Body)
+	}
+	if !slices.Equal(seenModels, []string{"asr-no-native", "asr-native"}) || chatCalls.Load() != 0 {
+		t.Fatalf("seenModels=%v chatCalls=%d", seenModels, chatCalls.Load())
+	}
+}

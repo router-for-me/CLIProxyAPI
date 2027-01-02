@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/transcription"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -377,6 +378,196 @@ func TestManagerExecuteTranscriptionNativeOnlyFailover(t *testing.T) {
 		}
 		if calls1.Load() != 1 {
 			t.Fatalf("cred-1 calls = %d, want 1", calls1.Load())
+		}
+	})
+}
+
+func TestManagerExecuteTranscriptionAllowsOpenAIResponseRoute(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	var calls atomic.Int32
+	registerTranscriptionTestProvider(t, m, &transcriptionTestExecutor{
+		id:      "copilot-responses",
+		planFmt: sdktranslator.FormatOpenAIResponse,
+		calls:   &calls,
+	}, "copilot-responses-asr")
+
+	for _, filename := range []string{"clip.wav", "clip.webm"} {
+		t.Run(filename, func(t *testing.T) {
+			before := calls.Load()
+			req := cliproxyexecutor.Request{
+				Model:   "copilot-responses-asr",
+				Payload: []byte(`{"model":"copilot-responses-asr","file":{"filename":"` + filename + `","data":"QUJD"}}`),
+			}
+			opts := cliproxyexecutor.Options{
+				SourceFormat:   transcription.Format,
+				ResponseFormat: transcription.Format,
+			}
+			resp, err := m.Execute(context.Background(), []string{"copilot-responses"}, req, opts)
+			if err != nil {
+				t.Fatalf("Execute(%s) failed: %v", filename, err)
+			}
+			if len(resp.Payload) == 0 {
+				t.Fatalf("expected non-empty response payload for %s", filename)
+			}
+			if calls.Load() != before+1 {
+				t.Fatalf("copilot calls = %d, want %d", calls.Load(), before+1)
+			}
+		})
+	}
+}
+
+type aliasPoolNativeTestExecutor struct {
+	id             string
+	unsupported    map[string]bool
+	attemptedModel *[]string
+}
+
+func (e *aliasPoolNativeTestExecutor) Identifier() string { return e.id }
+
+func (e *aliasPoolNativeTestExecutor) SupportsAudioTranscriptions() bool { return true }
+
+func (e *aliasPoolNativeTestExecutor) Execute(_ context.Context, _ *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	*e.attemptedModel = append(*e.attemptedModel, req.Model)
+	if e.unsupported[req.Model] {
+		return cliproxyexecutor.Response{}, NewIncompatibleRouteError("chat transcription supports only json or text without timestamps")
+	}
+	return cliproxyexecutor.Response{Payload: []byte(`{"text":"pool-native-ok","segments":[]}`)}, nil
+}
+
+func (e *aliasPoolNativeTestExecutor) ExecuteStream(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, nil
+}
+
+func (e *aliasPoolNativeTestExecutor) Refresh(_ context.Context, a *Auth) (*Auth, error) {
+	return a, nil
+}
+
+func (e *aliasPoolNativeTestExecutor) CountTokens(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+
+func (e *aliasPoolNativeTestExecutor) HttpRequest(_ context.Context, _ *Auth, _ *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func TestManagerExecuteTranscriptionNativeOnlyAliasPoolFailover(t *testing.T) {
+	t.Run("tries remaining alias pool model on same credential", func(t *testing.T) {
+		m := NewManager(nil, nil, nil)
+		m.SetConfig(&config.Config{
+			OpenAICompatibility: []config.OpenAICompatibility{
+				{
+					Name: "PoolCompat",
+					Models: []config.OpenAICompatibilityModel{
+						{Name: "asr-no-native", Alias: "voice-pool"},
+						{Name: "asr-native", Alias: "voice-pool"},
+					},
+				},
+			},
+		})
+		var attempted []string
+		exec := &aliasPoolNativeTestExecutor{
+			id:             "openai-compatible-pool",
+			unsupported:    map[string]bool{"asr-no-native": true},
+			attemptedModel: &attempted,
+		}
+		m.RegisterExecutor(exec)
+		id := t.Name() + "-cred"
+		if _, err := m.Register(context.Background(), &Auth{
+			ID:       id,
+			Provider: exec.Identifier(),
+			Status:   StatusActive,
+			Attributes: map[string]string{
+				"api_key":      "pool-key",
+				"provider_key": exec.Identifier(),
+				"compat_name":  "PoolCompat",
+			},
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(id, exec.Identifier(), []*registry.ModelInfo{{ID: "voice-pool"}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+		m.RefreshSchedulerEntry(id)
+
+		req := cliproxyexecutor.Request{
+			Model:   "voice-pool",
+			Payload: []byte(`{"model":"voice-pool","response_format":"verbose_json","file":{"filename":"clip.wav","data":"QUJD"}}`),
+		}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:   transcription.Format,
+			ResponseFormat: transcription.Format,
+		}
+		resp, err := m.Execute(context.Background(), []string{exec.Identifier()}, req, opts)
+		if err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if string(resp.Payload) != `{"text":"pool-native-ok","segments":[]}` {
+			t.Fatalf("payload = %s, want pool-native-ok", resp.Payload)
+		}
+		if len(attempted) != 2 || attempted[0] != "asr-no-native" || attempted[1] != "asr-native" {
+			t.Fatalf("attempted models = %v, want [asr-no-native asr-native]", attempted)
+		}
+		if cred, ok := m.GetByID(id); !ok || cred.Unavailable || cred.Status != StatusActive {
+			t.Fatalf("credential penalized unexpectedly: ok=%v unavailable=%v status=%v", ok, cred.Unavailable, cred.Status)
+		}
+	})
+
+	t.Run("all alias pool models incompatible returns 400 and keeps credential healthy", func(t *testing.T) {
+		m := NewManager(nil, nil, nil)
+		m.SetConfig(&config.Config{
+			OpenAICompatibility: []config.OpenAICompatibility{
+				{
+					Name: "PoolCompatAllBad",
+					Models: []config.OpenAICompatibilityModel{
+						{Name: "asr-bad-1", Alias: "voice-pool-bad"},
+						{Name: "asr-bad-2", Alias: "voice-pool-bad"},
+					},
+				},
+			},
+		})
+		var attempted []string
+		exec := &aliasPoolNativeTestExecutor{
+			id:             "openai-compatible-pool-bad",
+			unsupported:    map[string]bool{"asr-bad-1": true, "asr-bad-2": true},
+			attemptedModel: &attempted,
+		}
+		m.RegisterExecutor(exec)
+		id := t.Name() + "-cred"
+		if _, err := m.Register(context.Background(), &Auth{
+			ID:       id,
+			Provider: exec.Identifier(),
+			Status:   StatusActive,
+			Attributes: map[string]string{
+				"api_key":      "pool-key",
+				"provider_key": exec.Identifier(),
+				"compat_name":  "PoolCompatAllBad",
+			},
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(id, exec.Identifier(), []*registry.ModelInfo{{ID: "voice-pool-bad"}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+		m.RefreshSchedulerEntry(id)
+
+		req := cliproxyexecutor.Request{
+			Model:   "voice-pool-bad",
+			Payload: []byte(`{"model":"voice-pool-bad","response_format":"verbose_json","file":{"filename":"clip.wav","data":"QUJD"}}`),
+		}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:   transcription.Format,
+			ResponseFormat: transcription.Format,
+		}
+		_, err := m.Execute(context.Background(), []string{exec.Identifier()}, req, opts)
+		if err == nil {
+			t.Fatal("expected 400 error, got nil")
+		}
+		if status := statusCodeFromError(err); status != http.StatusBadRequest {
+			t.Fatalf("status = %d (%v), want 400", status, err)
+		}
+		if len(attempted) != 2 || attempted[0] != "asr-bad-1" || attempted[1] != "asr-bad-2" {
+			t.Fatalf("attempted models = %v, want [asr-bad-1 asr-bad-2]", attempted)
+		}
+		if cred, ok := m.GetByID(id); !ok || cred.Unavailable || cred.Status != StatusActive {
+			t.Fatalf("credential penalized unexpectedly: ok=%v unavailable=%v status=%v", ok, cred.Unavailable, cred.Status)
 		}
 	})
 }

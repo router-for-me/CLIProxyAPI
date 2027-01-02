@@ -149,7 +149,7 @@ func ValidateChatRoute(provider string, toFormat translator.Format, audioFormat 
 		return errors.New("provider devin does not support audio transcription")
 	}
 	switch toFormat {
-	case translator.FormatOpenAI, translator.FormatGemini, translator.FormatAntigravity, translator.FormatCodex:
+	case translator.FormatOpenAI, translator.FormatOpenAIResponse, translator.FormatGemini, translator.FormatAntigravity, translator.FormatCodex:
 		return nil
 	case translator.FormatInteractions:
 		// The Interactions request translator only maps wav, mp3, and flac accurately;

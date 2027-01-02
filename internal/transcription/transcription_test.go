@@ -63,6 +63,7 @@ func TestValidateChatRoute(t *testing.T) {
 		wantErr     bool
 	}{
 		{"openai wav", "openai-compatibility", translator.FormatOpenAI, "wav", false},
+		{"openai responses webm", "copilot", translator.FormatOpenAIResponse, "webm", false},
 		{"gemini webm", "gemini", translator.FormatGemini, "webm", false},
 		{"antigravity ogg", "antigravity", translator.FormatAntigravity, "ogg", false},
 		{"codex mp3", "codex", translator.FormatCodex, "mp3", false},

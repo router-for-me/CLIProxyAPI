@@ -2243,6 +2243,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		}
 		executor = executorForAuth(executor, auth)
 		var authErr error
+		var incompatAuthErr error
 		didRefreshOnUnauthorized := false
 		for _, upstreamModel := range models {
 			execCtx = m.newUpstreamAttemptContext(execCtx)
@@ -2279,11 +2280,8 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
 				var incompatRouteErr *incompatibleRouteError
 				if errors.As(errIntercept, &incompatRouteErr) {
-					recordRequestRefusedAuth(ctx, auth.ID)
-					delete(attempted, auth.ID)
-					lastErr = keepPreferredCandidateError(lastErr, incompatRouteErr.err)
-					authErr = nil
-					break
+					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, incompatRouteErr)
+					continue
 				}
 				if isCredentialTerminatedError(errIntercept) {
 					recordRequestRefusedAuth(ctx, auth.ID)
@@ -2379,8 +2377,6 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				if statusCodeFromError(errExec) == http.StatusPaymentRequired && auth != nil {
 					recordRequestRefusedAuth(ctx, auth.ID)
-				} else if isIncompatibleRouteError(errExec) && auth != nil {
-					recordRequestRefusedAuth(ctx, auth.ID)
 				} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					recordRequestRetryRefusedAuth(ctx, auth.ID)
 				}
@@ -2423,8 +2419,12 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if isTerminalRequestStopErrorForProvider(provider, errExec) || isResponsesCompactRequestFaultError(execOpts, errExec) || (!isCredentialScopedError(errExec) && isRequestInvalidError(errExec)) {
 					return cliproxyexecutor.Response{}, errExec
 				}
+				if isIncompatibleRouteError(errExec) {
+					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, errExec)
+					continue
+				}
 				authErr = errExec
-				if result.CredentialScope || isImageGenerationDisabledError(errExec) || isIncompatibleRouteError(errExec) || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
+				if result.CredentialScope || isImageGenerationDisabledError(errExec) || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					break
 				}
 				continue
@@ -2433,6 +2433,15 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
 			return resp, nil
+		}
+		if authErr == nil && incompatAuthErr != nil {
+			recordRequestRefusedAuth(ctx, auth.ID)
+			delete(attempted, auth.ID)
+			lastErr = keepPreferredCandidateError(lastErr, incompatAuthErr)
+			if homeMode {
+				homeAuthCount++
+			}
+			continue
 		}
 		if authErr != nil {
 			if isCredentialTerminatedError(authErr) {
@@ -2613,6 +2622,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		}
 		executor = executorForAuth(executor, auth)
 		var authErr error
+		var incompatAuthErr error
 		didRefreshOnUnauthorized := false
 		for _, upstreamModel := range models {
 			execCtx = m.newUpstreamAttemptContext(execCtx)
@@ -2649,11 +2659,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
 				var incompatRouteErr *incompatibleRouteError
 				if errors.As(errIntercept, &incompatRouteErr) {
-					recordRequestRefusedAuth(ctx, auth.ID)
-					delete(attempted, auth.ID)
-					lastErr = keepPreferredCandidateError(lastErr, incompatRouteErr.err)
-					authErr = nil
-					break
+					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, incompatRouteErr)
+					continue
 				}
 				if isCredentialTerminatedError(errIntercept) {
 					recordRequestRefusedAuth(ctx, auth.ID)
@@ -2744,8 +2751,6 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				}
 				if statusCodeFromError(errExec) == http.StatusPaymentRequired && auth != nil {
 					recordRequestRefusedAuth(ctx, auth.ID)
-				} else if isIncompatibleRouteError(errExec) && auth != nil {
-					recordRequestRefusedAuth(ctx, auth.ID)
 				} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					recordRequestRetryRefusedAuth(ctx, auth.ID)
 				}
@@ -2792,6 +2797,10 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				if isTerminalRequestStopErrorForProvider(provider, errExec) || (!isCredentialScopedError(errExec) && isRequestInvalidError(errExec)) {
 					return cliproxyexecutor.Response{}, errExec
 				}
+				if isIncompatibleRouteError(errExec) {
+					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, errExec)
+					continue
+				}
 				authErr = errExec
 				if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					break
@@ -2802,6 +2811,15 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
 			return resp, nil
+		}
+		if authErr == nil && incompatAuthErr != nil {
+			recordRequestRefusedAuth(ctx, auth.ID)
+			delete(attempted, auth.ID)
+			lastErr = keepPreferredCandidateError(lastErr, incompatAuthErr)
+			if homeMode {
+				homeAuthCount++
+			}
+			continue
 		}
 		if authErr != nil {
 			if isCredentialTerminatedError(authErr) {
