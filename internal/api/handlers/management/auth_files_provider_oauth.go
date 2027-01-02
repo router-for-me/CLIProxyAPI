@@ -114,10 +114,10 @@ func bindOAuthSessionTarget(c *gin.Context, state string, respPayload gin.H) (oa
 }
 
 func (h *Handler) RequestAnthropicToken(c *gin.Context) {
-	h.requestAnthropicToken(c, false)
+	h.requestAnthropicToken(c, false, false)
 }
 
-func (h *Handler) requestAnthropicToken(c *gin.Context, alwaysTrackOutcome bool) {
+func (h *Handler) requestAnthropicToken(c *gin.Context, alwaysTrackOutcome, stampLoginTime bool) {
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 
@@ -240,24 +240,30 @@ func (h *Handler) requestAnthropicToken(c *gin.Context, alwaysTrackOutcome bool)
 
 		// Create token storage
 		tokenStorage := anthropicAuth.CreateTokenStorage(bundle)
-		metadata := map[string]any{"email": tokenStorage.Email}
-		if tokenStorage.AccountUUID != "" {
-			metadata["account_uuid"] = tokenStorage.AccountUUID
-		}
-		if tokenStorage.OrganizationUUID != "" {
-			metadata["organization_uuid"] = tokenStorage.OrganizationUUID
-		}
-		if tokenStorage.OrganizationName != "" {
-			metadata["organization_name"] = tokenStorage.OrganizationName
-		}
-		if tokenStorage.OrganizationType != "" {
-			metadata["organization_type"] = tokenStorage.OrganizationType
-		}
-		if tokenStorage.RateLimitTier != "" {
-			metadata["rate_limit_tier"] = tokenStorage.RateLimitTier
-		}
-		if len(tokenStorage.DeviceIDs) > 0 {
-			metadata[claude.ClaudeDeviceIDsMetadataKey] = append([]string(nil), tokenStorage.DeviceIDs...)
+		var metadata map[string]any
+		if stampLoginTime {
+			// The login time is set here, so merging an earlier save of this credential keeps it.
+			metadata = sdkAuth.ClaudeLoginMetadataFromStorage(tokenStorage, time.Now())
+		} else {
+			metadata = map[string]any{"email": tokenStorage.Email}
+			if tokenStorage.AccountUUID != "" {
+				metadata["account_uuid"] = tokenStorage.AccountUUID
+			}
+			if tokenStorage.OrganizationUUID != "" {
+				metadata["organization_uuid"] = tokenStorage.OrganizationUUID
+			}
+			if tokenStorage.OrganizationName != "" {
+				metadata["organization_name"] = tokenStorage.OrganizationName
+			}
+			if tokenStorage.OrganizationType != "" {
+				metadata["organization_type"] = tokenStorage.OrganizationType
+			}
+			if tokenStorage.RateLimitTier != "" {
+				metadata["rate_limit_tier"] = tokenStorage.RateLimitTier
+			}
+			if len(tokenStorage.DeviceIDs) > 0 {
+				metadata[claude.ClaudeDeviceIDsMetadataKey] = append([]string(nil), tokenStorage.DeviceIDs...)
+			}
 		}
 		fileName := claude.CredentialFileName(tokenStorage.Email, tokenStorage.OrganizationUUID, tokenStorage.AccountUUID)
 		record := &coreauth.Auth{

@@ -90,16 +90,19 @@ func UsageFailureFromError(provider string, err error, rules []config.RequestSco
 	return failure
 }
 
-// ApplyCredentialResult applies the standalone availability rules to an exclusively
-// owned credential. The caller owns identity/version fencing, counters, storage,
-// and publication. Model is the host's already-resolved upstream state key.
-// It returns the effective credential scope after provider overrides are applied.
-// No hooks, network requests, registry changes or background jobs are triggered.
+func standaloneObservationSeq(result Result) uint64 {
+	if result.ObservedSeq > result.ExecutionSeq {
+		return result.ObservedSeq
+	}
+	return result.ExecutionSeq
+}
+
+// ApplyCredentialResult applies the standalone availability rules to an exclusively owned credential. The caller owns identity/version fencing, counters, storage, and publication. Model is the host's already-resolved upstream state key. It returns the effective credential scope after provider overrides are applied. No hooks, network requests, registry changes or background jobs are triggered.
 func ApplyCredentialResult(auth *Auth, result Result, now time.Time, policy CredentialResultPolicy) (credentialScope bool) {
 	if auth == nil || now.IsZero() {
 		return false
 	}
-	effect := applyCredentialResult(context.Background(), auth, result, result.Model, now, nil, policy, rejectsAccessToken(result), func() uint64 { return 0 })
+	effect := applyCredentialResult(context.Background(), auth, result, result.Model, now, nil, policy, rejectsAccessToken(result), func() uint64 { return standaloneObservationSeq(result) })
 	return effect.credentialScope
 }
 
@@ -402,6 +405,11 @@ func (a *Auth) SchedulingMetadata() map[string]any {
 	case "claude":
 		if authRefreshToken(a) != "" {
 			out[claudeRenewalHintKey] = renewalHint(true)
+		}
+		for _, key := range []string{"account_uuid", "organization_uuid", MetadataKeyLoginAt} {
+			if value, ok := a.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
+				out[key] = strings.TrimSpace(value)
+			}
 		}
 	case "codex":
 		if a.hasCodexRefreshGrant(time.Now()) {

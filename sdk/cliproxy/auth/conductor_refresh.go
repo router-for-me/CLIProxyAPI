@@ -1376,7 +1376,27 @@ func ApplyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
 // auth-level force cooldown recorded on existing is preserved. When
 // includeLegacyUnwrappedQuota is true, unwrapped "quota" model states are also
 // cleared (used by legacy Devin quota restoration).
+func releaseDisabledModelWrap(state *ModelState, now time.Time) {
+	if state == nil || state.Status != StatusDisabled {
+		return
+	}
+	prevLastError := state.LastError
+	prevStatusMessage := state.StatusMessage
+	prevUnavailable := state.Unavailable
+	hadActiveShadow := isModelStateActiveCooldown(state.credentialQuotaShadow, now)
+	keepIndefinite := !hadActiveShadow && isIndefiniteDisabledModelFailure(state, prevLastError, prevStatusMessage, prevUnavailable)
+	releaseModelWrap(state, now)
+	state.Status = StatusDisabled
+	if keepIndefinite {
+		state.LastError = cloneError(prevLastError)
+		state.StatusMessage = prevStatusMessage
+		state.Unavailable = prevUnavailable
+	}
+}
+
 func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUnwrappedQuota bool) {
+	prevLastError := auth.LastError
+	prevStatusMessage := auth.StatusMessage
 	applyCooldownFields(&auth.Quota, QuotaState{})
 	for _, state := range auth.ModelStates {
 		if state == nil {
@@ -1387,10 +1407,11 @@ func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUn
 		if !state.Quota.Exceeded || (!wrapped && (!includeLegacyUnwrappedQuota || reason != "quota")) {
 			continue
 		}
-		// A wrapped sibling carries its independent layer in the shadow.
-		// Reinstate that exact block (if still live) instead of erasing it;
-		// pure propagation targets (no shadow) fully release. Deadline or
-		// status heuristics cannot recover this provenance reliably.
+		if state.Status == StatusDisabled {
+			releaseDisabledModelWrap(state, now)
+			continue
+		}
+		// A wrapped sibling carries its independent layer in the shadow. Reinstate that exact block (if still live) instead of erasing it; pure propagation targets (no shadow) fully release. Deadline or status heuristics cannot recover this provenance reliably.
 		releaseModelWrap(state, now)
 	}
 	independentForce := effectiveAuthForceUntil(existing)
@@ -1421,12 +1442,61 @@ func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUn
 		if auth.Unavailable && auth.Status == StatusActive {
 			auth.Status = StatusError
 		}
-	} else if auth.credentialRetryAfter.After(now) {
+	}
+	retryUntil := laterTime(auth.credentialRetryAfter, auth.nonQuotaCooldownUntil)
+	if retryUntil.After(now) {
 		auth.Unavailable = true
-		if auth.NextRetryAfter.Before(auth.credentialRetryAfter) {
-			auth.NextRetryAfter = auth.credentialRetryAfter
+		if auth.NextRetryAfter.Before(retryUntil) {
+			auth.NextRetryAfter = retryUntil
 		}
 		auth.Status = StatusError
+		if auth.nonQuotaCooldownUntil.After(now) && prevLastError != nil && !isQuotaCooldownResultError(prevLastError) &&
+			isRefreshClearableCredentialError(prevLastError) &&
+			(!auth.nonAuthCredentialRetryAfter.After(now) || auth.nonQuotaCooldownUntil.After(auth.nonAuthCredentialRetryAfter)) {
+			if auth.nonQuotaCooldownUntil.After(auth.authCredentialRebindUntil) {
+				auth.authCredentialRebindUntil = auth.nonQuotaCooldownUntil
+			}
+			if auth.LastError == nil {
+				auth.LastError = cloneError(prevLastError)
+				if prevStatusMessage != "" {
+					auth.StatusMessage = prevStatusMessage
+				} else {
+					auth.StatusMessage = prevLastError.Message
+				}
+			}
+		}
+		if auth.LastError == nil && auth.nonAuthCredentialLastError != nil && (auth.nonAuthCredentialRetryAfter.After(now) || auth.nonQuotaCooldownUntil.After(now)) {
+			auth.LastError = cloneError(auth.nonAuthCredentialLastError)
+			auth.StatusMessage = auth.nonAuthCredentialLastError.Message
+		} else if auth.LastError == nil && auth.nonQuotaCooldownUntil.After(now) && prevLastError != nil && !isQuotaCooldownResultError(prevLastError) {
+			auth.LastError = cloneError(prevLastError)
+			if prevStatusMessage != "" {
+				auth.StatusMessage = prevStatusMessage
+			} else {
+				auth.StatusMessage = prevLastError.Message
+			}
+		}
+	}
+	nonQuotaSeq := auth.nonQuotaCooldownRecordedSeq
+	if existing != nil && existing.nonQuotaCooldownRecordedSeq > nonQuotaSeq {
+		nonQuotaSeq = existing.nonQuotaCooldownRecordedSeq
+	}
+	auth.quotaRecordedSeq = 0
+	if independentForce.After(now) || retryUntil.After(now) {
+		auth.cooldownRecordedSeq = nonQuotaSeq
+		auth.nonQuotaCooldownRecordedSeq = nonQuotaSeq
+	} else {
+		if nonQuotaSeq > auth.cooldownExpiredSeq {
+			auth.cooldownExpiredSeq = nonQuotaSeq
+		}
+		auth.cooldownRecordedSeq = 0
+		auth.nonQuotaCooldownRecordedSeq = 0
+		if !auth.nonQuotaCooldownUntil.After(now) {
+			auth.nonQuotaCooldownUntil = time.Time{}
+		}
+		if !auth.credentialRetryAfter.After(now) {
+			auth.credentialRetryAfter = time.Time{}
+		}
 	}
 }
 
@@ -1468,20 +1538,47 @@ func devinRemainingPercent(raw string) (int64, bool) {
 	return value, true
 }
 
+func isUnauthorizedModelError(err *Error) bool {
+	if err == nil {
+		return false
+	}
+	return err.StatusCode() == http.StatusUnauthorized ||
+		strings.EqualFold(err.Code, "unauthorized") ||
+		isUnauthorizedError(err) ||
+		isInvalidGrantResultError(err)
+}
+
 func isUnauthorizedModelState(state *ModelState) bool {
 	if state == nil {
 		return false
 	}
-	if state.LastError != nil {
-		if state.LastError.StatusCode() == http.StatusUnauthorized ||
-			strings.EqualFold(state.LastError.Code, "unauthorized") ||
-			isUnauthorizedError(state.LastError) ||
-			isInvalidGrantResultError(state.LastError) {
-			return true
-		}
+	if isUnauthorizedModelError(state.LastError) {
+		return true
+	}
+	if state.NonQuota != nil && isUnauthorizedModelError(state.NonQuota.Error) {
+		return true
 	}
 	return strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") ||
 		isInvalidGrantErrorMessage(state.StatusMessage)
+}
+
+func clearUnauthorizedModelErrorFields(state *ModelState, now time.Time, fallbackStatus string) {
+	if state == nil {
+		return
+	}
+	if isUnauthorizedModelError(state.LastError) {
+		state.LastError = nil
+	}
+	if strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(state.StatusMessage) {
+		state.StatusMessage = fallbackStatus
+	}
+	if state.NonQuota != nil && isUnauthorizedModelError(state.NonQuota.Error) {
+		if state.NonQuota.ForceUntil.After(now) || state.NonQuota.Challenge.Exceeded {
+			state.NonQuota.Error = nil
+		} else {
+			state.NonQuota = nil
+		}
+	}
 }
 
 func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
@@ -1521,16 +1618,13 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 				shadowHasForce := shadow.forceCooldownUntil.After(now)
 				shadowHasNonAuth := shadow.nonAuthNonQuotaCooldownUntil.After(now)
 				if shadowHasQuota || shadowHasForce || shadowHasNonAuth {
-					shadow.LastError = nil
-					if strings.Contains(strings.ToLower(shadow.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(shadow.StatusMessage) {
-						if shadowHasQuota {
-							shadow.StatusMessage = shadow.Quota.Reason
-						} else if shadowHasForce {
-							shadow.StatusMessage = ErrorCodeForceCooldown
-						} else {
-							shadow.StatusMessage = ""
-						}
+					fallbackStatus := ""
+					if shadowHasQuota {
+						fallbackStatus = shadow.Quota.Reason
+					} else if shadowHasForce {
+						fallbackStatus = ErrorCodeForceCooldown
 					}
+					clearUnauthorizedModelErrorFields(shadow, now, fallbackStatus)
 					shadowNext := time.Time{}
 					if shadowHasQuota && shadow.Quota.NextRecoverAt.After(shadowNext) {
 						shadowNext = shadow.Quota.NextRecoverAt
@@ -1566,10 +1660,7 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 				}
 			}
 			if isUnauth {
-				state.LastError = nil
-				if strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(state.StatusMessage) {
-					state.StatusMessage = state.Quota.Reason
-				}
+				clearUnauthorizedModelErrorFields(state, now, state.Quota.Reason)
 			}
 			if !state.Quota.NextRecoverAt.IsZero() {
 				effectiveNext := state.Quota.NextRecoverAt
@@ -1617,14 +1708,11 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 			continue
 		}
 		if state.forceCooldownUntil.After(now) || state.nonAuthNonQuotaCooldownUntil.After(now) {
-			state.LastError = nil
-			if strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(state.StatusMessage) {
-				if state.forceCooldownUntil.After(now) {
-					state.StatusMessage = ErrorCodeForceCooldown
-				} else {
-					state.StatusMessage = ""
-				}
+			fallbackStatus := ""
+			if state.forceCooldownUntil.After(now) {
+				fallbackStatus = ErrorCodeForceCooldown
 			}
+			clearUnauthorizedModelErrorFields(state, now, fallbackStatus)
 			effectiveNext := time.Time{}
 			if state.forceCooldownUntil.After(now) {
 				effectiveNext = state.forceCooldownUntil
@@ -1732,6 +1820,13 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 				if existing.cooldownRecordedSeq > auth.cooldownRecordedSeq {
 					auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 				}
+				if existing.quotaRecordedSeq > auth.quotaRecordedSeq {
+					auth.quotaRecordedSeq = existing.quotaRecordedSeq
+				}
+				if existing.nonQuotaCooldownRecordedSeq > auth.nonQuotaCooldownRecordedSeq {
+					auth.nonQuotaCooldownRecordedSeq = existing.nonQuotaCooldownRecordedSeq
+				}
+				auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 				if existing.availabilityRecoveredSeq > auth.availabilityRecoveredSeq {
 					auth.availabilityRecoveredSeq = existing.availabilityRecoveredSeq
 				}
@@ -1764,6 +1859,13 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 		if existing.cooldownRecordedSeq > auth.cooldownRecordedSeq {
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 		}
+		if existing.quotaRecordedSeq > auth.quotaRecordedSeq {
+			auth.quotaRecordedSeq = existing.quotaRecordedSeq
+		}
+		if existing.nonQuotaCooldownRecordedSeq > auth.nonQuotaCooldownRecordedSeq {
+			auth.nonQuotaCooldownRecordedSeq = existing.nonQuotaCooldownRecordedSeq
+		}
+		auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 		if existing.availabilityRecoveredSeq > auth.availabilityRecoveredSeq {
 			auth.availabilityRecoveredSeq = existing.availabilityRecoveredSeq
 		}
@@ -1828,6 +1930,8 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 	auth.Unavailable = false
 	auth.NextRetryAfter = time.Time{}
 	auth.cooldownRecordedSeq = 0
+	auth.quotaRecordedSeq = 0
+	auth.nonQuotaCooldownRecordedSeq = 0
 	if !preserveNonAuth {
 		auth.forceCooldownUntil = time.Time{}
 		auth.quotaForceCooldownUntil = time.Time{}

@@ -1038,7 +1038,7 @@ func (s *RoundRobinSelector) Pick(ctx context.Context, provider, model string, o
 	if err != nil {
 		return nil, err
 	}
-	available = preferCodexWebsocketAuths(ctx, provider, available)
+	available = collapseAccountGroups(preferCodexWebsocketAuths(ctx, provider, available))
 	key := provider + ":" + canonicalModelLookupKey(model)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1196,7 +1196,7 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 	if err != nil {
 		return nil, err
 	}
-	available = preferCodexWebsocketAuths(ctx, provider, available)
+	available = collapseAccountGroups(preferCodexWebsocketAuths(ctx, provider, available))
 	return available[0], nil
 }
 
@@ -1383,6 +1383,8 @@ type SessionAffinitySelector struct {
 	startedAtMu         sync.RWMutex
 	startedAt           time.Time
 	startedAtOverridden bool
+	authGroupsMu        sync.RWMutex
+	authGroups          map[string]string
 }
 
 const (
@@ -1918,7 +1920,12 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	var reservation *weightedReservation
 	// Local bindings complete inside Pick; failed selections release speculative credit.
-	defer func() { reservation.finish(selected != nil && errPick == nil) }()
+	defer func() {
+		reservation.finish(selected != nil && errPick == nil)
+		if selected != nil && errPick == nil {
+			s.rememberAccountGroup(selected)
+		}
+	}()
 	entry := selectorLogEntry(ctx)
 	if isCountTokensOperationMetadata(opts.Metadata) {
 		now := time.Now()
@@ -2354,7 +2361,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			return nil, err
 		}
 		preserveBinding := s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
-		auth, advice, errBinding := s.pickBindingCandidate(ctx, provider, model, opts, available, fallbackAuths, &reservation, preserveBinding)
+		// Cached auth not available: prefer another login of its account, else keep the binding
+		// through a transient outage, else let the binding advisors replace it.
+		auth, advice, errBinding := s.pickFailoverBinding(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, cachedAuthID, &reservation, preserveBinding)
 		if errBinding != nil {
 			return nil, errBinding
 		}
@@ -2510,7 +2519,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				return nil, errBound
 			}
 			if !isSubagent && !isFork && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now) {
-				auth, err := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+				auth, err := s.pickFailover(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, cachedAuthID, &reservation)
 				if err != nil {
 					return nil, err
 				}
@@ -2724,7 +2733,57 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			}
 		}
 	}
-	auth, advice, err := s.pickBindingCandidate(ctx, provider, model, opts, available, fallbackAuths, &reservation, false)
+	failoverFromAuthID := failedOverFromAuthID
+	if failoverFromAuthID == "" && s.cache != nil {
+		historyProviders := make([]string, 0, 4)
+		reqProv := canonicalSchedulingProvider(provider)
+		if reqProv != "" {
+			historyProviders = append(historyProviders, reqProv)
+		}
+		if reqProv == "mixed" {
+			seenProviders := make(map[string]struct{})
+			for _, candidate := range available {
+				if authProv := canonicalSchedulingProvider(executorKeyFromAuth(candidate)); authProv != "" {
+					if _, exists := seenProviders[authProv]; !exists {
+						seenProviders[authProv] = struct{}{}
+						historyProviders = append(historyProviders, authProv)
+					}
+				}
+			}
+		}
+		if isAG {
+			for agProv := range agProviders {
+				historyProviders = append(historyProviders, agProv)
+			}
+		}
+		historySessionIDs := make([]string, 0, 3+len(aliasIDs))
+		historySessionIDs = append(historySessionIDs, canonicalID)
+		if primaryID != canonicalID {
+			historySessionIDs = append(historySessionIDs, primaryID)
+		}
+		if fallbackID != "" && fallbackID != primaryID && !isSubagent && !isFork {
+			historySessionIDs = append(historySessionIDs, fallbackID)
+		}
+		for _, aliasID := range aliasIDs {
+			if cliproxysession.IsVerifiedAntigravityFNVAlias(canonicalID, aliasID) ||
+				cliproxysession.IsVerifiedAntigravityFNVAlias(aliasID, canonicalID) {
+				historySessionIDs = append(historySessionIDs, aliasID)
+			}
+		}
+		historyCacheKeys := make([]string, 0, 3+len(aliasKeys))
+		historyCacheKeys = append(historyCacheKeys, canonicalCacheKey)
+		if cacheKey != canonicalCacheKey {
+			historyCacheKeys = append(historyCacheKeys, cacheKey)
+		}
+		if fallbackKey != "" && !isSubagent && !isFork {
+			historyCacheKeys = append(historyCacheKeys, fallbackKey)
+		}
+		historyCacheKeys = append(historyCacheKeys, aliasKeys...)
+		if prevAuthID := s.cache.failedSessionOwner(historyProviders, historySessionIDs, historyCacheKeys, callerScope); prevAuthID != "" && !authSliceContainsID(available, prevAuthID) {
+			failoverFromAuthID = prevAuthID
+		}
+	}
+	auth, advice, err := s.pickFailoverBinding(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, failoverFromAuthID, &reservation, false)
 	if err != nil {
 		return nil, err
 	}
@@ -3340,7 +3399,19 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		return nil, true, errAvailable
 	}
 	fallbackAuths := highestPriorityAuths(available)
-	auth, advice, errPick := s.pickBindingCandidate(ctx, provider, model, opts, available, fallbackAuths, reservation, preservedAuthID != "")
+	failoverFromAuthID := failedOverFromAuthID
+	if !ok && failoverFromAuthID == "" && s.matcher != nil {
+		for _, targetNS := range []string{namespace, agNamespace} {
+			if targetNS == "" {
+				continue
+			}
+			if prevAuthID, hasFailed := s.matcher.FailedOwner(targetNS, fingerprints, minPrefixLength); hasFailed && prevAuthID != "" && !authSliceContainsID(available, prevAuthID) {
+				failoverFromAuthID = prevAuthID
+				break
+			}
+		}
+	}
+	auth, advice, errPick := s.pickFailoverBinding(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, failoverFromAuthID, reservation, preservedAuthID != "")
 	if errPick != nil {
 		return nil, true, errPick
 	}

@@ -110,8 +110,12 @@ type Auth struct {
 	UpdatedAt time.Time `json:"updated_at"`
 	// CredentialObservedAt orders account feedback independently of model executions.
 	CredentialObservedAt time.Time `json:"credential_observed_at,omitzero"`
+	// QuotaObservedAt records the observation timestamp of the latest credential-scoped quota cooldown recorded on this credential; non-quota failures do not advance it.
+	QuotaObservedAt time.Time `json:"quota_observed_at,omitzero"`
 	// QuotaResetAt fences quota reports predating an explicit account reset.
 	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
+	// FullQuotaResetAt records the timestamp of the latest explicit full (all-model) quota reset on this credential. Kept separate from QuotaResetAt so explicit full resets also fence previously unseen per-model quotas without conflating them with narrower credential-quota verifications.
+	FullQuotaResetAt time.Time `json:"full_quota_reset_at,omitzero"`
 	// LastRefreshedAt records the last successful refresh time in UTC.
 	LastRefreshedAt time.Time `json:"last_refreshed_at"`
 	// NextRefreshAfter is the earliest time a refresh should retrigger.
@@ -172,18 +176,19 @@ type Auth struct {
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
 	cooldownRecordedSeq uint64 `json:"-"`
-	// availabilityRecoveredSeq is the monotonic execution sequence watermark
-	// captured when auth-level availability recovered (re-enable, cooldown
+	// quotaRecordedSeq is the monotonic execution sequence watermark captured when a credential-scoped quota cooldown was recorded on this credential; non-quota failures do not advance it.
+	quotaRecordedSeq uint64 `json:"-"`
+	// nonQuotaCooldownRecordedSeq is the execution sequence watermark captured when the latest independent non-quota auth-level cooldown was recorded; copying or releasing a shared quota must not advance it.
+	nonQuotaCooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark captured when auth-level availability recovered (re-enable, cooldown
 	// clear, grant/auth recovery, or recovery success). Late failures stamped
 	// at or below it predated recovery and must not re-disable the credential.
 	availabilityRecoveredSeq uint64 `json:"-"`
-	// quotaResetSeq is the monotonic execution sequence watermark captured
-	// when auth-level quota was reset or restored (ResetQuota, operator
-	// verify release, Devin early restoration, or expired credential_quota).
-	// Late quota/rate-limit failures stamped at or below it must not re-cool.
+	// quotaResetSeq is the monotonic execution sequence watermark captured when auth-level quota was reset or restored (ResetQuota, operator verify release, Devin early restoration, or expired credential_quota). Late quota/rate-limit failures stamped at or below it must not re-cool.
 	quotaResetSeq uint64 `json:"-"`
-	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
-	// when an auth-level non-quota cooldown expired and was cleared. Late
+	// fullQuotaResetSeq is the monotonic execution sequence watermark captured when an explicit full (all-model) quota reset occurred on this credential. Kept separate from quotaResetSeq so explicit full resets fence previously unseen per-model quotas without letting narrower credential-quota verifications fence independent model-scoped quotas.
+	fullQuotaResetSeq uint64 `json:"-"`
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured when an auth-level non-quota cooldown expired and was cleared. Late
 	// non-token-rejection failures stamped at or below it must not re-cool.
 	cooldownExpiredSeq           uint64    `json:"-"`
 	forceCooldownUntil           time.Time `json:"-"`
@@ -449,7 +454,9 @@ type ModelState struct {
 	AccountEventAt time.Time `json:"account_event_at,omitzero"`
 	// LastObservedAt includes diagnostic-only feedback. QuotaResetAt orders explicit resets.
 	LastObservedAt time.Time `json:"last_observed_at,omitzero"`
-	QuotaResetAt   time.Time `json:"quota_reset_at,omitzero"`
+	// QuotaObservedAt records the observation timestamp of the latest model-scoped quota cooldown recorded on this model; non-quota failures do not advance it.
+	QuotaObservedAt time.Time `json:"quota_observed_at,omitzero"`
+	QuotaResetAt    time.Time `json:"quota_reset_at,omitzero"`
 	// NonQuota preserves the provenance of independent failures when a model 429 masks them.
 	NonQuota *ModelFailureObservation `json:"non_quota_failure,omitempty"`
 	// UpdatedAt is the execution time. An account wrap or release does not advance it.
@@ -460,14 +467,21 @@ type ModelState struct {
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
 	cooldownRecordedSeq uint64 `json:"-"`
-	// availabilityRecoveredSeq is the monotonic execution sequence watermark
-	// captured when this model's availability recovered. Late failures stamped
+	// quotaRecordedSeq is the monotonic execution sequence watermark captured when a model-scoped quota cooldown was recorded on this model; non-quota failures do not advance it.
+	quotaRecordedSeq uint64 `json:"-"`
+	// credentialQuotaWrapSeq is the execution sequence watermark captured from the enclosing credential-wide quota wrap so wrapped non-quota model failures do not advance quotaResetSeq when the wrap expires.
+	credentialQuotaWrapSeq uint64 `json:"-"`
+	// nonQuotaCooldownRecordedSeq is the execution sequence watermark captured when the latest independent non-quota model cooldown was recorded; copying or releasing a shared quota must not advance it.
+	nonQuotaCooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark captured when this model's availability recovered. Late failures stamped
 	// at or below it predated recovery and must not re-cool this model.
 	availabilityRecoveredSeq uint64 `json:"-"`
 	// quotaResetSeq is the monotonic execution sequence watermark captured
 	// when this model's quota was reset or restored. Late quota/rate-limit
 	// failures stamped at or below it must not re-cool this model.
 	quotaResetSeq uint64 `json:"-"`
+	// credentialQuotaWrapResetSeq is the monotonic execution sequence watermark captured when an enclosing credential-wide quota wrapper on this model was released or expired. Kept separate from quotaResetSeq so releasing a credential wrapper does not forge an independent model-quota recovery fence.
+	credentialQuotaWrapResetSeq uint64 `json:"-"`
 	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
 	// when this model's non-quota cooldown expired and was cleared. Late
 	// non-token-rejection failures stamped at or below it must not re-cool.

@@ -58,18 +58,38 @@ func (s *ModelState) recordNonQuotaFailure(at time.Time, force bool, deadline ti
 func releaseModelWrap(s *ModelState, now time.Time) {
 	executed, observed, reset := s.UpdatedAt, s.LastObservedAt, s.QuotaResetAt
 	prevWatermarks := &ModelState{
-		availabilityRecoveredSeq: s.availabilityRecoveredSeq,
-		quotaResetSeq:            s.quotaResetSeq,
-		cooldownExpiredSeq:       s.cooldownExpiredSeq,
-		QuotaResetFenceAt:        s.QuotaResetFenceAt,
+		availabilityRecoveredSeq:    s.availabilityRecoveredSeq,
+		quotaResetSeq:               s.quotaResetSeq,
+		credentialQuotaWrapResetSeq: s.credentialQuotaWrapResetSeq,
+		cooldownExpiredSeq:          s.cooldownExpiredSeq,
+		QuotaResetFenceAt:           s.QuotaResetFenceAt,
 	}
-	wrapCooldownSeq := s.cooldownRecordedSeq
+	wrapQuotaSeq := s.credentialQuotaWrapSeq
+	if wrapQuotaSeq == 0 {
+		if s.quotaRecordedSeq > 0 {
+			wrapQuotaSeq = s.quotaRecordedSeq
+		} else if s.nonQuotaCooldownRecordedSeq == 0 &&
+			(s.credentialQuotaShadow == nil || (s.credentialQuotaShadow.nonQuotaCooldownRecordedSeq == 0 && s.credentialQuotaShadow.cooldownRecordedSeq == 0)) {
+			wrapQuotaSeq = s.cooldownRecordedSeq
+		}
+	}
 	if shadow := s.credentialQuotaShadow; isModelStateActiveCooldown(shadow, now) {
 		*s = *shadow.cloneShallow()
 	} else {
+		if shadow != nil {
+			shadowCopy := shadow.cloneShallow()
+			promoteExpiredModelCooldownWatermarks(shadowCopy, now)
+			preserveModelStateRecoveryWatermarks(prevWatermarks, shadowCopy)
+			if shadow.nonQuotaCooldownRecordedSeq > prevWatermarks.cooldownExpiredSeq {
+				prevWatermarks.cooldownExpiredSeq = shadow.nonQuotaCooldownRecordedSeq
+			}
+		}
+		if s.nonQuotaCooldownRecordedSeq > prevWatermarks.cooldownExpiredSeq {
+			prevWatermarks.cooldownExpiredSeq = s.nonQuotaCooldownRecordedSeq
+		}
 		resetModelState(s, executed)
-		if wrapCooldownSeq > prevWatermarks.quotaResetSeq {
-			prevWatermarks.quotaResetSeq = wrapCooldownSeq
+		if wrapQuotaSeq > prevWatermarks.credentialQuotaWrapResetSeq {
+			prevWatermarks.credentialQuotaWrapResetSeq = wrapQuotaSeq
 		}
 	}
 	preserveModelStateRecoveryWatermarks(s, prevWatermarks)
@@ -84,8 +104,10 @@ func stripModelQuota(s *ModelState, now time.Time) bool {
 		return false
 	}
 	seedModelForceCooldownDeadline(s)
+	// An indefinitely disabled state has no deadline of its own, so its NextRetryAfter belongs to the quota being stripped.
+	keepIndefiniteDisabled := s.Status == StatusDisabled && isIndefiniteDisabledModelFailure(s, s.LastError, s.StatusMessage, s.Unavailable)
 	nonQuota := s.nonQuotaCooldownUntil
-	if s.NonQuota == nil && nonQuota.IsZero() && s.LastError != nil && !isQuotaCooldownResultError(s.LastError) {
+	if !keepIndefiniteDisabled && s.NonQuota == nil && nonQuota.IsZero() && s.LastError != nil && !isQuotaCooldownResultError(s.LastError) {
 		nonQuota = s.NextRetryAfter
 	}
 	force := s.forceCooldownUntil
@@ -104,13 +126,27 @@ func stripModelQuota(s *ModelState, now time.Time) bool {
 	if f := s.NonQuota; f != nil && f.Challenge.NextRecoverAt.After(now) {
 		applyCooldownFields(&s.Quota, f.Challenge)
 	}
-	if s.Status == StatusDisabled {
-		return true
-	}
 	if isQuotaCooldownResultError(s.LastError) {
 		s.LastError, s.StatusMessage = nil, ""
 	}
 	s.NextRetryAfter = laterTime(nonQuota, force)
+	if s.Status == StatusDisabled {
+		if !s.NextRetryAfter.After(now) {
+			if keepIndefiniteDisabled {
+				s.NextRetryAfter = time.Time{}
+				s.nonQuotaCooldownUntil = time.Time{}
+			} else {
+				if s.nonQuotaCooldownRecordedSeq > s.cooldownExpiredSeq {
+					s.cooldownExpiredSeq = s.nonQuotaCooldownRecordedSeq
+				}
+				prevAccountEventAt := s.AccountEventAt
+				resetModelState(s, s.UpdatedAt)
+				s.Status = StatusDisabled
+				s.AccountEventAt = prevAccountEventAt
+			}
+		}
+		return true
+	}
 	if s.NextRetryAfter.After(now) {
 		s.Status, s.Unavailable = StatusError, true
 	} else if s.LastError == nil || !s.Unavailable || !s.NextRetryAfter.IsZero() {
@@ -184,6 +220,7 @@ func ResetCredentialQuota(a *Auth, models []string, now time.Time) CredentialQuo
 	}
 	if all {
 		a.QuotaResetAt = now
+		a.FullQuotaResetAt = laterTime(a.FullQuotaResetAt, now)
 	}
 	if !wrapped {
 		applyCooldownFields(&a.Quota, QuotaState{})
@@ -274,6 +311,9 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 			own.LastObservedAt = laterTime(dst.LastObservedAt, outer.LastObservedAt)
 		}
 		if dst == nil {
+			if AccountGroupKey(shared) != "" {
+				promoteLegacyAuthQuotaBeforeModelState(shared, now)
+			}
 			dst = ensureModelState(shared, key)
 		}
 		// Concurrent model failures can overlap. Keep the stronger independent
@@ -290,22 +330,59 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 			}
 		}
 		if shared.Quota.Reason == "credential_quota" && shared.Quota.NextRecoverAt.After(now) {
+			if prior != nil {
+				preserveModelStateRecoveryWatermarks(own, prior)
+				if prior.Quota.Exceeded && prior.Quota.Reason != "cloudflare challenge" && prior.Quota.Reason != "credential_quota" && prior.Quota.NextRecoverAt.After(now) {
+					preserveModelNonQuotaBeforeQuotaOverlay(own, now)
+					own.Quota = prior.Quota.Clone()
+					own.QuotaObservedAt = laterTime(own.QuotaObservedAt, prior.QuotaObservedAt)
+					quotaSeq := modelStateQuotaRecordedSeq(prior, now)
+					if quotaSeq > own.quotaRecordedSeq {
+						own.quotaRecordedSeq = quotaSeq
+					}
+					if quotaSeq > own.cooldownRecordedSeq {
+						own.cooldownRecordedSeq = quotaSeq
+					}
+					own.quotaForceCooldownUntil = prior.quotaForceCooldownUntil
+					own.forceCooldownUntil = laterTime(own.forceCooldownUntil, prior.quotaForceCooldownUntil)
+					own.NextRetryAfter = laterTime(own.NextRetryAfter, prior.Quota.NextRecoverAt)
+					own.Unavailable = true
+					own.Status = StatusError
+				}
+				own.AccountEventAt = laterTime(own.AccountEventAt, prior.AccountEventAt)
+			}
 			dst.credentialQuotaShadow = own
 			dst.credentialQuotaPropagated = true
 			dst.Status, dst.Unavailable = StatusError, true
 			dst.NextRetryAfter = laterTime(shared.Quota.NextRecoverAt, own.NextRetryAfter)
 			applyCooldownFields(&dst.Quota, shared.Quota)
+			if wrapSeq := authQuotaWatermarkSeq(shared); wrapSeq > dst.credentialQuotaWrapSeq {
+				dst.credentialQuotaWrapSeq = wrapSeq
+			}
+			if outerSeq := max(authQuotaWatermarkSeq(shared), own.cooldownRecordedSeq); outerSeq > dst.cooldownRecordedSeq {
+				dst.cooldownRecordedSeq = outerSeq
+			}
 			dst.LastError, dst.StatusMessage = cloneError(own.LastError), own.StatusMessage
 			dst.UpdatedAt, dst.LastObservedAt = own.UpdatedAt, laterTime(own.LastObservedAt, outer.LastObservedAt)
 		} else {
 			// Shared model quotas, including their force provenance, remain authoritative.
 			if dst.Quota.Exceeded && dst.Quota.Reason != "cloudflare challenge" {
+				preserveModelNonQuotaBeforeQuotaOverlay(own, now)
 				own.Quota = dst.Quota.Clone()
+				own.QuotaObservedAt = laterTime(own.QuotaObservedAt, dst.QuotaObservedAt)
+				quotaSeq := modelStateQuotaRecordedSeq(dst, now)
+				if quotaSeq > own.quotaRecordedSeq {
+					own.quotaRecordedSeq = quotaSeq
+				}
+				if quotaSeq > own.cooldownRecordedSeq {
+					own.cooldownRecordedSeq = quotaSeq
+				}
 				own.quotaForceCooldownUntil = dst.quotaForceCooldownUntil
 				own.forceCooldownUntil = laterTime(own.forceCooldownUntil, dst.quotaForceCooldownUntil)
 				own.NextRetryAfter = laterTime(own.NextRetryAfter, dst.Quota.NextRecoverAt)
 				own.Unavailable = true
 			}
+			own.AccountEventAt = laterTime(own.AccountEventAt, dst.AccountEventAt)
 			own.LastObservedAt = laterTime(own.LastObservedAt, outer.LastObservedAt)
 			*dst = *own
 		}
@@ -325,13 +402,14 @@ func restoreProjectedModel(a *Auth, record CooldownStateRecord, now time.Time, r
 	if state != nil && !state.NextRetryAfter.Equal(record.NextRetryAfter) && !refreshed {
 		return
 	}
-	var executed, observed, reset time.Time
+	var executed, observed, quotaObserved, reset time.Time
 	if state != nil {
-		executed, observed, reset = state.UpdatedAt, state.LastObservedAt, state.QuotaResetAt
+		executed, observed, quotaObserved, reset = state.UpdatedAt, state.LastObservedAt, state.QuotaObservedAt, state.QuotaResetAt
 	}
 	restoreCredentialCooldown(a, record, now, refreshed, disabled, true)
 	if updated := existingModelState(a, record.Model); updated != nil && state != nil {
 		updated.UpdatedAt, updated.LastObservedAt, updated.QuotaResetAt = executed, observed, reset
+		updated.QuotaObservedAt = laterTime(quotaObserved, updated.QuotaObservedAt)
 		preserveModelStateRecoveryWatermarks(updated, state)
 		if record.CredentialQuotaPropagated && record.AccountEventAt.IsZero() {
 			// Older records stored only the time of the enclosing wrap.

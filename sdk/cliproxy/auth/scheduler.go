@@ -67,6 +67,7 @@ type scheduledAuthMeta struct {
 	priority          int
 	weight            int64
 	websocketEnabled  bool
+	accountGroup      string
 	supportedModelSet map[string]struct{}
 	registryEpoch     uint64
 }
@@ -100,6 +101,9 @@ type readyView struct {
 	flat          []*scheduledAuth
 	lastPicked    string
 	weightedState smoothWeightedState
+	// accountGrouped reports whether two entries of flat share an account group, so picks
+	// over a view without one skip the account-group scan.
+	accountGrouped bool
 }
 
 // cooldownQueue is the blocked auth collection ordered by next retry time during rebuilds.
@@ -1151,10 +1155,10 @@ func (s *authScheduler) upsertAuthResultLocked(auth *Auth, targetModels []string
 	}
 	isBlocked := isCredentialBlocked(auth, modelCount, now)
 	credentialAvailabilityChanged := wasBlocked != isBlocked
+	accountGroupChanged := existingMeta != nil && existingMeta.accountGroup != meta.accountGroup
 
-	if modelSetChanged || credentialScoped || credentialAvailabilityChanged || len(targetModels) == 0 {
-		// Synchronize all shards when model sets change, when failures are credential-scoped,
-		// or when credential-level availability transitioned.
+	if modelSetChanged || credentialScoped || credentialAvailabilityChanged || accountGroupChanged || len(targetModels) == 0 {
+		// Synchronize all shards when model sets change, when failures are credential-scoped, when account grouping changes, or when credential-level availability transitioned.
 		providerState.upsertAuthForModelsLocked(meta, nil, true, now)
 	} else {
 		providerState.upsertAuthForModelsLocked(meta, targetModels, credentialScoped, now)
@@ -1230,6 +1234,7 @@ func buildScheduledAuthMetaWithModelSet(auth *Auth, modelSet map[string]struct{}
 		priority:          authPriority(auth),
 		weight:            authWeight(auth),
 		websocketEnabled:  AuthWebsocketsEnabled(auth),
+		accountGroup:      accountGroupKey(auth),
 		supportedModelSet: modelSet,
 		registryEpoch:     regEpoch,
 	}
@@ -1386,9 +1391,11 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 	previousNextRetryAt := entry.nextRetryAt
 	previousPriority := 0
 	previousWebsocketEnabled := false
+	previousAccountGroup := ""
 	if entry.meta != nil {
 		previousPriority = entry.meta.priority
 		previousWebsocketEnabled = entry.meta.websocketEnabled
+		previousAccountGroup = entry.meta.accountGroup
 	}
 
 	entry.meta = meta
@@ -1410,7 +1417,7 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 		entry.nextRetryAt = next
 	}
 
-	if ok && previousState == entry.state && previousNextRetryAt.Equal(entry.nextRetryAt) && previousPriority == meta.priority && previousWebsocketEnabled == meta.websocketEnabled {
+	if ok && previousState == entry.state && previousNextRetryAt.Equal(entry.nextRetryAt) && previousPriority == meta.priority && previousWebsocketEnabled == meta.websocketEnabled && previousAccountGroup == meta.accountGroup {
 		return
 	}
 	m.rebuildIndexesLocked()
@@ -1565,6 +1572,9 @@ func (m *modelScheduler) pickReadyAtPriorityLocked(preferWebsocket bool, priorit
 	if preferWebsocket && bucket.ws.pickFirst(predicate) != nil {
 		view = &bucket.ws
 	}
+	if view.accountGrouped {
+		predicate = scheduledAccountLeaderPredicate(view.flat, predicate)
+	}
 	var picked *scheduledAuth
 	switch strategy {
 	case schedulerStrategyFillFirst:
@@ -1591,6 +1601,9 @@ func (m *modelScheduler) readyCountAtPriorityLocked(preferWebsocket bool, priori
 	view := &bucket.all
 	if preferWebsocket && bucket.ws.pickFirst(predicate) != nil {
 		view = &bucket.ws
+	}
+	if view.accountGrouped {
+		predicate = scheduledAccountLeaderPredicate(view.flat, predicate)
 	}
 	count := 0
 	for _, entry := range view.flat {
@@ -1893,7 +1906,7 @@ func buildReadyBucket(entries []*scheduledAuth) *readyBucket {
 
 // buildReadyView creates a flat view for rotation.
 func buildReadyView(entries []*scheduledAuth) readyView {
-	return readyView{flat: append([]*scheduledAuth(nil), entries...)}
+	return readyView{flat: append([]*scheduledAuth(nil), entries...), accountGrouped: hasScheduledAccountGroup(entries)}
 }
 
 // pickFirst returns the first ready entry that satisfies predicate without advancing cursors.

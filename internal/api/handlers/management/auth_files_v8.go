@@ -406,7 +406,7 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 	case "":
 		c.JSON(http.StatusBadRequest, gin.H{"error": "provider is required"})
 	case "claude":
-		h.requestAnthropicToken(c, true)
+		h.requestAnthropicToken(c, true, true)
 	case "codex":
 		h.RequestCodexToken(c)
 	case "antigravity":

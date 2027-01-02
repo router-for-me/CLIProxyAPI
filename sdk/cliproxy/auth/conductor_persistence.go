@@ -370,6 +370,7 @@ func (m *Manager) reconcileAdoptedAuthGrantStateLocked(prior, auth *Auth, now ti
 					auth.Unavailable = false
 					auth.NextRetryAfter = time.Time{}
 					auth.cooldownRecordedSeq = 0
+					auth.quotaRecordedSeq = 0
 					auth.forceCooldownUntil = time.Time{}
 					auth.quotaForceCooldownUntil = time.Time{}
 					auth.credentialRetryAfter = time.Time{}
@@ -503,11 +504,20 @@ func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurre
 	if after.cooldownRecordedSeq != before.cooldownRecordedSeq && (!preserveConcurrent || target.cooldownRecordedSeq == before.cooldownRecordedSeq) {
 		target.cooldownRecordedSeq = after.cooldownRecordedSeq
 	}
+	if after.quotaRecordedSeq != before.quotaRecordedSeq && (!preserveConcurrent || target.quotaRecordedSeq == before.quotaRecordedSeq) {
+		target.quotaRecordedSeq = after.quotaRecordedSeq
+	}
 	if after.availabilityRecoveredSeq > target.availabilityRecoveredSeq {
 		target.availabilityRecoveredSeq = after.availabilityRecoveredSeq
 	}
 	if after.quotaResetSeq > target.quotaResetSeq {
 		target.quotaResetSeq = after.quotaResetSeq
+	}
+	if after.fullQuotaResetSeq > target.fullQuotaResetSeq {
+		target.fullQuotaResetSeq = after.fullQuotaResetSeq
+	}
+	if !after.FullQuotaResetAt.IsZero() && after.FullQuotaResetAt.After(target.FullQuotaResetAt) {
+		target.FullQuotaResetAt = after.FullQuotaResetAt
 	}
 	if after.cooldownExpiredSeq > target.cooldownExpiredSeq {
 		target.cooldownExpiredSeq = after.cooldownExpiredSeq

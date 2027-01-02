@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2624,4 +2625,124 @@ func turnsFromTexts(values ...string) []CanonicalTurn {
 		})
 	}
 	return turns
+}
+
+func TestMerklePrefixMatcherRemoveFingerprintsBeforePreservesFailedOwner(t *testing.T) {
+	t.Parallel()
+
+	matcher := NewMerklePrefixMatcher(time.Hour)
+	defer matcher.Clear()
+	namespace := "lcp:v1:test-failed-owner:model:caller"
+	turns := turnsFromTexts("sys", "first-user-turn")
+	res := matcher.BindWithResult(namespace, turns, "auth-a")
+	fps, minLen, _, _ := matcher.PrepareExt(turns)
+	if !matcher.RemoveFingerprintsBefore(namespace, fps, "auth-a", res.AccessNumber) {
+		t.Fatal("expected RemoveFingerprintsBefore to remove the sole prefix group")
+	}
+	if owner, ok := matcher.FailedOwner(namespace, fps, minLen); !ok || owner != "auth-a" {
+		t.Fatalf("FailedOwner after RemoveFingerprintsBefore = (%q, %v), want (auth-a, true)", owner, ok)
+	}
+
+	// Rebinding and then manually releasing the session clears failed owner while keeping released history.
+	rebound := matcher.BindWithResult(namespace, turns, "auth-b")
+	if owner, ok := matcher.FailedOwner(namespace, fps, minLen); ok || owner != "" {
+		t.Fatalf("FailedOwner after rebind = (%q, %v), want empty", owner, ok)
+	}
+	if removed := matcher.InvalidateSession(rebound.SessionID); removed != 1 {
+		t.Fatalf("InvalidateSession removed = %d, want 1", removed)
+	}
+	if owner, ok := matcher.FailedOwner(namespace, fps, minLen); ok || owner != "" {
+		t.Fatalf("FailedOwner after InvalidateSession = (%q, %v), want empty", owner, ok)
+	}
+	if prev, _, hasReleased := matcher.ReleasedHistory(namespace, fps, minLen); !hasReleased || prev != "auth-b" {
+		t.Fatalf("ReleasedHistory after InvalidateSession = (%q, %v), want (auth-b, true)", prev, hasReleased)
+	}
+}
+
+func TestMerklePrefixMatcherFailedOwnerExpiresWithTTL(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+	var nowNano atomic.Int64
+	nowNano.Store(base.UnixNano())
+	clock := func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }
+
+	matcher := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{
+		TTL:     10 * time.Minute,
+		NowFunc: clock,
+	})
+	defer matcher.Clear()
+
+	namespace := "lcp:v1:test-failed-owner-ttl:model:caller"
+	turns := turnsFromTexts("sys", "first-user-turn")
+	res := matcher.BindWithResult(namespace, turns, "auth-a")
+	fps, minLen, _, _ := matcher.PrepareExt(turns)
+	if !matcher.RemoveFingerprintsBefore(namespace, fps, "auth-a", res.AccessNumber) {
+		t.Fatal("expected RemoveFingerprintsBefore to remove prefix group")
+	}
+
+	nowNano.Store(base.Add(5 * time.Minute).UnixNano())
+	if owner, ok := matcher.FailedOwner(namespace, fps, minLen); !ok || owner != "auth-a" {
+		t.Fatalf("FailedOwner before TTL = (%q, %v), want (auth-a, true)", owner, ok)
+	}
+
+	nowNano.Store(base.Add(10 * time.Minute).UnixNano())
+	if owner, ok := matcher.FailedOwner(namespace, fps, minLen); ok || owner != "" {
+		t.Fatalf("FailedOwner at TTL = (%q, %v), want empty", owner, ok)
+	}
+
+	matcher.mu.Lock()
+	matcher.cleanupLocked(clock())
+	remaining := len(matcher.failedOwners.entries)
+	matcher.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("cleanupLocked left %d expired failed-owner entries, want 0", remaining)
+	}
+}
+
+func TestMerklePrefixMatcherInvalidateUnboundSessionClearsFailedOwner(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		evict func(m *MerklePrefixMatcher, namespace string, fps []string, res MerklePrefixBindResult)
+	}{
+		{
+			name: "after InvalidateAuthCount",
+			evict: func(m *MerklePrefixMatcher, _ string, _ []string, _ MerklePrefixBindResult) {
+				if removed := m.InvalidateAuthCount("auth-a"); removed != 1 {
+					t.Fatalf("InvalidateAuthCount removed = %d, want 1", removed)
+				}
+			},
+		},
+		{
+			name: "after RemoveFingerprintsBefore",
+			evict: func(m *MerklePrefixMatcher, namespace string, fps []string, res MerklePrefixBindResult) {
+				if !m.RemoveFingerprintsBefore(namespace, fps, "auth-a", res.AccessNumber) {
+					t.Fatal("expected RemoveFingerprintsBefore to remove prefix group")
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			matcher := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{TTL: 10 * time.Minute})
+			defer matcher.Clear()
+
+			namespace := "lcp:v1:test-unbound-invalidate:model:caller"
+			turns := turnsFromTexts("sys", "first-user-turn")
+			res := matcher.BindWithResult(namespace, turns, "auth-a")
+			fps, minLen, _, _ := matcher.PrepareExt(turns)
+			tc.evict(matcher, namespace, fps, res)
+
+			if owner, ok := matcher.FailedOwner(namespace, fps, minLen); !ok || owner != "auth-a" {
+				t.Fatalf("FailedOwner before InvalidateSession = (%q, %v), want (auth-a, true)", owner, ok)
+			}
+			if removed := matcher.InvalidateSession(res.SessionID); removed != 0 {
+				t.Fatalf("InvalidateSession removed = %d, want 0 for already-unbound session", removed)
+			}
+			if owner, ok := matcher.FailedOwner(namespace, fps, minLen); ok || owner != "" {
+				t.Fatalf("FailedOwner after InvalidateSession = (%q, %v), want empty", owner, ok)
+			}
+		})
+	}
 }

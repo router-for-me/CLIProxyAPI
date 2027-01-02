@@ -341,9 +341,16 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 			updateAggregatedAvailability(auth, now)
 		}
 	}
+	inheritedGroupCooldown := m.inheritAccountGroupCooldownsLocked(auth, now)
+	if inheritedGroupCooldown {
+		cooldownStateChanged = true
+	}
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
+	if m.removedAuthGroups != nil {
+		delete(m.removedAuthGroups, auth.ID)
+	}
 	if m.deferredRefreshLog != nil {
 		delete(m.deferredRefreshLog, auth.ID)
 	}
@@ -353,6 +360,14 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	if m.scheduler != nil {
 		schedulerSnapshot = authClone.Clone()
 	}
+	var projectionSnapshot *Auth
+	if inheritedGroupCooldown {
+		projectionSnapshot = authClone.Clone()
+	}
+	var groupSnapshot *Auth
+	if AccountGroupKey(authClone) != "" {
+		groupSnapshot = authClone.Clone()
+	}
 	m.mu.Unlock()
 	releaseMutation()
 	if !shouldDeferAPIKeyModelAliasRebuild(ctx) {
@@ -360,6 +375,14 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	}
 	if m.scheduler != nil {
 		m.scheduler.upsertAuth(schedulerSnapshot)
+	}
+	if projectionSnapshot != nil {
+		if !m.applyAuthRegistryProjections(projectionSnapshot, now) {
+			m.scheduleAuthRegistryProjectionResync(projectionSnapshot)
+		}
+	}
+	if groupSnapshot != nil {
+		m.propagateAccountGroupActiveQuotas(ctx, groupSnapshot)
 	}
 	m.structuralEpoch.Add(1)
 	m.queueRefreshReschedule(auth.ID)
@@ -492,7 +515,13 @@ func (m *Manager) finishAuthUpdate(ctx context.Context, committed *Auth, persist
 	m.structuralEpoch.Add(1)
 	m.queueRefreshReschedule(committed.ID)
 	m.hook.OnAuthUpdated(ctx, committed.Clone())
+	m.propagateAccountGroupActiveQuotas(ctx, committed)
 	if persistCooldown {
+		if AccountGroupKey(committed) != "" {
+			if !m.applyAuthRegistryProjections(committed, time.Now()) {
+				m.scheduleAuthRegistryProjectionResync(committed)
+			}
+		}
 		m.persistCooldownStates(context.Background())
 	}
 }
@@ -672,41 +701,58 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	cooldownStateChanged := false
 	now := time.Now()
-	preserveAuthRecoveryWatermarks(auth, existing)
-	if !existing.Disabled && existing.Status != StatusDisabled && !auth.Disabled && auth.Status != StatusDisabled {
-		if isFileSnapshot {
-			auth.ModelStates = cloneModelStates(existing.ModelStates)
-			if !credChanged {
-				auth.NextRefreshAfter = existing.NextRefreshAfter
-				auth.RefreshFailures = existing.RefreshFailures
-			}
-		} else if len(auth.ModelStates) == 0 && len(existing.ModelStates) > 0 {
-			auth.ModelStates = cloneModelStates(existing.ModelStates)
+	oldGroup := AccountGroupKey(existing)
+	newGroup := AccountGroupKey(auth)
+	accountGroupChanged := oldGroup != "" && newGroup != "" && oldGroup != newGroup
+	if oldGroup != "" && oldGroup != newGroup {
+		m.retainAuthAccountGroupQuotasLocked(existing, now)
+	}
+	if accountGroupChanged {
+		if discardAccountGroupQuotaStateForIdentityChange(auth, now) || authHasAccountCooldownState(existing) {
+			cooldownStateChanged = true
 		}
-		if isFileSnapshot || (credChanged && mode == updateModeReplace && existing.Quota.Exceeded && existing.Quota.NextRecoverAt.After(now) && !auth.Quota.NextRecoverAt.After(now)) {
-			if (auth.Status == "" || auth.Status == StatusActive) && existing.Status != "" {
-				auth.Status = existing.Status
+	} else {
+		preserveAuthRecoveryWatermarks(auth, existing)
+	}
+	if !existing.Disabled && existing.Status != StatusDisabled && !auth.Disabled && auth.Status != StatusDisabled {
+		if !accountGroupChanged {
+			if isFileSnapshot {
+				auth.ModelStates = cloneModelStates(existing.ModelStates)
+				if !credChanged {
+					auth.NextRefreshAfter = existing.NextRefreshAfter
+					auth.RefreshFailures = existing.RefreshFailures
+				}
+			} else if len(auth.ModelStates) == 0 && len(existing.ModelStates) > 0 {
+				auth.ModelStates = cloneModelStates(existing.ModelStates)
 			}
-			if auth.StatusMessage == "" {
-				auth.StatusMessage = existing.StatusMessage
+			if isFileSnapshot || (credChanged && mode == updateModeReplace && existing.Quota.Exceeded && existing.Quota.NextRecoverAt.After(now) && !auth.Quota.NextRecoverAt.After(now)) {
+				if (auth.Status == "" || auth.Status == StatusActive) && existing.Status != "" {
+					auth.Status = existing.Status
+				}
+				if auth.StatusMessage == "" {
+					auth.StatusMessage = existing.StatusMessage
+				}
+				auth.Unavailable = existing.Unavailable
+				auth.NextRetryAfter = existing.NextRetryAfter
+				if auth.LastError == nil && existing.LastError != nil {
+					auth.LastError = cloneError(existing.LastError)
+				}
+				copyCooldownFields(&auth.Quota, existing.Quota)
+				auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
+				auth.quotaRecordedSeq = existing.quotaRecordedSeq
+				auth.nonQuotaCooldownRecordedSeq = existing.nonQuotaCooldownRecordedSeq
+				auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
+				auth.forceCooldownUntil = existing.forceCooldownUntil
+				auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
+				auth.credQuotaForceUntil = existing.credQuotaForceUntil
+				auth.credentialRetryAfter = existing.credentialRetryAfter
+				auth.authCredentialRebindUntil = existing.authCredentialRebindUntil
+				auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
+				auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
+				auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
+				auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
+				auth.forceCooldownSeeded = existing.forceCooldownSeeded
 			}
-			auth.Unavailable = existing.Unavailable
-			auth.NextRetryAfter = existing.NextRetryAfter
-			if auth.LastError == nil && existing.LastError != nil {
-				auth.LastError = cloneError(existing.LastError)
-			}
-			copyCooldownFields(&auth.Quota, existing.Quota)
-			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
-			auth.forceCooldownUntil = existing.forceCooldownUntil
-			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
-			auth.credQuotaForceUntil = existing.credQuotaForceUntil
-			auth.credentialRetryAfter = existing.credentialRetryAfter
-			auth.authCredentialRebindUntil = existing.authCredentialRebindUntil
-			auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
-			auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
-			auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
-			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
-			auth.forceCooldownSeeded = existing.forceCooldownSeeded
 		}
 		clearedAuthGrantRetry := false
 		if credChanged || mode == updateModeRefresh {
@@ -743,6 +789,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 						auth.Unavailable = false
 						auth.NextRetryAfter = time.Time{}
 						auth.cooldownRecordedSeq = 0
+						auth.quotaRecordedSeq = 0
+						auth.nonQuotaCooldownRecordedSeq = 0
 						auth.forceCooldownUntil = time.Time{}
 						auth.quotaForceCooldownUntil = time.Time{}
 						auth.credentialRetryAfter = time.Time{}
@@ -822,7 +870,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 					}
 				}
 			}
-		} else if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
+		} else if !accountGroupChanged && existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
 			auth.Unavailable = existing.Unavailable
 			if clearedAuthGrantRetry {
 				auth.NextRetryAfter = existing.Quota.NextRecoverAt
@@ -841,6 +889,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			// Preserve cooldown fields without overwriting passive observation snapshots.
 			copyCooldownFields(&auth.Quota, existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
+			auth.quotaRecordedSeq = existing.quotaRecordedSeq
+			auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
@@ -851,15 +901,19 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 				auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
 				auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
 				auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
+				auth.nonQuotaCooldownRecordedSeq = existing.nonQuotaCooldownRecordedSeq
 			}
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
 			if auth.Status == StatusActive {
 				auth.Status = existing.Status
 			}
-		} else if !credChanged && mode == updateModeReplace && existing.forceCooldownUntil.After(now) && !auth.NextRetryAfter.After(now) {
+		} else if !accountGroupChanged && !credChanged && mode == updateModeReplace && existing.forceCooldownUntil.After(now) && !auth.NextRetryAfter.After(now) {
 			auth.Unavailable = existing.Unavailable
 			auth.NextRetryAfter = existing.NextRetryAfter
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
+			auth.quotaRecordedSeq = existing.quotaRecordedSeq
+			auth.nonQuotaCooldownRecordedSeq = existing.nonQuotaCooldownRecordedSeq
+			auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
@@ -938,10 +992,15 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.Quota.Signals = observation.Signals
 		}
 	}
-	preserveAuthRecoveryWatermarks(auth, existing)
+	if !accountGroupChanged {
+		preserveAuthRecoveryWatermarks(auth, existing)
+	}
 	auth.UpdatedAt = now
 	cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged
 	seedInitialForceCooldownDeadlines(auth)
+	if oldGroup != "" && (auth.Disabled || auth.Status == StatusDisabled || m.cooldownDisabledForAuth(auth) || hasNewlyDisabledModelState(existing, auth)) {
+		m.retainAuthAccountGroupQuotasLocked(existing, now)
+	}
 	if auth.Disabled || auth.Status == StatusDisabled {
 		cooldownStateChanged = clearCooldownStateForAuth(auth, now) || cooldownStateChanged
 	} else if m.cooldownDisabledForAuth(auth) {
@@ -995,7 +1054,15 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if adoptedCooldown {
 		cooldownStateChanged = true
 	}
-	mergeAuthSaveDelta(auth, existingBeforeSave, existing, false)
+	oldGroupBeforeSave := AccountGroupKey(existingBeforeSave)
+	newGroupAfterSave := AccountGroupKey(auth)
+	groupChangedAfterSave := oldGroupBeforeSave != "" && newGroupAfterSave != "" && oldGroupBeforeSave != newGroupAfterSave
+	if oldGroupBeforeSave != "" && oldGroupBeforeSave != newGroupAfterSave {
+		m.retainAuthAccountGroupQuotasLocked(existing, now)
+	}
+	if !groupChangedAfterSave {
+		mergeAuthSaveDelta(auth, existingBeforeSave, existing, false)
+	}
 	if adopted {
 		if base != nil && (mode == updateModeRefresh || mode == updateModePrepare) {
 			baseSuperseded = true
@@ -1005,6 +1072,11 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		}
 		prior := mergeAdoptedGrantPrior(existing, auth)
 		if m.reconcileAdoptedAuthGrantStateLocked(prior, auth, time.Now()) {
+			cooldownStateChanged = true
+		}
+	}
+	if groupChangedAfterSave && adopted {
+		if discardAccountGroupQuotaStateForIdentityChange(auth, now) || authHasAccountCooldownState(existingBeforeSave) {
 			cooldownStateChanged = true
 		}
 	}
@@ -1061,12 +1133,51 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			cooldownStateChanged = true
 		}
 	}
+	modelReenabled := hasReenabledModelState(existingBeforeSave, auth) || hasReenabledModelState(existing, auth)
+	if !auth.Disabled && auth.Status != StatusDisabled && modelReenabled {
+		if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+			if hasUnwrappedActiveCredentialModelState(auth, now) {
+				propagateCredentialQuotaToModelStatesLocked(auth, nil, auth.Quota.NextRecoverAt, auth.Quota.BackoffLevel, auth.Quota.cooldownSignals, true, auth.Quota.NextRecoverAt, now)
+				wrapSeq := authQuotaWatermarkSeq(auth)
+				for _, state := range auth.ModelStates {
+					if state == nil || state.Status == StatusDisabled {
+						continue
+					}
+					if wrapSeq > state.cooldownRecordedSeq {
+						state.cooldownRecordedSeq = wrapSeq
+					}
+					if wrapSeq > state.credentialQuotaWrapSeq {
+						state.credentialQuotaWrapSeq = wrapSeq
+					}
+				}
+				updateAggregatedAvailability(auth, now)
+				cooldownStateChanged = true
+			}
+		} else if releaseStaleCredentialWrapsOnReenabledModels(existingBeforeSave, existing, auth, now) {
+			updateAggregatedAvailability(auth, now)
+			cooldownStateChanged = true
+		}
+	}
+	if !auth.Disabled && auth.Status != StatusDisabled && AccountGroupKey(auth) != "" &&
+		(AccountGroupKey(auth) != AccountGroupKey(existingBeforeSave) ||
+			existingBeforeSave.Disabled ||
+			existingBeforeSave.Status == StatusDisabled ||
+			hasUnauthorizedAuthFailure(existingBeforeSave) ||
+			modelReenabled ||
+			(m.cooldownDisabledForAuth(existingBeforeSave) && !m.cooldownDisabledForAuth(auth))) {
+		if m.inheritAccountGroupCooldownsLocked(auth, now) {
+			cooldownStateChanged = true
+		}
+	}
 	if existing.Generation >= auth.Generation {
 		auth.Generation = existing.Generation + 1
 	}
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
+	if m.removedAuthGroups != nil {
+		delete(m.removedAuthGroups, auth.ID)
+	}
 	if m.deferredRefreshLog != nil && (existingBeforeSave == nil || existingBeforeSave.RegistrationEpoch != authClone.RegistrationEpoch || existingBeforeSave.CredentialVersion != authClone.CredentialVersion) {
 		delete(m.deferredRefreshLog, auth.ID)
 	}
@@ -1282,6 +1393,15 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 	}
 	provider := strings.TrimSpace(existing.Provider)
 	removedEpoch := existing.RegistrationEpoch
+	if group := accountGroupKey(existing); group != "" {
+		if m.removedAuthGroups == nil {
+			m.removedAuthGroups = make(map[string]string)
+		}
+		m.removedAuthGroups[id] = group
+		m.captureRemovedAuthAccountGroupQuotasLocked(existing, time.Now())
+	} else if m.removedAuthGroups != nil {
+		delete(m.removedAuthGroups, id)
+	}
 	delete(m.auths, id)
 	m.notifyAuthChangeLocked(id)
 	if m.modelPoolOffsets != nil {
@@ -1472,7 +1592,16 @@ func (m *Manager) Load(ctx context.Context) error {
 			auth.CredentialVersion = 1
 		}
 		m.auths[auth.ID] = auth.Clone()
+		if m.removedAuthGroups != nil {
+			delete(m.removedAuthGroups, auth.ID)
+		}
 	}
+	for prevID, prevAuth := range previousAuths {
+		if _, exists := m.auths[prevID]; !exists {
+			m.captureRemovedAuthAccountGroupQuotasLocked(prevAuth, now)
+		}
+	}
+	_ = m.reconcileAccountGroupCooldownsLocked(now)
 
 	type removalTombstone struct {
 		id    string
@@ -1481,6 +1610,14 @@ func (m *Manager) Load(ctx context.Context) error {
 	var removedTombstones []removalTombstone
 	for prevID, prevAuth := range previousAuths {
 		if _, exists := m.auths[prevID]; !exists {
+			if group := accountGroupKey(prevAuth); group != "" {
+				if m.removedAuthGroups == nil {
+					m.removedAuthGroups = make(map[string]string)
+				}
+				m.removedAuthGroups[prevID] = group
+			} else if m.removedAuthGroups != nil {
+				delete(m.removedAuthGroups, prevID)
+			}
 			m.authEpochs[prevID]++
 			removedTombstones = append(removedTombstones, removalTombstone{
 				id:    prevID,

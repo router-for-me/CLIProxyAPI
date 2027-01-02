@@ -142,12 +142,10 @@ type Result struct {
 	StartedAt time.Time
 	// ObservedAt is the original feedback time if supplied by a remote executor.
 	ObservedAt time.Time
-	// ExecutionSeq is the manager-local monotonic sequence assigned when the
-	// execution was dispatched upstream. It orders in-flight executions so a
-	// success dispatched before a cooldown was recorded cannot clear that
-	// cooldown. Zero means unknown (direct MarkResult callers) and is exempt
-	// from the ordering guard.
+	// ExecutionSeq is the manager-local monotonic sequence assigned when the execution was dispatched upstream. It orders in-flight executions so a success dispatched before a cooldown was recorded cannot clear that cooldown. Zero means unknown (direct MarkResult callers) and is exempt from the ordering guard.
 	ExecutionSeq uint64
+	// ObservedSeq is the optional caller-local monotonic sequence captured when feedback is recorded. Standalone helpers (ApplyCredentialResult, ApplyCredentialFeedback, and ApplyCredentialResultToAccountGroup) record cooldown and quota watermarks at max(ObservedSeq, ExecutionSeq), falling back to ExecutionSeq when ObservedSeq is zero.
+	ObservedSeq uint64
 }
 
 // Selector chooses an auth candidate for execution.
@@ -278,8 +276,12 @@ type Manager struct {
 	antigravitySuppressionOwner atomic.Uint64
 	auths                       map[string]*Auth
 	authEpochs                  map[string]uint64
-	authChangeWatchers          map[string]map[chan struct{}]struct{}
-	scheduler                   *authScheduler
+	// removedAuthGroups retains the last known account-group key of removed auths so session failover after removal can still prefer a surviving sibling of the same account.
+	removedAuthGroups map[string]string
+	// accountGroupQuotas retains accepted account-group quota cooldowns and verified-recovery fences across individual login removal so an accepted 429 still propagates to surviving or newly registered siblings while verified recoveries still fence stale snapshots.
+	accountGroupQuotas map[string]*accountGroupQuotaState
+	authChangeWatchers map[string]map[chan struct{}]struct{}
+	scheduler          *authScheduler
 	// startedAt anchors the process-level restart restore boundary across selector rebuilds.
 	startedAt time.Time
 	// selectorGeneration increments whenever SetSelector replaces m.selector so stale
