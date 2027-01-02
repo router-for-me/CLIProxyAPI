@@ -33,6 +33,7 @@ type rebalanceAdmissionHome struct {
 	stop           chan struct{}
 	subscribed     chan []string
 	takeoverReply  <-chan string
+	enableReply    func() string
 	configUpdates  chan string
 	pluginTasks    atomic.Bool
 	blockNextProbe atomic.Bool
@@ -98,6 +99,7 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 	s.mu.Lock()
 	failoverNodes, dispatchReply := s.failoverNodes, s.dispatchReply
 	leaves, rejectRelease := s.leaves, s.rejectRelease
+	enableReply := s.enableReply
 	s.mu.Unlock()
 	defer func() {
 		_ = conn.Close()
@@ -132,6 +134,10 @@ func (s *rebalanceAdmissionHome) serve(conn net.Conn) {
 			}
 			reply = fmt.Sprintf("$%d\r\n%s\r\n", len(payload), payload)
 		case "CLUSTER":
+			if len(args) == 3 && args[2] == "ENABLE" && enableReply != nil {
+				reply = enableReply()
+				break
+			}
 			if args[1] == "LEAVE" && leaves != nil {
 				leaves <- args
 				_, _ = io.WriteString(conn, "+OK\r\n")
@@ -304,8 +310,69 @@ func awaitRebalanceEvent[T any](t *testing.T, events <-chan T) T {
 	}
 }
 
-func TestServiceFailoverSettlesIssuedDispatch(t *testing.T) {
+func rebalanceAssignedReply() string {
 	const assigned = `{"concurrency":{"accounted":true,"credential_id":"cred-1","model":"test-model"},"auth_index":"cred-1","auth":{"id":"cred-1","provider":"test-provider"}}`
+	return fmt.Sprintf("$%d\r\n%s\r\n", len(assigned), assigned)
+}
+
+func TestServiceDispatchDuringRebalanceRegistrationRetry(t *testing.T) {
+	source := newRebalanceAdmissionHome(t, false)
+	blocked := make(chan struct{})
+	var attempts atomic.Int32
+	source.mu.Lock()
+	source.dispatchReply = rebalanceAssignedReply()
+	source.enableReply = func() string {
+		switch attempts.Add(1) {
+		case 1:
+			return "-ERR rebalance_enable_busy\r\n"
+		case 2:
+			close(blocked)
+		}
+		// The subscriber must drain on shutdown without waiting for this RPC.
+		<-source.stop
+		return ""
+	}
+	source.mu.Unlock()
+	close(source.reply)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	forwarder := &rebalanceAdmissionForwarder{bound: make(chan *home.Client, 4), detached: make(chan *home.Client, 4)}
+	service := newRegistryTestService(t, source.listener)
+	service.cfg.Home.DisableClusterDiscovery = false
+	service.homeLogForwarder = forwarder
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(service.cfg)
+	t.Cleanup(manager.StopAutoRefresh)
+	service.coreManager = manager
+	service.runCancel = cancel
+	service.startHomeSubscriber(ctx)
+	t.Cleanup(func() {
+		cancel()
+		awaitRebalanceEvent(t, service.homeSupervisor.done)
+		home.ClearCurrent()
+	})
+	awaitRebalanceEvent(t, source.subscribed)
+	client := awaitRebalanceEvent(t, forwarder.bound)
+	awaitRebalanceEvent(t, blocked)
+	if !client.DispatchReady() || !manager.WaitForHomeDispatch(ctx) {
+		t.Fatal("registration retry blocked the published dispatch bundle")
+	}
+	manager.RegisterExecutor(rebindModelsTestExecutor{
+		provider: "test-provider",
+		execute: func(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			return cliproxyexecutor.Response{Payload: []byte("{}")}, nil
+		},
+	})
+	if _, errExecute := manager.Execute(ctx, []string{"test-provider"}, cliproxyexecutor.Request{Model: "test-model"}, cliproxyexecutor.Options{}); errExecute != nil {
+		t.Fatal(errExecute)
+	}
+	awaitRebalanceEvent(t, source.releases)
+	if source.rpops.Load() != 1 || attempts.Load() != 2 || len(source.subscribed) != 0 || len(forwarder.detached) != 0 {
+		t.Fatal("registration retry repeated a dispatch or replaced the subscriber")
+	}
+}
+
+func TestServiceFailoverSettlesIssuedDispatch(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		reply      string
@@ -315,8 +382,8 @@ func TestServiceFailoverSettlesIssuedDispatch(t *testing.T) {
 		wantCode   string
 		ambiguous  bool
 	}{
-		{name: "assigned", reply: fmt.Sprintf("$%d\r\n%s\r\n", len(assigned), assigned)},
-		{name: "brief disconnect", recover: true, reply: fmt.Sprintf("$%d\r\n%s\r\n", len(assigned), assigned)},
+		{name: "assigned", reply: rebalanceAssignedReply()},
+		{name: "brief disconnect", recover: true, reply: rebalanceAssignedReply()},
 		{name: "empty", reply: "$-1\r\n", wantCode: "auth_not_found"},
 		{name: "disconnect", wantCode: "home_unavailable", ambiguous: true},
 		{name: "blocked RPOP", blockRPop: true, wantCode: "home_unavailable", ambiguous: true},

@@ -39,14 +39,15 @@ func (b *homeSubscriberRetryBackoff) afterLifetime(client *home.Client, err erro
 		initial = 0
 	case !mustDrain && client.FastFailover():
 		initial = homeSubscriberFailoverInitial
-	case endedAt.Before(b.startupUntil) && home.IsMembershipConflictError(err):
-		// A restart can read configuration while its old membership is still
-		// quiescing. Poll briefly without claiming or taking over that lifetime.
-		maximum = 2 * time.Second
 	case endedAt.Before(b.cleanupUntil) && home.IsMembershipConflictError(err):
 		// After a drain, poll for safe release at Home's cleanup cadence.
 		// A persistent duplicate certificate still gets the ordinary backoff.
 		maximum = min(maximum, max(initial, client.LimiterConfig().CleanupInterval))
+	}
+	// A target change only shortens the initial delay. Bound the accumulated
+	// delay across mixed transient failures until first publication or expiry.
+	if endedAt.Before(b.startupUntil) && home.IsTransientSubscriptionError(err) {
+		maximum = min(maximum, 2*time.Second)
 	}
 	return b.next(healthyFor, initial, maximum, random)
 }

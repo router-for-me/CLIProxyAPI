@@ -2613,7 +2613,11 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 			failReceive(errLatency)
 		}
 	})
-	if errFinish := c.finishClusterRebalance(receiveCtx, &workers); errFinish != nil || receiveCtx.Err() != nil {
+	errFinish := c.finishClusterRebalance(receiveCtx, &workers)
+	if errFinish != nil && c.retryRebalanceRegistration(receiveCtx, &workers, errFinish, failReceive) {
+		errFinish = nil
+	}
+	if errFinish != nil || receiveCtx.Err() != nil {
 		if ctx.Err() == nil {
 			// A probe alone does not make this endpoint a working fallback.
 			// Keep the retry target pinned across the next discovery snapshot.
@@ -2657,7 +2661,13 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 					cancelReceive(ErrRebalanceRequested)
 					return c.endConfigSubscriberLifetimeWithSubscription(errApply, pubsub, "planned rebalance")
 				}
-				if strings.EqualFold(strings.TrimSpace(msg.Channel), redisChannelCluster) || strings.EqualFold(strings.TrimSpace(msg.Channel), redisChannelRebalance) {
+				if strings.EqualFold(strings.TrimSpace(msg.Channel), redisChannelCluster) {
+					if c.retryRebalanceRegistration(receiveCtx, &workers, errApply, failReceive) {
+						continue
+					}
+					return endReceiveFailure(errApply)
+				}
+				if strings.EqualFold(strings.TrimSpace(msg.Channel), redisChannelRebalance) {
 					return endReceiveFailure(errApply)
 				}
 				log.Warn("failed to apply config update from home control center, ignoring")

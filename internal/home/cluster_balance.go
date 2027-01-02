@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -20,6 +21,15 @@ const redisChannelRebalance = "rebalance"
 
 // ErrRebalanceRequested asks the supervisor to reconnect without draining safe active executions.
 var ErrRebalanceRequested = errors.New("home cluster rebalance requested")
+
+var errRebalanceEnableBusy = errors.New("register Home rebalance: lock busy")
+
+// Older Homes returned the PostgreSQL error directly after locking the
+// membership. Accept only their exact RESP reply, never arbitrary error text.
+func isRebalanceLockReply(reply redis.Error) bool {
+	return reply.Error() == "ERR rebalance_enable_busy" ||
+		reply.Error() == "ERR ERROR: canceling statement due to lock timeout (SQLSTATE 55P03)"
+}
 
 type rebalanceInstruction struct {
 	ID     string      `json:"id"`
@@ -160,6 +170,10 @@ func (c *Client) syncClusterBalance(ctx context.Context) error {
 	if !registered {
 		raw, errEnable := c.rebalanceCommand(ctx, "", "CLUSTER", "BALANCE", "ENABLE")
 		if errEnable != nil {
+			var reply redis.Error
+			if errors.As(errEnable, &reply) && isRebalanceLockReply(reply) {
+				return fmt.Errorf("%w: %w", errRebalanceEnableBusy, errEnable)
+			}
 			message := strings.ToLower(errEnable.Error())
 			if isHomeCommandUnsupported(errEnable) || strings.Contains(message, "unsupported subcommand") || strings.Contains(message, "rebalance unsupported") {
 				// Legacy Home has no capability code; only an explicit unsupported reply disables balancing.
@@ -340,6 +354,51 @@ func (c *Client) finishClusterRebalance(ctx context.Context, workers *sync.WaitG
 		return nil
 	}
 	return c.syncClusterBalance(ctx)
+}
+
+// Only an explicit lock refusal of an ordinary ENABLE is safe to defer. A
+// missing reply, a pending RESULT or a rejected identity still ends the lifetime.
+func (c *Client) retryRebalanceRegistration(ctx context.Context, workers *sync.WaitGroup, err error, fail func(error)) bool {
+	if ctx.Err() != nil || !errors.Is(err, errRebalanceEnableBusy) {
+		return false
+	}
+	c.mu.Lock()
+	if !c.canExecuteRebalanceLocked() || !c.releaseReady || c.membershipRevision <= 0 || c.releaseFenced.Load() ||
+		c.balance.unsupported || c.balance.registered ||
+		c.balance.result != "" || c.balance.request.ID != "" || c.balance.reporting != nil {
+		c.mu.Unlock()
+		return false
+	}
+	// Share the reporting guard with cluster pushes and CLAIM. This worker
+	// belongs to the acknowledged subscription and is joined before replacement.
+	reporting := make(chan struct{})
+	c.balance.reporting = reporting
+	c.mu.Unlock()
+	workers.Go(func() {
+		defer func() {
+			c.mu.Lock()
+			c.balance.reporting = nil
+			c.mu.Unlock()
+			close(reporting)
+		}()
+		for delay := time.Second; ctx.Err() == nil; delay = min(2*delay, 30*time.Second) {
+			wait := delay/2 + rand.N(delay/2)
+			log.Warnf("Home rebalance registration waiting for lock: retry_in=%s", wait)
+			sleepWithContext(ctx, wait)
+			if ctx.Err() != nil {
+				return
+			}
+			errRetry := c.syncClusterBalance(ctx)
+			if errRetry == nil || ctx.Err() != nil {
+				return
+			}
+			if !errors.Is(errRetry, errRebalanceEnableBusy) {
+				fail(errRetry)
+				return
+			}
+		}
+	})
+	return true
 }
 
 func (c *Client) reportCompletedRebalance(ctx context.Context) {

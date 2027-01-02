@@ -3,6 +3,8 @@ package cliproxy
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -10,6 +12,63 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 )
+
+type subscriptionRedisError string
+
+func (e subscriptionRedisError) Error() string { return string(e) }
+func (subscriptionRedisError) RedisError()     {}
+
+func TestHomeStartupMixedTransientBackoff(t *testing.T) {
+	start := time.Unix(1000, 0)
+	client := home.New(config.HomeConfig{Host: "first"})
+	defer client.Close()
+	other := home.New(config.HomeConfig{Host: "other"})
+	defer other.Close()
+	conflict := errors.New("ERR CPA certificate is already owned by an active membership")
+	lock := subscriptionRedisError("ERR ERROR: canceling statement due to lock timeout (SQLSTATE 55P03)")
+	failures := []struct {
+		client  *home.Client
+		seconds int
+		err     error
+	}{
+		{client, 2, conflict},
+		{client, 3, io.EOF},
+		{other, 6, conflict},
+		{other, 12, fmt.Errorf("register: %w", lock)},
+		{other, 15, io.ErrUnexpectedEOF},
+		{client, 23, errors.New("ERR membership_takeover_unavailable")},
+	}
+	for _, published := range []bool{false, true} {
+		b := homeSubscriberRetryBackoff{startupUntil: start.Add(30 * time.Second)}
+		for i, failure := range failures {
+			end := start.Add(time.Duration(failure.seconds) * time.Second)
+			got := b.afterLifetime(failure.client, failure.err, home.IsMembershipTakeoverUnavailableError(failure.err), nil, end, 0.5)
+			want := min(time.Duration(i+1)*time.Second, 2*time.Second)
+			if b.delay != want || got != want*3/4 {
+				t.Fatalf("attempt %d: ceiling=%s wait=%s", i+1, b.delay, got)
+			}
+		}
+		var publishedAt *time.Time
+		end := b.startupUntil
+		if published {
+			publishedAt, end = &start, start.Add(24*time.Second)
+		}
+		for _, maximum := range []time.Duration{4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second} {
+			if wait := b.afterLifetime(client, io.EOF, false, publishedAt, end, 0); wait != maximum/2 {
+				t.Fatalf("startup limit persisted after publication or expiry: %v", wait)
+			}
+			publishedAt = nil
+		}
+	}
+	for _, err := range []error{errors.New(lock.Error()), subscriptionRedisError("ERR controlled connection required"),
+		subscriptionRedisError("ERR ERROR: canceling statement due to statement timeout (SQLSTATE 57014)"),
+		errors.New("invalid certificate"), context.Canceled, home.ErrDispatchFenced} {
+		b := homeSubscriberRetryBackoff{delay: 4 * time.Second, startupUntil: start.Add(30 * time.Second)}
+		if got := b.afterLifetime(client, err, false, nil, start, 0); got != 4*time.Second {
+			t.Fatalf("startup policy changed for %v: %s", err, got)
+		}
+	}
+}
 
 func TestHomeSubscriberRetryBackoffGrowthAndJitter(t *testing.T) {
 	for _, random := range []float64{0, 0.5, 0.999999} {

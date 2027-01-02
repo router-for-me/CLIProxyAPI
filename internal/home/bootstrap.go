@@ -35,6 +35,19 @@ func (c *Client) BootstrapPluginSync(ctx context.Context, request pluginstore.Pl
 	})
 }
 
+// IsTransientSubscriptionError only selects the startup backoff. It never
+// authorizes repeating a command or claiming an existing membership.
+func IsTransientSubscriptionError(err error) bool {
+	if IsMembershipConflictError(err) || IsMembershipTakeoverUnavailableError(err) {
+		return true
+	}
+	var reply redis.Error
+	if errors.As(err, &reply) {
+		return isRebalanceLockReply(reply)
+	}
+	return transientBootstrapError(err)
+}
+
 // Do not retry every discovery error. It can wrap local TLS configuration
 // errors, and Home can give a definitive rejection of our identity.
 func transientBootstrapError(err error) bool {
