@@ -64,6 +64,10 @@ type PluginSchedulerDecision struct {
 // Pick runs a plugin without reserving a credential or changing caller metadata.
 // The host retains its own concurrency checks, builtin scheduler and persistence.
 func (p PluginSchedulerPlan) Pick(ctx context.Context, request PluginSchedulerRequest) (PluginSchedulerDecision, error) {
+	return p.pick(ctx, request, nil)
+}
+
+func (p PluginSchedulerPlan) pick(ctx context.Context, request PluginSchedulerRequest, presentCandidates func(*pluginapi.SchedulerPickRequest, []*Auth)) (PluginSchedulerDecision, error) {
 	var decision PluginSchedulerDecision
 	if len(request.Candidates) == 0 || !isPluginSchedulerActive(p.scheduler) {
 		return decision, nil
@@ -93,6 +97,9 @@ func (p PluginSchedulerPlan) Pick(ctx context.Context, request PluginSchedulerRe
 	}
 	if len(req.Candidates) == 0 {
 		return decision, nil
+	}
+	if presentCandidates != nil {
+		presentCandidates(&req, candidates)
 	}
 	selectionID := uuid.NewString()
 	if req.Options.Metadata == nil {

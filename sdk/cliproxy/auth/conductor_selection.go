@@ -379,6 +379,8 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 		}
 
 		isCopilot := isCopilotAuth(auth)
+		preserveProbe := m.singleCodexTransientProbeEnabled() && m.hasSingleEnabledCodexLocked() &&
+			!m.cooldownDisabledForAuth(auth)
 		for retry := 0; retry < 10; retry++ {
 			supportedModels, regEpoch = globalReg.GetModelsAndEpochForClient(authID)
 			// Before the first Copilot publication there is no catalog to reconcile against.
@@ -417,7 +419,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 				if modelStateIsClean(state) {
 					continue
 				}
-				if isModelStateActiveCooldown(state, now) {
+				if isModelStateActiveCooldown(state, now) || (preserveProbe && state.transientProbeDelay > 0) {
 					continue
 				}
 				clonedState := state.Clone()
@@ -1591,8 +1593,10 @@ func filterAuthsExcluding(auths []*Auth, excluded map[string]struct{}) []*Auth {
 
 func (m *Manager) pickViaPluginScheduler(ctx context.Context, plan PluginSchedulerPlan, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth) (*Auth, bool, map[string]struct{}, error) {
 	clearSchedulerSelectionID(opts.Metadata)
-	decision, errPick := plan.Pick(ctx, PluginSchedulerRequest{
+	decision, errPick := plan.pick(ctx, PluginSchedulerRequest{
 		Provider: provider, Providers: providers, Model: model, Options: opts, Candidates: candidates,
+	}, func(req *pluginapi.SchedulerPickRequest, scoped []*Auth) {
+		m.presentTransientProbeCandidate(req, scoped, model)
 	})
 	if errPick != nil {
 		return nil, true, nil, errPick
