@@ -8,6 +8,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/transcription"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -55,6 +56,11 @@ func UnwrapPluginRefreshCompatExecutor(executor coreauth.ProviderExecutor) (core
 		return nil, false
 	}
 	return wrapper.inner, true
+}
+
+func (e *pluginRefreshCompatExecutor) SupportsAudioTranscriptions() bool {
+	native, ok := e.inner.(transcription.Native)
+	return ok && native.SupportsAudioTranscriptions()
 }
 
 func (e *pluginRefreshCompatExecutor) UsesConfig(cfg *config.Config) bool {

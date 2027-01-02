@@ -63,6 +63,9 @@ const (
 	SelectedAuthIndexCallbackMetadataKey = "selected_auth_index_callback"
 	// FinalizedResponseFormatCallbackMetadataKey carries an optional callback invoked with the effective response_format after payload rules.
 	FinalizedResponseFormatCallbackMetadataKey = "finalized_response_format_callback"
+	// PayloadFromProtocolMetadataKey preserves the original entry protocol (e.g. "openai-transcription")
+	// when an adapter rewrites Options.SourceFormat for downstream translation.
+	PayloadFromProtocolMetadataKey = "payload_from_protocol"
 	// ExecutionSessionMetadataKey identifies a long-lived downstream execution session.
 	ExecutionSessionMetadataKey = "execution_session_id"
 	// DerivedSessionIDMetadataKey stores a stable session identity inferred from request context.

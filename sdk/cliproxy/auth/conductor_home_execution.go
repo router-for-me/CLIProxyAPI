@@ -388,6 +388,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			continue
 		}
 		var refusedErr error
+		var incompatErr error
 		restoreModel := restoreExecutionModel && selection.ExecutorPlugin == ""
 		for _, upstreamModel := range models {
 			execCtx = m.newUpstreamAttemptContext(execCtx)
@@ -419,6 +420,11 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, selection.Executor, preparedAuth, selection.Provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
 			var routeErr *requestRouteError
 			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
+				var incompatRouteErr *incompatibleRouteError
+				if errors.As(errIntercept, &incompatRouteErr) {
+					incompatErr = keepPreferredCandidateError(incompatErr, incompatRouteErr)
+					continue
+				}
 				if isCredentialTerminatedError(errIntercept) {
 					refusedErr = errIntercept
 					break
@@ -536,6 +542,10 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(selection.Provider, result.RetryAfter) {
 				recordRequestRetryRefusedAuth(ctx, auth.ID)
 			}
+			if isIncompatibleRouteError(errExecute) {
+				incompatErr = keepPreferredCandidateError(incompatErr, errExecute)
+				continue
+			}
 			action, okAction := matchRequestScopedErrorAction(preparedAuth, errExecute, m.requestScopedErrorConfig(execCtx))
 			applyRequestScopedActionToResult(errExecute, action, okAction, &result)
 			if errCtx := execCtx.Err(); errCtx != nil {
@@ -590,6 +600,19 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(selection.Provider, result.RetryAfter) {
 				break
 			}
+		}
+		if incompatErr != nil {
+			recordRequestRefusedAuth(ctx, auth.ID)
+			delete(attempted, strings.TrimSpace(auth.ID))
+			if preparedAuth != nil {
+				delete(attempted, strings.TrimSpace(preparedAuth.ID))
+			}
+			lastErr = keepPreferredCandidateError(lastErr, incompatErr)
+			releaseAttempt()
+			if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "incompatible_route"); errEnd != nil {
+				return cliproxyexecutor.Response{}, errEnd
+			}
+			continue
 		}
 		if refusedErr != nil {
 			recordRequestRefusedAuth(ctx, auth.ID)

@@ -626,7 +626,7 @@ func MatchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Co
 }
 
 func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Config) (string, bool) {
-	if err == nil || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
+	if err == nil || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) || isIncompatibleRouteError(err) {
 		return "", false
 	}
 	if _, rejected := errors.AsType[antigravityTargetRejectedError](err); rejected {

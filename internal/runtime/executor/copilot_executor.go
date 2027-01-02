@@ -111,7 +111,7 @@ func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth
 	err := e.auto.Plan(ctx, auth.ID, credential, sessionID, catalog, req, opts, countOnly, preview.auto, prepare != nil, homeMode, e.now, func(input copilot.AutoRequest, lookup *copilot.PlanLookup) (copilot.AutoSelection, error) {
 		client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 		finalize := func(doc *ojson.Doc) {
-			helps.ApplyPayloadConfigWithRequestDoc(e.cfg, thinking.ParseSuffix(req.Model).ModelName, copilot.Provider, opts.SourceFormat.String(), "", doc, nil, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
+			helps.ApplyPayloadConfigWithRequestDoc(e.cfg, thinking.ParseSuffix(req.Model).ModelName, copilot.Provider, helps.PayloadFromProtocol(opts), "", doc, nil, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
 		}
 		var selection copilot.AutoSelection
 		var errSelect error
@@ -322,7 +322,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		if len(original) == 0 {
 			original = req.Payload
 		}
-		helps.ApplyPayloadConfigWithRequestForExecutorDoc(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, copilot.ModelPrefix+baseModel)
+		helps.ApplyPayloadConfigWithRequestForExecutorDoc(e.cfg, e.Identifier(), baseModel, to.String(), helps.PayloadFromProtocol(opts), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, copilot.ModelPrefix+baseModel)
 		if mode := doc.Get("stream"); mode.Exists() && mode.Type != ojson.False {
 			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Decisions does not support streaming"}
 		}

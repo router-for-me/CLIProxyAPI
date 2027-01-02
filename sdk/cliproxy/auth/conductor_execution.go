@@ -30,6 +30,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/transcription"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -484,6 +485,13 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	var transcriptionIncompatErr error
+	if !m.HomeEnabled() && opts.SourceFormat == transcription.Format {
+		normalized, transcriptionIncompatErr = m.filterTranscriptionProviders(normalized, req, opts)
+		if len(normalized) == 0 && transcriptionIncompatErr != nil {
+			return cliproxyexecutor.Response{}, transcriptionIncompatErr
+		}
+	}
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = m.withRequestCredentialTrackingForProviders(ctx, normalized, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
@@ -664,6 +672,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			continuitySession.terminalErr = lastErr
 			lastErr = markContinuityTerminatedError(lastErr)
 		}
+		if isAuthNotFoundError(lastErr) && len(attemptedAuths) == 0 && transcriptionIncompatErr != nil {
+			return cliproxyexecutor.Response{}, transcriptionIncompatErr
+		}
 		return cliproxyexecutor.Response{}, lastErr
 	}
 	errFinal := error(&Error{Code: "auth_not_found", Message: "no auth available"})
@@ -686,6 +697,13 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
+	}
+	var transcriptionIncompatErr error
+	if !m.HomeEnabled() && opts.SourceFormat == transcription.Format {
+		normalized, transcriptionIncompatErr = m.filterTranscriptionProviders(normalized, req, opts)
+		if len(normalized) == 0 && transcriptionIncompatErr != nil {
+			return cliproxyexecutor.Response{}, transcriptionIncompatErr
+		}
 	}
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = m.withRequestCredentialTrackingForProviders(ctx, normalized, req, opts)
@@ -760,6 +778,9 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
 		lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
+		if isAuthNotFoundError(lastErr) && len(attemptedAuths) == 0 && transcriptionIncompatErr != nil {
+			return cliproxyexecutor.Response{}, transcriptionIncompatErr
+		}
 		return cliproxyexecutor.Response{}, lastErr
 	}
 	return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
@@ -1576,8 +1597,120 @@ func antigravityScrubbingExecutorForRequest(executor ProviderExecutor, opts clip
 	return executor
 }
 
+// incompatibleRouteError marks a candidate route that cannot serve the request
+// (for example, an audio transcription format unsupported by a specific
+// provider) so execution can skip that candidate and try other eligible routes.
+type incompatibleRouteError struct {
+	err error
+}
+
+func (e *incompatibleRouteError) Error() string {
+	if e == nil || e.err == nil {
+		return "incompatible route"
+	}
+	return e.err.Error()
+}
+
+func (e *incompatibleRouteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func (e *incompatibleRouteError) StatusCode() int {
+	return http.StatusBadRequest
+}
+
+// NewIncompatibleRouteError marks a candidate-scoped capability mismatch
+// (such as a credential lacking native audio transcription support for a
+// native-only response_format). Execution skips the current credential without
+// penalizing its availability and falls back to other eligible candidates,
+// surfacing HTTP 400 only when no usable route remains.
+func NewIncompatibleRouteError(message string) error {
+	return &incompatibleRouteError{err: NewRequestScopedError(message, http.StatusBadRequest)}
+}
+
+func isIncompatibleRouteError(err error) bool {
+	var target *incompatibleRouteError
+	return errors.As(err, &target) && target != nil
+}
+
+func validateTranscriptionExecutorRoute(provider string, executor ProviderExecutor, req cliproxyexecutor.Request, chatOpts cliproxyexecutor.Options, payload []byte, audioFormat string) error {
+	if native, ok := unwrapProviderExecutor(executor).(transcription.Native); ok && native.SupportsAudioTranscriptions() {
+		return nil
+	}
+	if errPayload := transcription.ValidateChatPayload(payload); errPayload != nil {
+		return errPayload
+	}
+	if validator, ok := unwrapProviderExecutor(executor).(transcription.ChatRouteValidator); ok && validator != nil {
+		return validator.ValidateTranscriptionChatRoute(req, chatOpts)
+	}
+	toFormat := requestToFormat(provider, executor, req, chatOpts)
+	return transcription.ValidateChatRoute(provider, toFormat, audioFormat)
+}
+
+// filterTranscriptionProviders excludes candidate providers whose registered
+// executor cannot handle the transcription request (either natively or via a
+// compatible chat route for the uploaded audio format). It returns the first
+// incompatibility error as a request-scoped 400 error so callers can surface it
+// when no usable route remains.
+func (m *Manager) filterTranscriptionProviders(providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([]string, error) {
+	if opts.SourceFormat != transcription.Format || len(providers) == 0 {
+		return providers, nil
+	}
+	payload := req.Payload
+	if len(payload) == 0 {
+		payload = opts.OriginalRequest
+	}
+	audioFormat := transcription.PayloadAudioFormat(payload)
+	chatOpts := opts
+	chatOpts.SourceFormat, chatOpts.ResponseFormat = transcription.ChatFormats(opts.SourceFormat, opts.ResponseFormat)
+	chatMeta := cloneRequestMetadata(opts.Metadata)
+	if chatMeta == nil {
+		chatMeta = make(map[string]any, 1)
+	}
+	if _, exists := chatMeta[cliproxyexecutor.PayloadFromProtocolMetadataKey]; !exists {
+		chatMeta[cliproxyexecutor.PayloadFromProtocolMetadataKey] = transcription.Format
+	}
+	chatOpts.Metadata = chatMeta
+
+	compatible := make([]string, 0, len(providers))
+	var firstIncompatErr error
+	for _, provider := range providers {
+		executor, ok := m.Executor(provider)
+		if !ok {
+			compatible = append(compatible, provider)
+			continue
+		}
+		if errCompat := validateTranscriptionExecutorRoute(provider, executor, req, chatOpts, payload, audioFormat); errCompat != nil {
+			if firstIncompatErr == nil {
+				firstIncompatErr = NewRequestScopedError(errCompat.Error(), http.StatusBadRequest)
+			}
+			continue
+		}
+		compatible = append(compatible, provider)
+	}
+	return compatible, firstIncompatErr
+}
+
 // prepareRequestAfterAuth plans the upstream route before passing its format to the optional interceptor.
 func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, requestedModel string) (cliproxyexecutor.Request, cliproxyexecutor.Options, error) {
+	transcriptionChat := false
+	transcriptionAudioFormat := ""
+	if opts.SourceFormat == transcription.Format {
+		if native, ok := unwrapProviderExecutor(executor).(transcription.Native); ok && native.SupportsAudioTranscriptions() {
+			transcription.ReportMode(ctx, transcription.ModeNative)
+		} else {
+			transcriptionAudioFormat = transcription.PayloadAudioFormat(req.Payload)
+			var errChat error
+			req, opts, errChat = transcription.ChatRequest(req, opts)
+			if errChat != nil {
+				return req, opts, &incompatibleRouteError{err: NewRequestScopedError(errChat.Error(), http.StatusBadRequest)}
+			}
+			transcriptionChat = true
+		}
+	}
 	scrubExec := antigravityScrubbingExecutorForRequest(executor, opts)
 	if errOwnership := verifyAntigravityRequestCredentialForExecutor(ctx, provider, scrubExec, auth, false); errOwnership != nil {
 		return req, opts, errOwnership
@@ -1607,6 +1740,19 @@ func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, aut
 		PlanRequestRoute(*Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) cliproxyexecutor.Options
 	}); ok {
 		opts = planner.PlanRequestRoute(auth, req, opts)
+	}
+	if transcriptionChat {
+		if validator, ok := unwrapProviderExecutor(executor).(transcription.ChatRouteValidator); ok && validator != nil {
+			if errRoute := validator.ValidateTranscriptionChatRoute(req, opts); errRoute != nil {
+				return req, opts, NewIncompatibleRouteError(errRoute.Error())
+			}
+		} else {
+			toFormat := requestToFormat(provider, executor, req, opts)
+			if errRoute := transcription.ValidateChatRoute(provider, toFormat, transcriptionAudioFormat); errRoute != nil {
+				return req, opts, NewIncompatibleRouteError(errRoute.Error())
+			}
+		}
+		transcription.ReportMode(ctx, transcription.ModeChat)
 	}
 	if opts.RequestAfterAuthInterceptor == nil {
 		return req, opts, verifyAntigravityRequestCredentialForExecutor(ctx, provider, scrubExec, auth, true)
@@ -1708,7 +1854,7 @@ func requestToFormat(provider string, executor ProviderExecutor, req cliproxyexe
 		}
 	}
 	source := opts.SourceFormat.String()
-	if source == "openai-image" || source == "openai-video" || source == "openai-speech" || opts.SourceFormat == sdktranslator.FormatOpenAIDecisions {
+	if source == "openai-image" || source == "openai-video" || source == "openai-speech" || source == transcription.Format || opts.SourceFormat == sdktranslator.FormatOpenAIDecisions {
 		return opts.SourceFormat
 	}
 	if opts.Alt == "responses/compact" && !opts.Stream {
@@ -2106,6 +2252,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		}
 		executor = executorForAuth(executor, auth)
 		var authErr error
+		var incompatAuthErr error
 		didRefreshOnUnauthorized := false
 		for _, upstreamModel := range models {
 			execCtx = m.newUpstreamAttemptContext(execCtx)
@@ -2140,6 +2287,11 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, executor, auth, provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
 			var routeErr *requestRouteError
 			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
+				var incompatRouteErr *incompatibleRouteError
+				if errors.As(errIntercept, &incompatRouteErr) {
+					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, incompatRouteErr)
+					continue
+				}
 				if isCredentialTerminatedError(errIntercept) {
 					recordRequestRefusedAuth(ctx, auth.ID)
 					authErr = errIntercept
@@ -2224,6 +2376,12 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			}
 			result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, startedAt: attemptStart, AccessToken: authAccessTokenForRequest(execCtx, auth, execOpts.Headers), RefreshToken: authRefreshToken(auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			if errExec != nil {
+				if isIncompatibleRouteError(errExec) {
+					result.Error = resultErrorFromError(errExec)
+					m.recordAvailabilityNeutralResult(execCtx, result)
+					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, errExec)
+					continue
+				}
 				recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errExec)
 				result.Error = resultErrorFromError(errExec)
 				if ra := retryAfterFromError(errExec); ra != nil {
@@ -2286,6 +2444,15 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
 			return resp, nil
+		}
+		if authErr == nil && incompatAuthErr != nil {
+			recordRequestRefusedAuth(ctx, auth.ID)
+			delete(attempted, auth.ID)
+			lastErr = keepPreferredCandidateError(lastErr, incompatAuthErr)
+			if homeMode {
+				homeAuthCount++
+			}
+			continue
 		}
 		if authErr != nil {
 			if isCredentialTerminatedError(authErr) {
@@ -2466,6 +2633,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		}
 		executor = executorForAuth(executor, auth)
 		var authErr error
+		var incompatAuthErr error
 		didRefreshOnUnauthorized := false
 		for _, upstreamModel := range models {
 			execCtx = m.newUpstreamAttemptContext(execCtx)
@@ -2500,6 +2668,11 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, executor, auth, provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
 			var routeErr *requestRouteError
 			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
+				var incompatRouteErr *incompatibleRouteError
+				if errors.As(errIntercept, &incompatRouteErr) {
+					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, incompatRouteErr)
+					continue
+				}
 				if isCredentialTerminatedError(errIntercept) {
 					recordRequestRefusedAuth(ctx, auth.ID)
 					authErr = errIntercept
@@ -2582,6 +2755,12 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			}
 			result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, Options: execOpts, SkipQuotaObservation: true, startedAt: attemptStart, AccessToken: authAccessTokenForRequest(execCtx, auth, execOpts.Headers), RefreshToken: authRefreshToken(auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			if errExec != nil {
+				if isIncompatibleRouteError(errExec) {
+					result.Error = resultErrorFromError(errExec)
+					m.recordAvailabilityNeutralResult(execCtx, result)
+					incompatAuthErr = keepPreferredCandidateError(incompatAuthErr, errExec)
+					continue
+				}
 				recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errExec)
 				result.Error = resultErrorFromError(errExec)
 				if ra := retryAfterFromError(errExec); ra != nil {
@@ -2645,6 +2824,15 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
 			return resp, nil
+		}
+		if authErr == nil && incompatAuthErr != nil {
+			recordRequestRefusedAuth(ctx, auth.ID)
+			delete(attempted, auth.ID)
+			lastErr = keepPreferredCandidateError(lastErr, incompatAuthErr)
+			if homeMode {
+				homeAuthCount++
+			}
+			continue
 		}
 		if authErr != nil {
 			if isCredentialTerminatedError(authErr) {

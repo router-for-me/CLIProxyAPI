@@ -2073,6 +2073,32 @@ func ParseOpenAIUsage(data []byte) usage.Detail {
 	return detail
 }
 
+// ParseOpenAITranscriptionUsage prefers metered seconds over the verbose recording duration
+// and parses singular input_token_details (audio_tokens / text_tokens) when present.
+func ParseOpenAITranscriptionUsage(data []byte) usage.Detail {
+	detail := ParseOpenAIUsage(data)
+	root := util.ParseGJSONBytesNoCopy(data)
+	usageNode := root.Get("usage")
+	if inputDetails := usageNode.Get("input_token_details"); inputDetails.Exists() && inputDetails.IsObject() {
+		if v := inputDetails.Get("audio_tokens"); v.Type == ojson.Number && detail.AudioInputTokens == nil {
+			detail.AudioInputTokens = usage.Int64Ptr(v.Int())
+		}
+		if v := inputDetails.Get("text_tokens"); v.Type == ojson.Number && detail.TextInputTokens == nil {
+			detail.TextInputTokens = usage.Int64Ptr(v.Int())
+		}
+	}
+	duration := root.Get("duration")
+	if usageNode.Get("type").String() == "duration" {
+		if seconds := usageNode.Get("seconds"); seconds.Type == ojson.Number && seconds.Float() > 0 {
+			duration = seconds
+		}
+	}
+	if duration.Type == ojson.Number && duration.Float() > 0 {
+		detail.MediaCounts = &usage.MediaCounts{AudioSeconds: usage.Float64Ptr(duration.Float())}
+	}
+	return detail
+}
+
 func applyOpenAIChatToolCallsUsage(detail *usage.Detail, root ojson.Result) {
 	if detail == nil || !root.Exists() || !root.IsObject() {
 		return

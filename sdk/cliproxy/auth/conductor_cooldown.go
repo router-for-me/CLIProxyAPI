@@ -6596,7 +6596,7 @@ func isRequestInvalidError(err error) bool {
 		// already submitted and must not be replayed on another credential.
 		return true
 	}
-	if isImageGenerationDisabledError(err) {
+	if isImageGenerationDisabledError(err) || isIncompatibleRouteError(err) {
 		return false
 	}
 	if isRequestScopedError(err) {

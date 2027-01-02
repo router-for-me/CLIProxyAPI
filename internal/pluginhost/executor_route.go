@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/transcription"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -51,18 +52,32 @@ func (h *Host) executorPluginReady(pluginID string, routeReq pluginapi.ModelRout
 			return false
 		}
 		adapter := newExecutorAdapterRegistration(h, record, provider, executor).adapter
-		return adapter.supportsExecutorFormats(
-			coreexecutor.Request{Model: routeReq.RequestedModel, Payload: routeReq.Body},
-			coreexecutor.Options{
-				Stream:          routeReq.Stream,
-				OriginalRequest: routeReq.Body,
-				SourceFormat:    sdktranslator.FromString(routeReq.SourceFormat),
-				ResponseFormat:  sdktranslator.FromString(routeReq.SourceFormat),
-				Headers:         cloneHeader(routeReq.Headers),
-				Query:           cloneValues(routeReq.Query),
-				Metadata:        cloneInterceptorMetadata(routeReq.Metadata),
-			},
-		)
+		sourceFormat := sdktranslator.FromString(routeReq.SourceFormat)
+		responseFormat := sourceFormat
+		meta := cloneInterceptorMetadata(routeReq.Metadata)
+		if sourceFormat == transcription.Format {
+			if errPayload := transcription.ValidateChatPayload(routeReq.Body); errPayload != nil {
+				return false
+			}
+			sourceFormat, responseFormat = transcription.ChatFormats(sourceFormat, responseFormat)
+			if meta == nil {
+				meta = make(map[string]any, 1)
+			}
+			if _, exists := meta[coreexecutor.PayloadFromProtocolMetadataKey]; !exists {
+				meta[coreexecutor.PayloadFromProtocolMetadataKey] = transcription.Format
+			}
+		}
+		req := coreexecutor.Request{Model: routeReq.RequestedModel, Payload: routeReq.Body}
+		opts := coreexecutor.Options{
+			Stream:          routeReq.Stream,
+			OriginalRequest: routeReq.Body,
+			SourceFormat:    sourceFormat,
+			ResponseFormat:  responseFormat,
+			Headers:         cloneHeader(routeReq.Headers),
+			Query:           cloneValues(routeReq.Query),
+			Metadata:        meta,
+		}
+		return adapter.supportsExecutorFormats(req, opts)
 	}
 	return false
 }
@@ -71,14 +86,8 @@ func (a *executorAdapter) supportsExecutorFormats(req coreexecutor.Request, opts
 	if a == nil {
 		return false
 	}
-	inputRequested := executorInputFormat(req, opts)
-	requestedFormat := executorRequestedFormat(req, opts)
-	inputFormat, errInput := a.selectExecutorInputFormat(inputRequested)
-	if errInput != nil {
-		return false
-	}
-	_, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat)
-	return errOutput == nil
+	_, _, _, _, err := a.selectExecutorFormatsForRequest(req, opts)
+	return err == nil
 }
 
 // PluginExecutorRequestToFormat reports the executor input format selected for a direct plugin executor route.
