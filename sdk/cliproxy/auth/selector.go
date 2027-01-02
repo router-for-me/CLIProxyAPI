@@ -896,6 +896,23 @@ func getAvailableAuths(auths []*Auth, provider, model string, now time.Time) ([]
 
 type prevalidatedAuthCandidatesKey struct{}
 
+// unboundAuthFilterKey carries a func([]*Auth) []*Auth that narrows the candidates of a pick
+// that no session binding decides. Bound sessions are still looked up among all candidates.
+type unboundAuthFilterKey struct{}
+
+// unboundCandidates applies the unbound candidate filter from ctx, if any. It takes candidates
+// of every priority, before the highest tier is chosen: a tier holding only candidates the
+// filter would drop must give way to a lower one.
+func unboundCandidates(ctx context.Context, auths []*Auth) []*Auth {
+	if ctx == nil {
+		return auths
+	}
+	if filter, ok := ctx.Value(unboundAuthFilterKey{}).(func([]*Auth) []*Auth); ok && filter != nil {
+		return filter(auths)
+	}
+	return auths
+}
+
 func getSelectorAvailableAuths(ctx context.Context, auths []*Auth, provider, model string, now time.Time) ([]*Auth, error) {
 	return getSelectorAvailableAuthsWithPriorityMode(ctx, auths, provider, model, now, false)
 }
@@ -1926,7 +1943,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
 			availabilityCandidates = positiveWeightAuths(auths)
 		}
-		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, availabilityCandidates, provider, model, now)
+		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, unboundCandidates(ctx, availabilityCandidates), provider, model, now)
 		if errAvailable != nil {
 			return nil, errAvailable
 		}
@@ -2003,7 +2020,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			entry.Debugf("session-affinity: keepalive has no session ID, refusing unbound routing | provider=%s model=%s", provider, model)
 			return nil, unboundKeepaliveError()
 		}
-		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, availabilityCandidates, provider, model, now)
+		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, unboundCandidates(ctx, availabilityCandidates), provider, model, now)
 		if errAvailable != nil {
 			return nil, errAvailable
 		}
@@ -2017,7 +2034,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if err != nil && !s.rebindNeverForModel(model) && !isKeepalive {
 		return nil, err
 	}
-	fallbackAuths := highestPriorityAuths(available)
+	fallbackAuths := highestPriorityAuths(unboundCandidates(ctx, available))
 
 	modelKey := canonicalModelKey(model)
 	callerScope := sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
@@ -2606,7 +2623,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			return errRefresh
 		}
 		available = freshAvailable
-		fallbackAuths = highestPriorityAuths(available)
+		fallbackAuths = highestPriorityAuths(unboundCandidates(ctx, available))
 		return nil
 	}
 
@@ -2784,6 +2801,7 @@ func (s *SessionAffinitySelector) pickBindingCandidate(
 	reservation **weightedReservation,
 	preserveBinding bool,
 ) (*Auth, SessionBindingAdvice, error) {
+	available = unboundCandidates(ctx, available)
 	advice, errAdvise := AdviseSessionBinding(ctx, sessionBindingAdvisorFromContext(ctx), SessionBindingRequest{
 		Candidates: available, Metadata: opts.Metadata, PreserveBinding: preserveBinding,
 	})
@@ -3339,7 +3357,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	if errAvailable != nil {
 		return nil, true, errAvailable
 	}
-	fallbackAuths := highestPriorityAuths(available)
+	fallbackAuths := highestPriorityAuths(unboundCandidates(ctx, available))
 	auth, advice, errPick := s.pickBindingCandidate(ctx, provider, model, opts, available, fallbackAuths, reservation, preservedAuthID != "")
 	if errPick != nil {
 		return nil, true, errPick
