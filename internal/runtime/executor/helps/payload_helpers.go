@@ -215,6 +215,7 @@ type payloadRuleHooks struct {
 	onOverride           func(string)
 	onFilter             func(string)
 	resolveCodexToolName func(string) string
+	prepareCollaboration func(beforeEdit func(path, previousRaw string) bool) bool
 }
 
 type originalToolsState struct {
@@ -382,14 +383,19 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 		}
 	}
 	extraCodexUAs := codexExtraUserAgents(cfg)
-	deferCodexIntNorm := IsCodexUserAgent(headers, extraCodexUAs...) &&
+	codexClient := IsCodexUserAgent(headers, extraCodexUAs...)
+	prepareCodexTools := codexClient || hooks.prepareCollaboration != nil
+	deferCodexTools := prepareCodexTools &&
 		isCopilotModelSensitiveCodexIntNorm(targetExecutor, protocol) &&
 		root == "" &&
 		hasPayloadRules &&
 		len(candidates) > 0 &&
 		payloadRulesMayWriteModel(rules, protocol, fromProtocol, headers, candidates, root, modelPath)
-	if !deferCodexIntNorm && IsCodexUserAgent(headers, extraCodexUAs...) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, model) {
-		if NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, CodexToolIntegerNormalizationOptions{
+	if prepareCodexTools && !deferCodexTools && !shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, model) {
+		if hooks.prepareCollaboration != nil && hooks.prepareCollaboration(nil) {
+			mutated = true
+		}
+		if codexClient && NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, CodexToolIntegerNormalizationOptions{
 			ResolveToolName: hooks.resolveCodexToolName,
 			ExtraUserAgents: extraCodexUAs,
 		}) {
@@ -452,7 +458,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 			var userWrittenPaths []string
 			noteRuleWrite := func(resolvedPath string) {
 				markTouched(resolvedPath)
-				if deferCodexIntNorm && resolvedPath != "" {
+				if deferCodexTools && resolvedPath != "" {
 					userWrittenPaths = append(userWrittenPaths, resolvedPath)
 				}
 				if toolChoicePath != "" && payloadRuleTargetsPath(resolvedPath, toolChoicePath) {
@@ -475,8 +481,17 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 				}
 			}
 			var normalizedSlots map[string]string
-			reconcileDeferredCodexIntNorm := func() {
-				if !deferCodexIntNorm {
+			userWrote := func(path string) bool { return userTouchedPayloadPath(userWrittenPaths, path) }
+			recordOriginal := func(path, previousRaw string) {
+				if normalizedSlots == nil {
+					normalizedSlots = make(map[string]string)
+				}
+				if _, exists := normalizedSlots[path]; !exists {
+					normalizedSlots[path] = previousRaw
+				}
+			}
+			reconcileCodexTools := func() {
+				if !deferCodexTools {
 					return
 				}
 				effectiveModel := model
@@ -486,31 +501,28 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 					}
 				}
 				if !shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, effectiveModel) {
-					if NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, CodexToolIntegerNormalizationOptions{
-						ShouldSkip: func(typePath string) bool {
-							return userTouchedPayloadPath(userWrittenPaths, typePath)
-						},
+					if hooks.prepareCollaboration != nil && hooks.prepareCollaboration(func(path, previousRaw string) bool {
+						if userWrote(path) {
+							return false
+						}
+						recordOriginal(path, previousRaw)
+						return true
+					}) {
+						mutated = true
+					}
+					if codexClient && NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, CodexToolIntegerNormalizationOptions{
+						ShouldSkip:      userWrote,
 						ResolveToolName: hooks.resolveCodexToolName,
 						ExtraUserAgents: extraCodexUAs,
-						OnChange: func(typePath, previousRaw string) {
-							if normalizedSlots == nil {
-								normalizedSlots = make(map[string]string)
-							}
-							if _, exists := normalizedSlots[typePath]; !exists {
-								normalizedSlots[typePath] = previousRaw
-							}
-						},
+						OnChange:        recordOriginal,
 					}) {
 						mutated = true
 					}
 					return
 				}
+				// Only undo built-in edits, including deleted encryption markers. Filters run last.
 				for slotPath, prevRaw := range normalizedSlots {
-					if userTouchedPayloadPath(userWrittenPaths, slotPath) {
-						delete(normalizedSlots, slotPath)
-						continue
-					}
-					if doc.Get(slotPath).Exists() {
+					if !userWrote(slotPath) {
 						if errSet := doc.SetRaw(slotPath, prevRaw); errSet == nil {
 							mutated = true
 						}
@@ -717,10 +729,10 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 					}
 				}
 			}
-			// Reconcile deferred Copilot Codex tool integer normalization against the
+			// Reconcile deferred Copilot Codex tool preparation against the
 			// post-override model before Replace and Filter run so text replacements
 			// observe the normalized business payload and user schema edits are preserved.
-			reconcileDeferredCodexIntNorm()
+			reconcileCodexTools()
 			// Replace selected strings after overrides and before final field deletion.
 			for i := range rules.Replace {
 				rule := &rules.Replace[i]
@@ -730,14 +742,14 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 				ruleWroteModel := false
 				replaceNoteWrite := func(resolvedPath string) {
 					noteRuleWrite(resolvedPath)
-					if deferCodexIntNorm && payloadRuleTargetsPath(resolvedPath, modelPath) {
+					if deferCodexTools && payloadRuleTargetsPath(resolvedPath, modelPath) {
 						ruleWroteModel = true
 					}
 				}
 				if replacePayloadTextDoc(doc, protocol, root, rule, i, replaceNoteWrite) {
 					mutated = true
 					if ruleWroteModel {
-						reconcileDeferredCodexIntNorm()
+						reconcileCodexTools()
 					}
 				}
 			}

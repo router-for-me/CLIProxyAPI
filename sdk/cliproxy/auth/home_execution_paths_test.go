@@ -10,12 +10,15 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
+	multiagentv2 "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
@@ -84,6 +87,29 @@ func TestHomeModeNeverAuthorizesLocalAuthFallback(t *testing.T) {
 	}
 	if selected := manager.localFallbackAuth("local-antigravity"); selected != nil {
 		t.Fatalf("local fallback auth = %#v", selected)
+	}
+}
+
+func TestHomeCopilotPluginPreparesCodexCollaborationTools(t *testing.T) {
+	payload := []byte(`{"tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"send_message","parameters":{"properties":{"message":{"encrypted":true}}}}]}]}`)
+	auth := &Auth{ID: "copilot-plugin", Provider: "copilot"}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:       translator.FormatOpenAIResponse,
+		Headers:            http.Header{"User-Agent": {"Codex Desktop/0.180.0"}},
+		OriginalRequest:    payload,
+		ExecutionLifecycle: &HomeDispatchSelection{ExecutorPlugin: "custom-executor"},
+	}
+	ctx := multiagentv2.WithToolPreparation(t.Context(), opts.Headers, true, false)
+	req := cliproxyexecutor.Request{Model: "mai-code-2", Payload: payload}
+	got, prepared, err := prepareRequestAfterAuth(ctx, &homeExecutionExecutor{}, auth, auth.Provider, req, opts, req.Model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const message = "tools.0.tools.0.parameters.properties.message"
+	for _, body := range [][]byte{got.Payload, prepared.OriginalRequest} {
+		if value := ojson.GetBytesNoCopy(body, message); !value.Exists() || value.Get("encrypted").Exists() {
+			t.Fatalf("plugin did not receive prepared tools: %s", body)
+		}
 	}
 }
 

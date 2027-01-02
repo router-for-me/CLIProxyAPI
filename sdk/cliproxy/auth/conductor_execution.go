@@ -25,6 +25,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	multiagentv2 "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -1580,6 +1581,11 @@ func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, aut
 	scrubExec := antigravityScrubbingExecutorForRequest(executor, opts)
 	if errOwnership := verifyAntigravityRequestCredentialForExecutor(ctx, provider, scrubExec, auth, false); errOwnership != nil {
 		return req, opts, errOwnership
+	}
+	// Home plugins can use Copilot credentials without running the native route planner.
+	_, preparesPerRoute := executor.(interface{ PreparesCodexToolsPerRoute() })
+	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse && !preparesPerRoute {
+		req.Payload, opts.OriginalRequest = multiagentv2.PrepareToolsForAttempt(ctx, req.Payload, opts.OriginalRequest)
 	}
 	if _, fromHome := opts.ExecutionLifecycle.(*HomeDispatchSelection); fromHome && provider == copilot.Provider {
 		setHomeCopilotCallerScope(ctx, &opts)

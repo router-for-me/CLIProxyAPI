@@ -5,19 +5,91 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	multiagentv2 "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	tr "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+func TestCopilotResponsesPreservesReservedCollaborationTools(t *testing.T) {
+	// Keep the native followup_task description and schema from #9472 intact.
+	const payload = `{
+		"model":"copilot/gpt-6.1-sol", "input":"Reply with OK only. Do not call any tools.", "max_output_tokens":64,
+		"tools":[{"type":"namespace","name":"collaboration","description":"Tools for spawning and managing sub-agents.","tools":[{
+			"type":"function","name":"followup_task",
+			"description":"Send a follow-up task to an existing non-root target agent and trigger a turn if it is idle. If the target is already running, deliver the task promptly at message boundaries while sampling, or after the pending tool call completes.",
+			"strict":false,"parameters":{"type":"object","properties":{
+				"message":{"type":"string","description":"Message text to send to the target agent.","encrypted":true},
+				"target":{"type":"string","description":"Agent id or canonical task name to send a follow-up task to (from spawn_agent)."}
+			},"required":["target","message"],"additionalProperties":false}
+		}]}]
+	}`
+	cfg := &config.Config{}
+	cfg.Client.Codex.OptimizeMultiAgentV2 = true
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(NewCopilotExecutor(cfg))
+	auth := copilotTestAuth(t, t.Name(), "gpt-6.1-sol", copilot.Responses)
+	if _, errRegister := manager.Register(t.Context(), auth); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "copilot/gpt-6.1-sol", SourceModelID: "copilot/gpt-6.1-sol"}})
+	defer reg.UnregisterClient(auth.ID)
+
+	var upstream []byte
+	manager.SetRoundTripperProvider(issue7749StaticRTProvider{rt: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, errRead := io.ReadAll(r.Body)
+		if errRead != nil {
+			return nil, errRead
+		}
+		upstream = body
+		reply := `{"id":"resp_1","object":"response","status":"completed","output":[]}`
+		header := make(http.Header)
+		if ojson.GetBytesNoCopy(body, "stream").Bool() {
+			header.Set("Content-Type", "text/event-stream")
+			reply = `data: {"type":"response.completed","response":` + reply + "}\n\n"
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: header, Request: r, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	})})
+	h := openai.NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager))
+	router := gin.New()
+	router.POST("/v1/responses", h.Responses)
+	for _, stream := range []bool{false, true} {
+		upstream = nil
+		doc := ojson.NewDocString(payload)
+		if stream {
+			if errSet := doc.Set("stream", true); errSet != nil {
+				t.Fatal(errSet)
+			}
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(doc.String()))
+		req.Header.Set("User-Agent", "Codex Desktop/0.180.0-alpha.5.1 (Windows 10.0.26300; x86_64) dumb (codex_exec; 0.180.0-alpha.5.1)")
+		req.Header.Set("Originator", "Codex Desktop")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("stream=%t: status %d: %s", stream, rec.Code, rec.Body.String())
+		}
+		if got, want := ojson.GetBytesNoCopy(upstream, "tools"), ojson.Get(payload, "tools"); !reflect.DeepEqual(got.Value(), want.Value()) {
+			t.Fatalf("stream=%t: reserved tools changed: got %s, want %s", stream, got.Raw, want.Raw)
+		}
+	}
+}
 
 const copilotCodexResponsesToolSchemaPayload = `{
 	"model": "copilot/gpt-6-astra",
@@ -141,6 +213,52 @@ func assertCopilotResponsesToolSchemaTypes(t *testing.T, body []byte, wantTarget
 		if got := ojson.GetBytesNoCopy(body, check.path).String(); got != check.want {
 			t.Errorf("%s type = %q, want %q; body=%s", check.label, got, check.want, body)
 		}
+	}
+}
+
+func TestCopilotCollaborationToolsAreAttemptLocalAndRespectPayloadRules(t *testing.T) {
+	const payload = `{"input":"hello","tools":[{"type":"namespace","name":"collaboration","tools":[
+		{"type":"function","name":"spawn_agent","description":"Spawns an agent.","parameters":{"properties":{"message":{"encrypted":true}}}},
+		{"type":"function","name":"send_message","parameters":{"properties":{"message":{"encrypted":true}}}}
+	]}]}`
+	const spawn = "tools.0.tools.0.parameters.properties.message.encrypted"
+	const send = "tools.0.tools.1.parameters.properties.message.encrypted"
+	cfg := &config.Config{}
+	cfg.Client.Codex.OptimizeMultiAgentV2 = true
+	req := cliproxyexecutor.Request{Payload: []byte(payload)}
+	opts := cliproxyexecutor.Options{SourceFormat: tr.FormatOpenAIResponse, OriginalRequest: req.Payload, Headers: http.Header{"User-Agent": {"Codex Desktop/0.180.0"}}}
+	ctx := multiagentv2.WithToolPreparation(t.Context(), opts.Headers, true, false)
+	prepare := func(model string) ojson.Result {
+		t.Helper()
+		req.Model = copilot.ModelPrefix + model
+		auth := copilotTestAuth(t, t.Name(), model, copilot.Responses)
+		prepared, errPrepare := NewCopilotExecutor(cfg).prepare(ctx, auth, req, opts, false, false)
+		if errPrepare != nil {
+			t.Fatal(errPrepare)
+		}
+		return ojson.ParseBytes(prepared.body)
+	}
+	if got := prepare("mai-code-2"); got.Get(spawn).Exists() || got.Get(send).Exists() {
+		t.Fatalf("non-OpenAI attempt skipped tool preparation: %s", got.Raw)
+	}
+	if got := prepare("gpt-6.1-sol"); !got.Get(spawn).Bool() || !got.Get(send).Bool() || got.Get("tools.0.tools.0.description").String() != "Spawns an agent." {
+		t.Fatalf("native retry did not receive the original declarations: %s", got.Raw)
+	}
+	cfg.Payload.Override = []config.PayloadRule{{
+		Models: []config.PayloadModelRule{{Name: "copilot/gpt-6.1-sol", Exist: []string{spawn, send}}},
+		Params: map[string]any{spawn: false},
+	}}
+	cfg.Payload.Filter = []config.PayloadFilterRule{{Models: []config.PayloadModelRule{{Name: "copilot/gpt-6.1-sol"}}, Params: []string{send}}}
+	before := helps.PayloadConfigEvaluationCount()
+	if got := prepare("gpt-6.1-sol"); got.Get(spawn).Type != ojson.False || got.Get(send).Exists() {
+		t.Fatalf("user rules did not take precedence: %s", got.Raw)
+	}
+	if delta := helps.PayloadConfigEvaluationCount() - before; delta != 1 {
+		t.Fatalf("payload rules evaluated %d times, want once", delta)
+	}
+	cfg.Payload.Override[0].Params["model"] = "mai-code-2"
+	if got := prepare("gpt-6.1-sol"); got.Get("model").String() != "mai-code-2" || got.Get(spawn).Type != ojson.False || got.Get(send).Exists() {
+		t.Fatalf("model rewrite clobbered explicit tool rules: %s", got.Raw)
 	}
 }
 
@@ -522,9 +640,14 @@ func TestCopilotExecutor_FusionContinuationPreservesOriginalToolSchemaAcrossMode
 				"X-Session-Id":    {"fusion-switch-" + tc.turn1Model + "-" + tc.turn2Model},
 				"Idempotency-Key": {"fusion-turn-1"},
 			}
+			ctx = multiagentv2.WithToolPreparation(ctx, turn1Headers, true, false)
+			first := ojson.NewDocString(copilotCodexResponsesToolSchemaPayload)
+			if errSet := first.SetRaw("input.0.tools.0.tools.1", `{"type":"function","name":"send_message","parameters":{"properties":{"message":{"type":"string","encrypted":true}}}}`); errSet != nil {
+				t.Fatal(errSet)
+			}
 			if _, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
 				Model:   copilot.FusionStandardModel,
-				Payload: []byte(copilotCodexResponsesToolSchemaPayload),
+				Payload: first.Bytes(),
 			}, cliproxyexecutor.Options{
 				SourceFormat: tr.FormatOpenAIResponse,
 				Headers:      turn1Headers,
@@ -600,6 +723,17 @@ func TestCopilotExecutor_FusionContinuationPreservesOriginalToolSchemaAcrossMode
 				t.Fatalf("Turn 2 should have expanded previous_response_id; body=%s", gotBodies[1])
 			}
 			assertCopilotResponsesToolSchemaTypes(t, gotBodies[1], tc.wantTurn2)
+			const message = `input.#(type=="additional_tools").tools.#(name=="collaboration").tools.#(name=="send_message").parameters.properties.message`
+			for i, model := range []string{tc.turn1Model, tc.turn2Model} {
+				path := message
+				if i == 0 && tc.grokTurn1 {
+					path = `tools.#(name=="collaboration-send_message").parameters.properties.message`
+				}
+				got := ojson.GetBytesNoCopy(gotBodies[i], path)
+				if !got.Exists() || got.Get("encrypted").Exists() != (model == "gpt-6-astra") {
+					t.Errorf("turn %d (%s): unexpected send_message schema: %s", i+1, model, got.Raw)
+				}
+			}
 		})
 	}
 }
@@ -698,9 +832,14 @@ func TestCopilotExecutor_FixedRoutePayloadModelRewriteAlignsCodexToolIntegerNorm
 			exec := NewCopilotExecutor(cfg)
 			auth := copilotTestAuth(t, t.Name(), tc.baseModel, copilot.Responses)
 			before := helps.PayloadConfigEvaluationCount()
-			prepared, errPrepare := exec.prepare(t.Context(), auth, cliproxyexecutor.Request{
+			ctx := multiagentv2.WithToolPreparation(t.Context(), codexHeaders, true, false)
+			body := ojson.NewDocString(copilotCodexResponsesToolSchemaPayload)
+			if errSet := body.SetRaw("tools.1.tools.1", `{"type":"function","name":"followup_task","parameters":{"properties":{"message":{"encrypted":true}}}}`); errSet != nil {
+				t.Fatal(errSet)
+			}
+			prepared, errPrepare := exec.prepare(ctx, auth, cliproxyexecutor.Request{
 				Model:   copilot.ModelPrefix + tc.baseModel,
-				Payload: []byte(copilotCodexResponsesToolSchemaPayload),
+				Payload: body.Bytes(),
 			}, cliproxyexecutor.Options{
 				SourceFormat: tr.FormatOpenAIResponse,
 				Headers:      codexHeaders.Clone(),
@@ -715,6 +854,10 @@ func TestCopilotExecutor_FixedRoutePayloadModelRewriteAlignsCodexToolIntegerNorm
 				t.Fatalf("model = %q, want %q", gotModel, tc.wantModel)
 			}
 			assertCopilotResponsesToolSchemaTypes(t, prepared.body, tc.wantType)
+			message := ojson.GetBytesNoCopy(prepared.body, "tools.1.tools.1.parameters.properties.message")
+			if !message.Exists() || message.Get("encrypted").Exists() != (tc.wantModel == "gpt-6-astra") {
+				t.Fatalf("effective model %s: unexpected message schema %s", tc.wantModel, message.Raw)
+			}
 		})
 	}
 

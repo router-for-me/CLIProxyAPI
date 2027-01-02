@@ -55,6 +55,9 @@ func (e CopilotExecutor) WithConfig(cfg *config.Config) *CopilotExecutor {
 
 func (*CopilotExecutor) Identifier() string { return copilot.Provider }
 
+// PreparesCodexToolsPerRoute marks executors that need the untouched declarations for model selection.
+func (*CopilotExecutor) PreparesCodexToolsPerRoute() {}
+
 type copilotAttemptRoute struct {
 	catalog    *copilot.Catalog
 	route      copilot.Route
@@ -513,7 +516,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		_ = doc.Delete("top_p")
 		_ = doc.Delete("top_k")
 	}
-	helps.ApplyCopilotPayloadConfigDoc(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, grok, sourceModelIDs...)
+	helps.ApplyCopilotPayloadConfigDoc(ctx, e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, grok, sourceModelIDs...)
 	if grok != nil && grok.MissingRequiredTool(doc) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Grok tool_choice requires a tool that is unavailable on this route"}
 	}

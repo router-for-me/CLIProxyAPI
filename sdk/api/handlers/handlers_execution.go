@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
+	multiagentv2 "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -414,6 +415,9 @@ func (h *BaseAPIHandler) preparePluginExecutorRequest(ctx context.Context, entry
 }
 
 func (h *BaseAPIHandler) applyRequestInterceptorsAfterPluginExecutorRoute(ctx context.Context, host PluginExecutorHost, executorPluginID, entryProtocol, originalRequestedModel, requestID string, req coreexecutor.Request, opts coreexecutor.Options, skipPluginID string) (coreexecutor.Request, coreexecutor.Options, *interfaces.ErrorMessage) {
+	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
+		req.Payload, opts.OriginalRequest = multiagentv2.PrepareToolsForAttempt(ctx, req.Payload, opts.OriginalRequest)
+	}
 	if !requestInterceptorsEnabled(h.interceptorHost()) {
 		return req, opts, nil
 	}

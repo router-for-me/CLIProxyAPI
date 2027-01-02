@@ -30,9 +30,7 @@ const (
 	codexOptimizedCollaborationDotPrefix  = codexOptimizedCollaborationNamespace + "."
 )
 
-// CodexMultiAgentV2ToolsPreparedContextKey marks a request whose collaboration
-// tool definitions were prepared at the Responses API boundary.
-const CodexMultiAgentV2ToolsPreparedContextKey = "codex_multi_agent_v2_tools_prepared"
+type toolPreparationKey struct{}
 
 // codexCollaborationMessageTools are the collaboration tool names whose
 // parameters.properties.message.encrypted field must be stripped so that
@@ -172,51 +170,106 @@ func TranslateRequestEnvelopeDocWithCodexMultiAgentV2(ctx context.Context, heade
 	return sdktranslator.TranslateRequestEnvelopeDoc(ctx, from, to, req)
 }
 
-// PrepareCodexMultiAgentV2Tools prepares collaboration tool definitions at the
-// Responses API boundary without changing the collaboration namespace.
+// WithToolPreparation snapshots client eligibility without changing the request shared by attempts.
+func WithToolPreparation(ctx context.Context, headers http.Header, enabled, homeEnabled bool, extraUserAgents ...string) context.Context {
+	if !codexMultiAgentV2ClientEnabled(ctx, headers, enabled, extraUserAgents...) {
+		return ctx
+	}
+	return context.WithValue(ctx, toolPreparationKey{}, homeEnabled)
+}
+
+func toolPreparation(ctx context.Context) (homeEnabled, enabled bool) {
+	if ctx != nil {
+		homeEnabled, enabled = ctx.Value(toolPreparationKey{}).(bool)
+	}
+	return homeEnabled, enabled
+}
+
+// ToolPreparationEnabled reports whether the client opted into per-attempt tool preparation.
+func ToolPreparationEnabled(ctx context.Context) bool {
+	_, enabled := toolPreparation(ctx)
+	return enabled
+}
+
+// PrepareToolsForAttempt keeps the working payload and its payload-rule baseline in sync.
+// Native Copilot GPT Responses skips this step to preserve reserved collaboration schemas.
+func PrepareToolsForAttempt(ctx context.Context, payload, original []byte) ([]byte, []byte) {
+	homeEnabled, enabled := toolPreparation(ctx)
+	if !enabled {
+		return payload, original
+	}
+	prepared := prepareTools(ctx, nil, payload, homeEnabled)
+	if bytes.Equal(payload, original) {
+		return prepared, prepared
+	}
+	return prepared, prepareTools(ctx, nil, original, homeEnabled)
+}
+
+// PrepareCodexMultiAgentV2Tools prepares collaboration definitions without renaming namespaces.
 func PrepareCodexMultiAgentV2Tools(ctx context.Context, headers http.Header, payload []byte, enabled, homeEnabled bool, extraUserAgents ...string) ([]byte, bool) {
+	if !codexMultiAgentV2ClientEnabled(ctx, headers, enabled, extraUserAgents...) {
+		return payload, false
+	}
+	return prepareTools(ctx, headers, payload, homeEnabled), true
+}
+
+func prepareTools(ctx context.Context, headers http.Header, payload []byte, homeEnabled bool) []byte {
 	if len(payload) == 0 {
-		return payload, codexMultiAgentV2ClientEnabled(ctx, headers, enabled, extraUserAgents...)
+		return payload
 	}
 	doc := ojson.NewDoc(payload)
-	changed, prepared := prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, enabled, homeEnabled, extraUserAgents...)
-	if !changed {
-		return payload, prepared
-	}
-	return doc.Bytes(), prepared
-}
-
-// PrepareCodexMultiAgentV2ToolsDoc prepares collaboration tool definitions in doc at the
-// Responses API boundary without changing the collaboration namespace.
-func PrepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, enabled, homeEnabled bool, extraUserAgents ...string) (bool, bool) {
-	return prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, enabled, homeEnabled, extraUserAgents...)
-}
-
-func prepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, enabled, homeEnabled bool, extraUserAgents ...string) (bool, bool) {
-	if !codexMultiAgentV2ClientEnabled(ctx, headers, enabled, extraUserAgents...) {
-		return false, false
-	}
-	if doc == nil || doc.Len() == 0 {
-		return false, true
-	}
-
 	messageToolPaths := codexCollaborationMessageToolPathsDoc(doc)
 	if len(messageToolPaths) == 0 || hasCodexOptimizedCollaborationConflictDoc(doc) {
-		return false, true
+		return payload
 	}
+	if !prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, homeEnabled, messageToolPaths) {
+		return payload
+	}
+	return doc.Bytes()
+}
 
-	return prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, homeEnabled, messageToolPaths), true
+// PrepareToolsForModel applies the same edits to a model-dependent Responses payload.
+// The caller may veto a user-written path and record previous values for a later model switch.
+func PrepareToolsForModel(ctx context.Context, doc *ojson.Doc, resolveName func(string) string, beforeEdit func(string, string) bool) bool {
+	homeEnabled, enabled := toolPreparation(ctx)
+	if !enabled || doc == nil || hasCodexOptimizedCollaborationConflictDoc(doc) {
+		return false
+	}
+	var messages, spawns []string
+	if resolveName == nil {
+		messages = codexCollaborationMessageToolPathsDoc(doc)
+		spawns = filterCodexSpawnAgentToolPathsDoc(doc, messages)
+	} else {
+		// Grok has already flattened namespace and additional_tools definitions.
+		for i, tool := range doc.Get("tools").Array() {
+			if tool.Get("type").String() != "function" {
+				continue
+			}
+			name := resolveName(tool.Get("name").String())
+			if _, ok := codexCollaborationMessageTools[name]; !ok {
+				continue
+			}
+			path := fmt.Sprintf("tools.%d", i)
+			messages = append(messages, path)
+			if name == "spawn_agent" {
+				spawns = append(spawns, path)
+			}
+		}
+	}
+	return prepareCollaborationTools(doc, ctx, nil, homeEnabled, messages, spawns, beforeEdit)
 }
 
 func prepareCodexMultiAgentV2ToolsWithPathsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, homeEnabled bool, messageToolPaths []string) bool {
-	toolPaths := filterCodexSpawnAgentToolPathsDoc(doc, messageToolPaths)
+	return prepareCollaborationTools(doc, ctx, headers, homeEnabled, messageToolPaths, filterCodexSpawnAgentToolPathsDoc(doc, messageToolPaths), nil)
+}
+
+func prepareCollaborationTools(doc *ojson.Doc, ctx context.Context, headers http.Header, homeEnabled bool, messageToolPaths, toolPaths []string, beforeEdit func(string, string) bool) bool {
 	var models []codexSpawnAgentModel
 	var formattedMarkdown string
 	if len(toolPaths) > 0 {
 		models, formattedMarkdown = codexSpawnAgentModelsAndMarkdownForRequest(ctx, headers, homeEnabled)
 	}
-
-	return rewriteCodexCollaborationToolsDoc(doc, messageToolPaths, toolPaths, models, formattedMarkdown)
+	return rewriteCodexCollaborationToolsDoc(doc, messageToolPaths, toolPaths, models, formattedMarkdown, beforeEdit)
 }
 
 // OptimizeCodexMultiAgentV2Request rewrites an eligible collaboration request and
@@ -271,7 +324,7 @@ func optimizeCodexMultiAgentV2RequestDocWithItems(doc *ojson.Doc, inputItems []o
 		}
 	}
 	toolsChanged := false
-	if codexMultiAgentV2ToolsPrepared(ctx) {
+	if ToolPreparationEnabled(ctx) {
 		if removeCodexCollaborationMessageEncryptionDoc(doc, messageToolPaths) {
 			toolsChanged = true
 		}
@@ -337,19 +390,6 @@ func codexMultiAgentV2Enabled(ctx context.Context, headers http.Header, cfg *con
 
 func codexMultiAgentV2ClientEnabled(ctx context.Context, headers http.Header, enabled bool, extraUserAgents ...string) bool {
 	return enabled && isCodexMultiAgentClient(codexClientUserAgent(ctx, headers), extraUserAgents)
-}
-
-func codexMultiAgentV2ToolsPrepared(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	ginCtx, ok := ctx.Value("gin").(*gin.Context)
-	if !ok || ginCtx == nil {
-		return false
-	}
-	prepared, ok := ginCtx.Get(CodexMultiAgentV2ToolsPreparedContextKey)
-	isPrepared, _ := prepared.(bool)
-	return ok && isPrepared
 }
 
 func codexClientUserAgent(ctx context.Context, headers http.Header) string {
@@ -807,13 +847,13 @@ func rewriteCodexCollaborationTools(payload []byte, messageToolPaths, spawnAgent
 		return payload
 	}
 	doc := ojson.NewDoc(payload)
-	if !rewriteCodexCollaborationToolsDoc(doc, messageToolPaths, spawnAgentToolPaths, models, modelList) {
+	if !rewriteCodexCollaborationToolsDoc(doc, messageToolPaths, spawnAgentToolPaths, models, modelList, nil) {
 		return payload
 	}
 	return doc.Bytes()
 }
 
-func rewriteCodexCollaborationToolsDoc(doc *ojson.Doc, messageToolPaths, spawnAgentToolPaths []string, models []codexSpawnAgentModel, modelList string) bool {
+func rewriteCodexCollaborationToolsDoc(doc *ojson.Doc, messageToolPaths, spawnAgentToolPaths []string, models []codexSpawnAgentModel, modelList string, beforeEdit func(string, string) bool) bool {
 	if doc == nil || (len(messageToolPaths) == 0 && len(spawnAgentToolPaths) == 0) {
 		return false
 	}
@@ -826,7 +866,7 @@ func rewriteCodexCollaborationToolsDoc(doc *ojson.Doc, messageToolPaths, spawnAg
 		description := doc.Get(descriptionPath)
 		if description.Type == ojson.String && modelList != "" {
 			rewritten := replaceCodexSpawnAgentModels(description.String(), modelList)
-			if rewritten != description.String() {
+			if rewritten != description.String() && (beforeEdit == nil || beforeEdit(descriptionPath, description.Raw)) {
 				if errSet := doc.Set(descriptionPath, rewritten); errSet != nil {
 					return false
 				}
@@ -837,7 +877,7 @@ func rewriteCodexCollaborationToolsDoc(doc *ojson.Doc, messageToolPaths, spawnAg
 
 	for _, toolPath := range messageToolPaths {
 		encryptedPath := toolPath + ".parameters.properties.message.encrypted"
-		if doc.Get(encryptedPath).Exists() {
+		if encrypted := doc.Get(encryptedPath); encrypted.Exists() && (beforeEdit == nil || beforeEdit(encryptedPath, encrypted.Raw)) {
 			if errDelete := doc.Delete(encryptedPath); errDelete != nil {
 				return false
 			}
