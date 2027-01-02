@@ -453,6 +453,41 @@ func TestBuildImagesAPIResponseFromXAI(t *testing.T) {
 	}
 }
 
+func TestChatAndResponsesRejectImageOnlyModels(t *testing.T) {
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	chat := NewOpenAIAPIHandler(base)
+	responses := NewOpenAIResponsesAPIHandler(base)
+
+	for _, tc := range []struct {
+		name    string
+		path    string
+		body    string
+		handler gin.HandlerFunc
+	}{
+		{"responses", "/v1/responses", `{"model":"gpt-image-2","input":"hi"}`, responses.Responses},
+		{"responses stream", "/v1/responses", `{"model":"gpt-image-2","input":"hi","stream":true}`, responses.Responses},
+		{"chat", "/v1/chat/completions", `{"model":"xai/grok-imagine-image","messages":[{"role":"user","content":"hi"}]}`, chat.ChatCompletions},
+		{"chat stream", "/v1/chat/completions", `{"model":"xai/grok-imagine-image","messages":[{"role":"user","content":"hi"}],"stream":true}`, chat.ChatCompletions},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := performImagesEndpointRequest(t, tc.path, "application/json", strings.NewReader(tc.body), tc.handler)
+			if resp.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", resp.Code, resp.Body.String())
+			}
+			if got := resp.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+				t.Fatalf("content type = %q, want JSON before streaming starts", got)
+			}
+			if got := ojson.GetBytesNoCopy(resp.Body.Bytes(), "error.type").String(); got != "invalid_request_error" {
+				t.Fatalf("error type = %q, want invalid_request_error", got)
+			}
+			message := ojson.GetBytesNoCopy(resp.Body.Bytes(), "error.message").String()
+			if !strings.Contains(message, imagesGenerationsPath) || !strings.Contains(message, imagesEditsPath) {
+				t.Fatalf("missing image endpoint hints in %q", message)
+			}
+		})
+	}
+}
+
 func TestImagesGenerationsRejectsUnsupportedModel(t *testing.T) {
 	handler := &OpenAIAPIHandler{}
 	body := strings.NewReader(`{"model":"gpt-5.4-mini","prompt":"draw a square"}`)
