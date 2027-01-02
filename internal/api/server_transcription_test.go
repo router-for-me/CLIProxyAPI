@@ -495,3 +495,67 @@ func TestAudioTranscriptionCredentialFailover(t *testing.T) {
 		t.Fatalf("expected a retry with a different credential, got %d %s", w.Code, w.Body)
 	}
 }
+
+func TestAudioTranscriptionSkipsIncompatibleRouteToGemini(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		incompatExec func() auth.ProviderExecutor
+		filename     string
+		wantMIME     string
+	}{
+		{
+			name:         "interactions and gemini with webm",
+			incompatExec: func() auth.ProviderExecutor { return executor.NewGeminiInteractionsExecutor(&config.Config{}) },
+			filename:     "clip.webm",
+			wantMIME:     "audio/webm",
+		},
+		{
+			name:         "claude and gemini with wav",
+			incompatExec: func() auth.ProviderExecutor { return executor.NewClaudeExecutor(&config.Config{}) },
+			filename:     "clip.wav",
+			wantMIME:     "audio/wav",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var incompatCalls, geminiCalls atomic.Int32
+			incompatUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				incompatCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer incompatUpstream.Close()
+
+			geminiUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				geminiCalls.Add(1)
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				part := ojson.GetBytesNoCopy(data, "contents.0.parts.1.inlineData")
+				if part.Get("mime_type").String() != tc.wantMIME ||
+					part.Get("data").String() != base64.StdEncoding.EncodeToString([]byte("audio")) {
+					t.Errorf("unexpected Gemini request: %s", data)
+				}
+				_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"bonjour"}]},"finishReason":"STOP"}]}`)
+			}))
+			defer geminiUpstream.Close()
+
+			s := newTestServer(t)
+			registerTranscriptionProvider(t, s, tc.incompatExec(), "dual-asr", incompatUpstream.URL, "incompat-key")
+			registerTranscriptionProvider(t, s, executor.NewGeminiExecutor(&config.Config{}), "dual-asr", geminiUpstream.URL, "gemini-key")
+
+			w := httptest.NewRecorder()
+			s.engine.ServeHTTP(w, transcriptionRequest(t, url.Values{"model": {"dual-asr"}}, tc.filename, "audio"))
+			if w.Code != http.StatusOK || w.Body.String() != `{"text":"bonjour"}` {
+				t.Fatalf("got %d %s, want 200 bonjour", w.Code, w.Body)
+			}
+			if incompatCalls.Load() != 0 {
+				t.Fatalf("incompatible upstream calls = %d, want 0", incompatCalls.Load())
+			}
+			if geminiCalls.Load() != 1 {
+				t.Fatalf("gemini upstream calls = %d, want 1", geminiCalls.Load())
+			}
+		})
+	}
+}

@@ -388,6 +388,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			continue
 		}
 		var refusedErr error
+		var incompatErr error
 		restoreModel := restoreExecutionModel && selection.ExecutorPlugin == ""
 		for _, upstreamModel := range models {
 			execCtx = m.newUpstreamAttemptContext(execCtx)
@@ -419,6 +420,11 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, selection.Executor, preparedAuth, selection.Provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
 			var routeErr *requestRouteError
 			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
+				var incompatRouteErr *incompatibleRouteError
+				if errors.As(errIntercept, &incompatRouteErr) {
+					incompatErr = incompatRouteErr.err
+					break
+				}
 				if isCredentialTerminatedError(errIntercept) {
 					refusedErr = errIntercept
 					break
@@ -590,6 +596,15 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(selection.Provider, result.RetryAfter) {
 				break
 			}
+		}
+		if incompatErr != nil {
+			recordRequestRefusedAuth(ctx, auth.ID)
+			lastErr = keepPreferredCandidateError(lastErr, incompatErr)
+			releaseAttempt()
+			if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "incompatible_route"); errEnd != nil {
+				return cliproxyexecutor.Response{}, errEnd
+			}
+			continue
 		}
 		if refusedErr != nil {
 			recordRequestRefusedAuth(ctx, auth.ID)

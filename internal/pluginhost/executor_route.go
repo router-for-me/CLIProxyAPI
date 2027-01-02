@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/transcription"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -51,18 +52,36 @@ func (h *Host) executorPluginReady(pluginID string, routeReq pluginapi.ModelRout
 			return false
 		}
 		adapter := newExecutorAdapterRegistration(h, record, provider, executor).adapter
-		return adapter.supportsExecutorFormats(
-			coreexecutor.Request{Model: routeReq.RequestedModel, Payload: routeReq.Body},
-			coreexecutor.Options{
-				Stream:          routeReq.Stream,
-				OriginalRequest: routeReq.Body,
-				SourceFormat:    sdktranslator.FromString(routeReq.SourceFormat),
-				ResponseFormat:  sdktranslator.FromString(routeReq.SourceFormat),
-				Headers:         cloneHeader(routeReq.Headers),
-				Query:           cloneValues(routeReq.Query),
-				Metadata:        cloneInterceptorMetadata(routeReq.Metadata),
-			},
-		)
+		sourceFormat := sdktranslator.FromString(routeReq.SourceFormat)
+		responseFormat := sourceFormat
+		isTranscription := sourceFormat == transcription.Format
+		if isTranscription {
+			sourceFormat, responseFormat = transcription.ChatFormats(sourceFormat, responseFormat)
+		}
+		req := coreexecutor.Request{Model: routeReq.RequestedModel, Payload: routeReq.Body}
+		opts := coreexecutor.Options{
+			Stream:          routeReq.Stream,
+			OriginalRequest: routeReq.Body,
+			SourceFormat:    sourceFormat,
+			ResponseFormat:  responseFormat,
+			Headers:         cloneHeader(routeReq.Headers),
+			Query:           cloneValues(routeReq.Query),
+			Metadata:        cloneInterceptorMetadata(routeReq.Metadata),
+		}
+		if !adapter.supportsExecutorFormats(req, opts) {
+			return false
+		}
+		if isTranscription {
+			toFormat := adapter.RequestToFormat(req, opts)
+			if toFormat == "" {
+				return false
+			}
+			audioFormat := transcription.PayloadAudioFormat(routeReq.Body)
+			if errRoute := transcription.ValidateChatRoute(provider, toFormat, audioFormat); errRoute != nil {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }

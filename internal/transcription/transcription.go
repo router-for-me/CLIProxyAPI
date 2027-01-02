@@ -115,20 +115,41 @@ func AudioFormat(filename, contentType string) string {
 	return ""
 }
 
-// ChatRequest builds a fresh request for this attempt, leaving the original
-// media fields intact for another credential or a different provider.
-func ChatRequest(req executor.Request, opts executor.Options) (executor.Request, executor.Options, error) {
-	root := util.ParseGJSONBytesNoCopy(req.Payload)
+// ChatFormats returns the adapted source and response formats used when
+// executing an audio transcription request through a chat executor.
+func ChatFormats(source, response translator.Format) (translator.Format, translator.Format) {
+	if source == Format {
+		return translator.FormatOpenAI, translator.FormatOpenAI
+	}
+	return source, response
+}
+
+// ValidateChatPayload checks whether an internal transcription JSON payload can
+// be adapted into a chat completion request.
+func ValidateChatPayload(payload []byte) error {
+	root := util.ParseGJSONBytesNoCopy(payload)
 	format := root.Get("response_format").String()
 	if (format != "" && format != "json" && format != "text") || root.Get("timestamp_granularities[]").Exists() {
-		return req, opts, errors.New("chat transcription supports only json or text without timestamps")
+		return errors.New("chat transcription supports only json or text without timestamps")
 	}
 	file := root.Get("file")
 	audioFormat := AudioFormat(file.Get("filename").String(), file.Get("content_type").String())
-	data := file.Get("data").String()
-	if audioFormat == "" || data == "" {
-		return req, opts, errors.New("a supported audio file is required")
+	if audioFormat == "" || file.Get("data").String() == "" {
+		return errors.New("a supported audio file is required")
 	}
+	return nil
+}
+
+// ChatRequest builds a fresh request for this attempt, leaving the original
+// media fields intact for another credential or a different provider.
+func ChatRequest(req executor.Request, opts executor.Options) (executor.Request, executor.Options, error) {
+	if errPayload := ValidateChatPayload(req.Payload); errPayload != nil {
+		return req, opts, errPayload
+	}
+	root := util.ParseGJSONBytesNoCopy(req.Payload)
+	file := root.Get("file")
+	audioFormat := AudioFormat(file.Get("filename").String(), file.Get("content_type").String())
+	data := file.Get("data").String()
 	instruction := "Transcribe the audio verbatim. Return only the transcript, without commentary or translation."
 	if language := root.Get("language").String(); language != "" {
 		instruction += "\nLanguage: " + language
@@ -161,7 +182,7 @@ func ChatRequest(req executor.Request, opts executor.Options) (executor.Request,
 		}
 		opts.Metadata = meta
 	}
-	opts.SourceFormat, opts.ResponseFormat = translator.FormatOpenAI, translator.FormatOpenAI
+	opts.SourceFormat, opts.ResponseFormat = ChatFormats(opts.SourceFormat, opts.ResponseFormat)
 	opts.Headers = opts.Headers.Clone()
 	if opts.Headers == nil {
 		opts.Headers = make(http.Header)

@@ -85,3 +85,35 @@ func TestValidateChatRoute(t *testing.T) {
 		})
 	}
 }
+
+func TestChatFormats(t *testing.T) {
+	src, resp := ChatFormats(Format, Format)
+	if src != translator.FormatOpenAI || resp != translator.FormatOpenAI {
+		t.Fatalf("ChatFormats(%q, %q) = (%q, %q), want (%q, %q)", Format, Format, src, resp, translator.FormatOpenAI, translator.FormatOpenAI)
+	}
+	src, resp = ChatFormats(translator.FormatClaude, translator.FormatGemini)
+	if src != translator.FormatClaude || resp != translator.FormatGemini {
+		t.Fatalf("ChatFormats(claude, gemini) = (%q, %q), want unchanged", src, resp)
+	}
+}
+
+func TestValidateChatPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		wantErr bool
+	}{
+		{"valid json", `{"model":"asr","response_format":"json","file":{"filename":"clip.wav","data":"QUJD"}}`, false},
+		{"valid text", `{"model":"asr","response_format":"text","file":{"filename":"clip.webm","data":"QUJD"}}`, false},
+		{"vtt rejected", `{"model":"asr","response_format":"vtt","file":{"filename":"clip.wav","data":"QUJD"}}`, true},
+		{"timestamps rejected", `{"model":"asr","timestamp_granularities[]":["word"],"file":{"filename":"clip.wav","data":"QUJD"}}`, true},
+		{"missing file rejected", `{"model":"asr","file":{"filename":"clip.txt","data":"QUJD"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateChatPayload([]byte(tc.payload))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateChatPayload(%s) err = %v, wantErr = %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
