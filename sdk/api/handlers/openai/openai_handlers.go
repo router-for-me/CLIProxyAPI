@@ -84,7 +84,7 @@ func (h *OpenAIAPIHandler) OpenAIModels(c *gin.Context) {
 	// Get all available models
 	allModels := h.Models()
 
-	// Filter to only include the 4 required fields: id, object, created, owned_by
+	// Filter to the standard OpenAI fields plus thinking_levels when present.
 	filteredModels := make([]map[string]any, len(allModels))
 	for i, model := range allModels {
 		filteredModel := map[string]any{
@@ -100,6 +100,11 @@ func (h *OpenAIAPIHandler) OpenAIModels(c *gin.Context) {
 		// Add owned_by field if it exists
 		if ownedBy, exists := model["owned_by"]; exists {
 			filteredModel["owned_by"] = ownedBy
+		}
+
+		// Add thinking_levels if it exists (effort/reasoning capability)
+		if thinkingLevels, exists := model["thinking_levels"]; exists {
+			filteredModel["thinking_levels"] = thinkingLevels
 		}
 
 		filteredModels[i] = filteredModel
