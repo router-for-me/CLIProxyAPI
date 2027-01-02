@@ -657,6 +657,8 @@ func TestClaudeExecutorCloakedRollingCacheBreakpointAdvances(t *testing.T) {
 				fmt.Sprintf(`{"role":"assistant","content":"answer number %d"}`, i),
 			)
 		}
+		// Opus 5 rejects a conversation that ends on an assistant turn.
+		messages = append(messages, `{"role":"user","content":"final question"}`)
 		return []byte(`{"model":"claude-opus-5","max_tokens":100,` +
 			`"system":"You are a helpful assistant.",` +
 			`"messages":[` + strings.Join(messages, ",") + `]}`)
