@@ -339,12 +339,25 @@ func HasConfiguredPayloadRules(cfg *config.Config) bool {
 		len(rules.Filter) != 0
 }
 
+// PayloadFromProtocol returns the original entry protocol for payload rule matching,
+// honoring PayloadFromProtocolMetadataKey when an adapter rewrote opts.SourceFormat.
+func PayloadFromProtocol(opts cliproxyexecutor.Options) string {
+	if opts.Metadata != nil {
+		if v, ok := opts.Metadata[cliproxyexecutor.PayloadFromProtocolMetadataKey].(string); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return opts.SourceFormat.String()
+}
+
 // NeedsOriginalPayloadSnapshot reports whether evaluating payload rules for the
 // given request context may require a full snapshot of the original translated
 // payload (for Default/DefaultRaw existence checks) or only lightweight
 // original tools metadata (for Codex automatic image_generation retraction).
 func NeedsOriginalPayloadSnapshot(cfg *config.Config, executor, model, protocol string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, auth *cliproxyauth.Auth, sourceModels ...string) (needsFullOriginal bool, needsToolsSnapshot bool) {
-	hasMatchingAny, hasMatchingDefault := payloadRuleMatchSummary(cfg, model, protocol, opts.SourceFormat.String(), PayloadRequestedModel(opts, req.Model), opts.Headers, sourceModels...)
+	hasMatchingAny, hasMatchingDefault := payloadRuleMatchSummary(cfg, model, protocol, PayloadFromProtocol(opts), PayloadRequestedModel(opts, req.Model), opts.Headers, sourceModels...)
 	if !hasMatchingAny {
 		return false, false
 	}

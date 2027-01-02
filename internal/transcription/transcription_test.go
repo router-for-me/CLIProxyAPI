@@ -1,6 +1,11 @@
 package transcription
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
 
 func TestAudioFormat(t *testing.T) {
 	for _, tc := range []struct{ name, contentType, want string }{
@@ -19,6 +24,63 @@ func TestAudioFormat(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := AudioFormat(tc.name, tc.contentType); got != tc.want {
 				t.Fatalf("AudioFormat = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestChatRequestPreservesFromProtocol(t *testing.T) {
+	req := executor.Request{
+		Model:   "asr",
+		Payload: []byte(`{"model":"asr","file":{"filename":"clip.wav","data":"QUJD"}}`),
+	}
+	origMeta := map[string]any{"existing": "keep"}
+	opts := executor.Options{
+		SourceFormat: Format,
+		Metadata:     origMeta,
+	}
+	_, gotOpts, err := ChatRequest(req, opts)
+	if err != nil {
+		t.Fatalf("ChatRequest: %v", err)
+	}
+	if gotOpts.SourceFormat != translator.FormatOpenAI || gotOpts.ResponseFormat != translator.FormatOpenAI {
+		t.Fatalf("unexpected formats: source=%q response=%q", gotOpts.SourceFormat, gotOpts.ResponseFormat)
+	}
+	if got, _ := gotOpts.Metadata[executor.PayloadFromProtocolMetadataKey].(string); got != Format {
+		t.Fatalf("PayloadFromProtocolMetadataKey = %q, want %q", got, Format)
+	}
+	if _, mutated := origMeta[executor.PayloadFromProtocolMetadataKey]; mutated {
+		t.Fatalf("caller metadata map was mutated")
+	}
+}
+
+func TestValidateChatRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		provider    string
+		toFormat    translator.Format
+		audioFormat string
+		wantErr     bool
+	}{
+		{"openai wav", "openai-compatibility", translator.FormatOpenAI, "wav", false},
+		{"gemini webm", "gemini", translator.FormatGemini, "webm", false},
+		{"antigravity ogg", "antigravity", translator.FormatAntigravity, "ogg", false},
+		{"codex mp3", "codex", translator.FormatCodex, "mp3", false},
+		{"interactions wav", "gemini-interactions", translator.FormatInteractions, "wav", false},
+		{"interactions mp3", "gemini-interactions", translator.FormatInteractions, "mp3", false},
+		{"interactions flac", "gemini-interactions", translator.FormatInteractions, "flac", false},
+		{"interactions webm rejected", "gemini-interactions", translator.FormatInteractions, "webm", true},
+		{"interactions ogg rejected", "gemini-interactions", translator.FormatInteractions, "ogg", true},
+		{"interactions mp4 rejected", "gemini-interactions", translator.FormatInteractions, "mp4", true},
+		{"interactions m4a rejected", "gemini-interactions", translator.FormatInteractions, "m4a", true},
+		{"claude rejected", "claude", translator.FormatClaude, "wav", true},
+		{"copilot claude rejected", "copilot", translator.FormatClaude, "wav", true},
+		{"devin rejected", "devin", translator.FormatInteractions, "wav", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateChatRoute(tc.provider, tc.toFormat, tc.audioFormat)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateChatRoute(%q, %q, %q) err = %v, wantErr = %v", tc.provider, tc.toFormat, tc.audioFormat, err, tc.wantErr)
 			}
 		})
 	}

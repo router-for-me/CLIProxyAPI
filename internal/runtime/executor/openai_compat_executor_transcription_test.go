@@ -19,6 +19,8 @@ func TestOpenAICompatExecutorTranscriptionUsage(t *testing.T) {
 		name, format, body string
 		wantSeconds        float64
 		wantTokens         int64
+		wantAudioIn        *int64
+		wantTextIn         *int64
 	}{
 		{
 			name: "duration", format: "json",
@@ -45,6 +47,21 @@ func TestOpenAICompatExecutorTranscriptionUsage(t *testing.T) {
 			body:        `{"text":"ok","duration":2.5,"usage":{"type":"tokens","total_tokens":10}}`,
 			wantSeconds: 2.5,
 			wantTokens:  10,
+		},
+		{
+			name: "singular input_token_details", format: "json",
+			body:        `{"text":"ok","usage":{"type":"tokens","input_tokens":14,"input_token_details":{"text_tokens":4,"audio_tokens":10},"output_tokens":3,"total_tokens":17}}`,
+			wantTokens:  17,
+			wantAudioIn: usage.Int64Ptr(10),
+			wantTextIn:  usage.Int64Ptr(4),
+		},
+		{
+			name: "singular input_token_details with verbose duration", format: "verbose_json",
+			body:        `{"text":"ok","duration":6.5,"usage":{"type":"tokens","input_tokens":12,"input_token_details":{"text_tokens":2,"audio_tokens":10},"output_tokens":5,"total_tokens":17}}`,
+			wantSeconds: 6.5,
+			wantTokens:  17,
+			wantAudioIn: usage.Int64Ptr(10),
+			wantTextIn:  usage.Int64Ptr(2),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,6 +97,20 @@ func TestOpenAICompatExecutorTranscriptionUsage(t *testing.T) {
 			detail := capture.await(t).Detail
 			if detail.TotalTokens != tc.wantTokens {
 				t.Errorf("total tokens = %d, want %d", detail.TotalTokens, tc.wantTokens)
+			}
+			if tc.wantAudioIn != nil {
+				if detail.AudioInputTokens == nil || *detail.AudioInputTokens != *tc.wantAudioIn {
+					t.Errorf("audio input tokens = %v, want %d", detail.AudioInputTokens, *tc.wantAudioIn)
+				}
+			} else if detail.AudioInputTokens != nil {
+				t.Errorf("unexpected audio input tokens: %d", *detail.AudioInputTokens)
+			}
+			if tc.wantTextIn != nil {
+				if detail.TextInputTokens == nil || *detail.TextInputTokens != *tc.wantTextIn {
+					t.Errorf("text input tokens = %v, want %d", detail.TextInputTokens, *tc.wantTextIn)
+				}
+			} else if detail.TextInputTokens != nil {
+				t.Errorf("unexpected text input tokens: %d", *detail.TextInputTokens)
 			}
 			media := detail.MediaCounts
 			if tc.wantSeconds == 0 {

@@ -276,6 +276,7 @@ func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryPro
 	}
 	// Direct plugin routes bypass the auth manager's per-executor adaptation.
 	if opts.SourceFormat == transcription.Format {
+		audioFormat := transcription.PayloadAudioFormat(req.Payload)
 		var errChat error
 		req, opts, errChat = transcription.ChatRequest(req, opts)
 		if errChat != nil {
@@ -283,6 +284,16 @@ func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryPro
 			lifecycle.completeError(execCtx, errMsg)
 			return nil, nil, errMsg
 		}
+		if resolver, ok := host.(pluginExecutorFormatResolver); ok && resolver != nil {
+			if toFormat := resolver.PluginExecutorRequestToFormat(executorPluginID, req, opts); toFormat != "" {
+				if errRoute := transcription.ValidateChatRoute(executorPluginID, toFormat, audioFormat); errRoute != nil {
+					errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errRoute}
+					lifecycle.completeError(execCtx, errMsg)
+					return nil, nil, errMsg
+				}
+			}
+		}
+		transcription.ReportMode(execCtx, transcription.ModeChat)
 		entryProtocol, responseProtocol = opts.SourceFormat.String(), opts.ResponseFormat.String()
 	}
 	req, opts, interceptErr = h.applyRequestInterceptorsAfterPluginExecutorRoute(execCtx, host, executorPluginID, entryProtocol, originalRequestedModel, lifecycle.requestID(), req, opts, execOptions.SkipInterceptorPluginID)

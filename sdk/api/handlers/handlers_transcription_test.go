@@ -20,9 +20,14 @@ func TestAudioTranscriptionDirectPluginRoute(t *testing.T) {
 	handler := NewBaseAPIHandlers(&config.SDKConfig{}, nil)
 	handler.SetModelRouterHost(host)
 	payload := []byte(`{"model":"asr","file":{"filename":"a.mp3","data":"QUJD"}}`)
-	_, _, errMsg := handler.ExecuteWithAuthManager(t.Context(), transcription.Format, "asr", payload, "")
+	var mode transcription.Mode
+	ctx := transcription.WithModeCallback(t.Context(), func(m transcription.Mode) { mode = m })
+	_, _, errMsg := handler.ExecuteWithAuthManager(ctx, transcription.Format, "asr", payload, "")
 	if errMsg != nil {
 		t.Fatalf("plugin request: %v", errMsg)
+	}
+	if mode != transcription.ModeChat {
+		t.Fatalf("reported mode = %q, want %q", mode, transcription.ModeChat)
 	}
 	if host.lastOptions.SourceFormat != translator.FormatOpenAI || host.lastOptions.ResponseFormat != translator.FormatOpenAI ||
 		ojson.GetBytesNoCopy(host.lastRequest.Payload, "messages.0.content.1.input_audio.data").String() != "QUJD" {

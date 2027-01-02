@@ -1579,13 +1579,20 @@ func antigravityScrubbingExecutorForRequest(executor ProviderExecutor, opts clip
 
 // prepareRequestAfterAuth plans the upstream route before passing its format to the optional interceptor.
 func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, requestedModel string) (cliproxyexecutor.Request, cliproxyexecutor.Options, error) {
+	transcriptionChat := false
+	transcriptionAudioFormat := ""
 	if opts.SourceFormat == transcription.Format {
-		if native, ok := unwrapProviderExecutor(executor).(transcription.Native); !ok || !native.SupportsAudioTranscriptions() {
+		if native, ok := unwrapProviderExecutor(executor).(transcription.Native); ok && native.SupportsAudioTranscriptions() {
+			transcription.ReportMode(ctx, transcription.ModeNative)
+		} else {
+			transcriptionAudioFormat = transcription.PayloadAudioFormat(req.Payload)
 			var errChat error
 			req, opts, errChat = transcription.ChatRequest(req, opts)
 			if errChat != nil {
 				return req, opts, NewRequestScopedError(errChat.Error(), http.StatusBadRequest)
 			}
+			transcriptionChat = true
+			transcription.ReportMode(ctx, transcription.ModeChat)
 		}
 	}
 	scrubExec := antigravityScrubbingExecutorForRequest(executor, opts)
@@ -1617,6 +1624,12 @@ func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, aut
 		PlanRequestRoute(*Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) cliproxyexecutor.Options
 	}); ok {
 		opts = planner.PlanRequestRoute(auth, req, opts)
+	}
+	if transcriptionChat {
+		toFormat := requestToFormat(provider, executor, req, opts)
+		if errRoute := transcription.ValidateChatRoute(provider, toFormat, transcriptionAudioFormat); errRoute != nil {
+			return req, opts, NewRequestScopedError(errRoute.Error(), http.StatusBadRequest)
+		}
 	}
 	if opts.RequestAfterAuthInterceptor == nil {
 		return req, opts, verifyAntigravityRequestCredentialForExecutor(ctx, provider, scrubExec, auth, true)

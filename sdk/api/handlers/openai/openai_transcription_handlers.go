@@ -83,13 +83,15 @@ func (h *OpenAIAPIHandler) AudioTranscriptions(c *gin.Context) {
 	ctx, cancel := h.GetContextWithCancel(h, c, context.Background())
 	defer cancel(nil)
 	nativeFormat := format
+	mode := transcription.ModeNative
 	ctx = handlers.WithFinalizedResponseFormatCallback(ctx, func(value string) { nativeFormat = value })
+	ctx = transcription.WithModeCallback(ctx, func(value transcription.Mode) { mode = value })
 	body, headers, errMsg := h.ExecuteWithAuthManager(ctx, transcription.Format, model, payload, "")
 	if errMsg != nil {
 		h.WriteErrorResponse(c, errMsg)
 		return
 	}
-	body, contentType, err := transcriptionResponse(body, format, nativeFormat)
+	body, contentType, err := transcriptionResponse(body, format, nativeFormat, mode)
 	if err != nil {
 		h.WriteErrorResponse(c, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err})
 		return
@@ -100,12 +102,18 @@ func (h *OpenAIAPIHandler) AudioTranscriptions(c *gin.Context) {
 	c.Data(http.StatusOK, contentType, body)
 }
 
-func transcriptionResponse(body []byte, format, nativeFormat string) ([]byte, string, error) {
-	if choices := ojson.GetBytesNoCopy(body, "choices"); choices.IsArray() {
+func transcriptionResponse(body []byte, format, nativeFormat string, mode transcription.Mode) ([]byte, string, error) {
+	if mode == transcription.ModeChat {
+		choices := ojson.GetBytesNoCopy(body, "choices")
+		if !choices.IsArray() {
+			return nil, "", errors.New("chat response did not contain choices")
+		}
 		choice := choices.Get("0")
-		switch strings.ToLower(choice.Get("finish_reason").String()) {
+		switch strings.ToLower(strings.TrimSpace(choice.Get("finish_reason").String())) {
 		case "length", "max_tokens", "max_output_tokens":
 			return nil, "", errors.New("transcription truncated by the upstream model's output token limit")
+		case "content_filter":
+			return nil, "", errors.New("transcription blocked by the upstream model's content filter")
 		}
 		text := choice.Get("message.content")
 		if text.Type != ojson.String {

@@ -135,11 +135,13 @@ func TestAudioTranscriptionCompatibleProvider(t *testing.T) {
 	}{
 		{"default", "", 200, `{"text":"bonjour","usage":{"total_tokens":6}}`, 200, "application/json", `{"text":"bonjour","usage":{"total_tokens":6}}`, false, false},
 		{"text", "text", 200, "bonjour\n", 200, "text/plain; charset=utf-8", "bonjour\n", false, false},
+		{"text literal choices json", "text", 200, `{"choices":[]}`, 200, "text/plain; charset=utf-8", `{"choices":[]}`, false, false},
 		{"verbose", "verbose_json", 200, `{"text":"bonjour","segments":[]}`, 200, "application/json", `{"text":"bonjour","segments":[]}`, false, false},
 		{"captions", "srt", 200, "1\n00:00:00,000 --> 00:00:01,000\nbonjour", 200, "application/x-subrip", "1\n00:00:00,000 --> 00:00:01,000\nbonjour", false, false},
 		{"vtt", "vtt", 200, "WEBVTT\n", 200, "text/vtt; charset=utf-8", "WEBVTT\n", false, false},
 		{"native payload rules", "json", 200, "bonjour", 200, "text/plain; charset=utf-8", "bonjour", false, true},
 		{"404 fallback", "json", 404, "missing", 200, "application/json", `{"text":"bonjour"}`, true, false},
+		{"404 payload rules", "text", 404, "missing", 200, "text/plain; charset=utf-8", "bonjour", true, true},
 		{"405 fallback", "text", 405, "missing", 200, "text/plain; charset=utf-8", "bonjour", true, false},
 		{"501 payload rules", "text", 501, "missing", 200, "text/plain; charset=utf-8", "bonjour", true, true},
 		{"native only", "vtt", 404, "missing", 400, "", "without timestamps", false, false},
@@ -211,8 +213,13 @@ func TestAudioTranscriptionCompatibleProvider(t *testing.T) {
 			cfg := &config.Config{OpenAICompatibility: []config.OpenAICompatibility{{Name: "mimo", Models: []config.OpenAICompatibilityModel{{Name: model, Alias: "voice-alias"}}}}}
 			if tc.override {
 				cfg.Payload.Override = []config.PayloadRule{
-					{Models: []config.PayloadModelRule{{Name: model, Protocol: "openai"}}, Params: map[string]any{"temperature": 0.7, "model": "configured"}},
-					{Models: []config.PayloadModelRule{{Name: model, FromProtocol: "openai-transcription"}}, Params: map[string]any{"response_format": "text"}},
+					{Models: []config.PayloadModelRule{{Name: model, Protocol: "openai", FromProtocol: "openai-transcription"}}, Params: map[string]any{"temperature": 0.7, "model": "configured"}},
+				}
+				if !tc.chat {
+					cfg.Payload.Override = append(cfg.Payload.Override, config.PayloadRule{
+						Models: []config.PayloadModelRule{{Name: model, FromProtocol: "openai-transcription"}},
+						Params: map[string]any{"response_format": "text"},
+					})
 				}
 			}
 			s.handlers.AuthManager.SetConfig(cfg)
@@ -236,50 +243,149 @@ func TestAudioTranscriptionCompatibleProvider(t *testing.T) {
 	}
 }
 
-func TestAudioTranscriptionRejectsTruncatedChat(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case transcriptionPath:
-			w.WriteHeader(http.StatusNotFound)
-		case "/v1/chat/completions":
-			_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"length","message":{"content":"partial speech"}}]}`)
-		default:
-			t.Errorf("unexpected path: %s", r.URL.Path)
-		}
-	}))
-	defer upstream.Close()
-	s := newTestServer(t)
-	provider := executor.NewOpenAICompatExecutor("openai-compatible-mimo", &config.Config{})
-	registerTranscriptionProvider(
-		t,
-		s,
-		provider,
-		"limited-asr",
-		upstream.URL+"/v1",
-		"upstream-key",
-	)
-	for _, format := range []string{"json", "text"} {
-		t.Run(format, func(t *testing.T) {
-			fields := url.Values{"model": {"limited-asr"}, "response_format": {format}}
-			w := httptest.NewRecorder()
-			req := transcriptionRequest(
+func TestAudioTranscriptionRejectsIncompleteChatFinishReasons(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		finishReason string
+		wantMessage  string
+	}{
+		{"length", "length", "truncated"},
+		{"content_filter", "content_filter", "content filter"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case transcriptionPath:
+					w.WriteHeader(http.StatusNotFound)
+				case "/v1/chat/completions":
+					_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"`+tc.finishReason+`","message":{"content":"partial speech"}}]}`)
+				default:
+					t.Errorf("unexpected path: %s", r.URL.Path)
+				}
+			}))
+			defer upstream.Close()
+			s := newTestServer(t)
+			provider := executor.NewOpenAICompatExecutor("openai-compatible-mimo", &config.Config{})
+			registerTranscriptionProvider(
 				t,
-				fields,
-				"clip.wav",
-				"audio",
+				s,
+				provider,
+				"limited-asr",
+				upstream.URL+"/v1",
+				"upstream-key",
 			)
-			s.engine.ServeHTTP(w, req)
-			body := ojson.ParseBytes(w.Body.Bytes())
-			if w.Code != http.StatusBadGateway || body.Get("error.type").String() != "server_error" ||
-				!strings.Contains(body.Get("error.message").String(), "truncated") ||
-				strings.Contains(w.Body.String(), "partial speech") {
-				t.Fatalf("got %d %s", w.Code, w.Body)
+			for _, format := range []string{"json", "text"} {
+				t.Run(format, func(t *testing.T) {
+					fields := url.Values{"model": {"limited-asr"}, "response_format": {format}}
+					w := httptest.NewRecorder()
+					req := transcriptionRequest(
+						t,
+						fields,
+						"clip.wav",
+						"audio",
+					)
+					s.engine.ServeHTTP(w, req)
+					body := ojson.ParseBytes(w.Body.Bytes())
+					if w.Code != http.StatusBadGateway || body.Get("error.type").String() != "server_error" ||
+						!strings.Contains(body.Get("error.message").String(), tc.wantMessage) ||
+						strings.Contains(w.Body.String(), "partial speech") {
+						t.Fatalf("got %d %s", w.Code, w.Body)
+					}
+				})
 			}
 		})
 	}
 }
 
 func TestAudioTranscriptionGeminiInteractions(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		filename string
+		wantCode int
+		wantMIME string
+	}{
+		{"wav", "clip.wav", http.StatusOK, "audio/wav"},
+		{"mp3", "clip.mp3", http.StatusOK, "audio/mpeg"},
+		{"flac", "clip.flac", http.StatusOK, "audio/flac"},
+		{"webm rejected", "clip.webm", http.StatusBadRequest, ""},
+		{"ogg rejected", "clip.ogg", http.StatusBadRequest, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				audio := ojson.GetBytesNoCopy(data, "input.0.content.1")
+				if r.URL.Path != "/v1beta/interactions" || audio.Get("type").String() != "audio" ||
+					audio.Get("mime_type").String() != tc.wantMIME ||
+					audio.Get("data").String() != base64.StdEncoding.EncodeToString([]byte("audio")) {
+					t.Errorf("unexpected Interactions request: %s %s", r.URL.Path, data)
+				}
+				_, _ = io.WriteString(w, `{"id":"i1","status":"completed","steps":[
+					{"type":"model_output","content":[{"type":"text","text":"bonjour"}]}
+				]}`)
+			}))
+			defer upstream.Close()
+			s := newTestServer(t)
+			provider := executor.NewGeminiInteractionsExecutor(&config.Config{})
+			registerTranscriptionProvider(
+				t,
+				s,
+				provider,
+				"interactions-asr",
+				upstream.URL,
+				"upstream-key",
+			)
+			w := httptest.NewRecorder()
+			req := transcriptionRequest(
+				t,
+				url.Values{"model": {"interactions-asr"}},
+				tc.filename,
+				"audio",
+			)
+			s.engine.ServeHTTP(w, req)
+			if w.Code != tc.wantCode {
+				t.Fatalf("got %d %s, want %d", w.Code, w.Body, tc.wantCode)
+			}
+			if tc.wantCode == http.StatusOK {
+				if w.Body.String() != `{"text":"bonjour"}` || calls.Load() != 1 {
+					t.Fatalf("got %d %s (calls=%d)", w.Code, w.Body, calls.Load())
+				}
+			} else if calls.Load() != 0 {
+				t.Fatalf("expected 0 upstream calls for rejected format, got %d", calls.Load())
+			}
+		})
+	}
+}
+
+func TestAudioTranscriptionRejectsClaudeRoute(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hallucinated"}]}`)
+	}))
+	defer upstream.Close()
+	s := newTestServer(t)
+	provider := executor.NewClaudeExecutor(&config.Config{})
+	registerTranscriptionProvider(t, s, provider, "claude-asr", upstream.URL, "upstream-key")
+	w := httptest.NewRecorder()
+	s.engine.ServeHTTP(w, transcriptionRequest(t, url.Values{"model": {"claude-asr"}}, "clip.wav", "audio"))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("got %d %s, want 400", w.Code, w.Body)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls for claude route, got %d", calls.Load())
+	}
+}
+
+func TestAudioTranscriptionGeminiFromProtocolPayloadRules(t *testing.T) {
+	var gotTemp float64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -287,37 +393,30 @@ func TestAudioTranscriptionGeminiInteractions(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		audio := ojson.GetBytesNoCopy(data, "input.0.content.1")
-		if r.URL.Path != "/v1beta/interactions" || audio.Get("type").String() != "audio" ||
-			audio.Get("mime_type").String() != "audio/wav" ||
-			audio.Get("data").String() != base64.StdEncoding.EncodeToString([]byte("audio")) {
-			t.Errorf("unexpected Interactions request: %s %s", r.URL.Path, data)
-		}
-		_, _ = io.WriteString(w, `{"id":"i1","status":"completed","steps":[
-			{"type":"model_output","content":[{"type":"text","text":"bonjour"}]}
-		]}`)
+		gotTemp = ojson.GetBytesNoCopy(data, "generationConfig.temperature").Float()
+		_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"bonjour"}]},"finishReason":"STOP"}]}`)
 	}))
 	defer upstream.Close()
 	s := newTestServer(t)
-	provider := executor.NewGeminiInteractionsExecutor(&config.Config{})
-	registerTranscriptionProvider(
-		t,
-		s,
-		provider,
-		"interactions-asr",
-		upstream.URL,
-		"upstream-key",
-	)
+	cfg := &config.Config{
+		Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{
+				{
+					Models: []config.PayloadModelRule{{Name: "chat-asr", Protocol: "gemini", FromProtocol: "openai-transcription"}},
+					Params: map[string]any{"generationConfig.temperature": 0.9},
+				},
+			},
+		},
+	}
+	s.handlers.AuthManager.SetConfig(cfg)
+	registerTranscriptionProvider(t, s, executor.NewGeminiExecutor(cfg), "chat-asr", upstream.URL, "upstream-key")
 	w := httptest.NewRecorder()
-	req := transcriptionRequest(
-		t,
-		url.Values{"model": {"interactions-asr"}},
-		"clip.wav",
-		"audio",
-	)
-	s.engine.ServeHTTP(w, req)
+	s.engine.ServeHTTP(w, transcriptionRequest(t, url.Values{"model": {"chat-asr"}, "temperature": {"0.2"}}, "clip.wav", "audio"))
 	if w.Code != http.StatusOK || w.Body.String() != `{"text":"bonjour"}` {
 		t.Fatalf("got %d %s", w.Code, w.Body)
+	}
+	if gotTemp != 0.9 {
+		t.Fatalf("generationConfig.temperature = %v, want 0.9", gotTemp)
 	}
 }
 

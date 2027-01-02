@@ -2,7 +2,10 @@
 package transcription
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"mime"
 	"net/http"
 	"path/filepath"
@@ -20,9 +23,69 @@ const (
 	MaxBodyBytes = MaxFileBytes + (1 << 20) // Allow multipart headers and text fields.
 )
 
+// Mode identifies whether a transcription request executed via native multipart
+// transcription or via an adapted chat completion.
+type Mode string
+
+const (
+	ModeNative Mode = "native"
+	ModeChat   Mode = "chat"
+)
+
+type modeCallbackKey struct{}
+
+// WithModeCallback returns a child context notified with the execution mode of
+// each transcription attempt.
+func WithModeCallback(ctx context.Context, callback func(Mode)) context.Context {
+	if ctx == nil || callback == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, modeCallbackKey{}, callback)
+}
+
+// ReportMode notifies any callback attached via WithModeCallback.
+func ReportMode(ctx context.Context, mode Mode) {
+	if ctx == nil {
+		return
+	}
+	if cb, ok := ctx.Value(modeCallbackKey{}).(func(Mode)); ok && cb != nil {
+		cb(mode)
+	}
+}
+
 // Native marks executors that can try the multipart endpoint themselves.
 type Native interface {
 	SupportsAudioTranscriptions() bool
+}
+
+// PayloadAudioFormat extracts the normalized audio format from an internal
+// transcription JSON payload.
+func PayloadAudioFormat(payload []byte) string {
+	file := util.ParseGJSONBytesNoCopy(payload).Get("file")
+	return AudioFormat(file.Get("filename").String(), file.Get("content_type").String())
+}
+
+// ValidateChatRoute rejects target routes that drop input_audio or cannot
+// preserve the uploaded audio format accurately.
+func ValidateChatRoute(provider string, toFormat translator.Format, audioFormat string) error {
+	if strings.EqualFold(strings.TrimSpace(provider), "devin") {
+		return errors.New("provider devin does not support audio transcription")
+	}
+	switch toFormat {
+	case translator.FormatOpenAI, translator.FormatGemini, translator.FormatAntigravity, translator.FormatCodex:
+		return nil
+	case translator.FormatInteractions:
+		// The Interactions request translator only maps wav, mp3, and flac accurately;
+		// other formats fall back to audio/mpeg.
+		switch strings.ToLower(strings.TrimSpace(audioFormat)) {
+		case "wav", "mp3", "flac":
+			return nil
+		default:
+			return fmt.Errorf("audio format %q is not supported on the interactions route (supported: wav, mp3, flac)", audioFormat)
+		}
+	default:
+		return fmt.Errorf("target format %q does not support audio transcription", toFormat)
+	}
 }
 
 func AudioFormat(filename, contentType string) string {
@@ -88,6 +151,16 @@ func ChatRequest(req executor.Request, opts executor.Options) (executor.Request,
 		return req, opts, err
 	}
 	req.Payload, opts.OriginalRequest = payload, payload
+	if opts.SourceFormat != "" {
+		meta := maps.Clone(opts.Metadata)
+		if meta == nil {
+			meta = make(map[string]any, 1)
+		}
+		if _, exists := meta[executor.PayloadFromProtocolMetadataKey]; !exists {
+			meta[executor.PayloadFromProtocolMetadataKey] = opts.SourceFormat.String()
+		}
+		opts.Metadata = meta
+	}
 	opts.SourceFormat, opts.ResponseFormat = translator.FormatOpenAI, translator.FormatOpenAI
 	opts.Headers = opts.Headers.Clone()
 	if opts.Headers == nil {

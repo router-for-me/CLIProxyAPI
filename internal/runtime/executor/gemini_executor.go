@@ -222,7 +222,7 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 
 	_ = doc.Delete("session_id")
 
-	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
+	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), helps.PayloadFromProtocol(opts), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	if isCompactionSummary {
 		if errTools := validateGeminiCompactionTools(doc); errTools != nil {
 			return resp, errTools
@@ -423,7 +423,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 
 	_ = doc.Delete("session_id")
 
-	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
+	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), helps.PayloadFromProtocol(opts), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	body = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(body, to.String())
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(body))
@@ -935,7 +935,7 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 	}
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
-	fromProtocol := opts.SourceFormat.String()
+	fromProtocol := helps.PayloadFromProtocol(opts)
 	sanitizeGeminiInteractionsUnsupportedInputIDsDoc(auth, doc)
 	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
 	continuation := helps.PrepareAntigravityInteractionsDoc(auth, req, opts, targetName, doc)
@@ -1028,7 +1028,7 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 	}
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
-	fromProtocol := opts.SourceFormat.String()
+	fromProtocol := helps.PayloadFromProtocol(opts)
 	sanitizeGeminiInteractionsUnsupportedInputIDsDoc(auth, doc)
 	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
 	continuation := helps.PrepareAntigravityInteractionsDoc(auth, req, opts, targetName, doc)

@@ -100,7 +100,7 @@ func (e *MetaExecutor) prepareResponsesRequest(ctx context.Context, auth *clipro
 	helps.NormalizeCodexToolIntegerTypesDoc(doc, opts.Headers, extraCodexUAs...)
 	helps.EnsureMetaMuseToolNamespaceDoc(doc)
 
-	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, e.Identifier(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
+	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, e.Identifier(), helps.PayloadFromProtocol(opts), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	effectiveModel := strings.TrimSpace(doc.Get("model").String())
 	if effectiveModel == "" {
 		effectiveModel = baseModel
