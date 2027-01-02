@@ -468,6 +468,10 @@ func (h *Host) commitExecutorState(
 }
 
 func newExecutorAdapterRegistration(h *Host, record capabilityRecord, provider string, executor pluginapi.ProviderExecutor) executorRegistration {
+	caps := record.plugin.Capabilities
+	if caps.Executor == nil {
+		caps.Executor = executor
+	}
 	return executorRegistration{
 		provider: provider,
 		adapter: &executorAdapter{
@@ -478,8 +482,10 @@ func newExecutorAdapterRegistration(h *Host, record capabilityRecord, provider s
 			provider:          provider,
 			usageExecutorType: helps.PluginExecutorType(record.id),
 			executor:          executor,
-			inputFormats:      normalizeExecutorFormats(record.plugin.Capabilities.ExecutorInputFormats),
-			outputFormats:     normalizeExecutorFormats(record.plugin.Capabilities.ExecutorOutputFormats),
+			inputFormats:      normalizeExecutorFormats(caps.ExecutorInputFormats),
+			outputFormats:     normalizeExecutorFormats(caps.ExecutorOutputFormats),
+			supportsAntigravityCrossAccountSignatureScrubbing: executorSupportsAntigravityCrossAccountSignatureScrubbing(caps),
+			reportsAntigravityBusinessAttempt:                 executorReportsAntigravityBusinessAttempt(caps),
 		},
 	}
 }
@@ -772,18 +778,25 @@ func (h *Host) modelProvidersForPlugin(pluginID string) []string {
 }
 
 type executorAdapter struct {
-	host              *Host
-	pluginID          string
-	path              string
-	version           string
-	provider          string
-	homeAuthProvider  string
-	homePlugin        *loadedPlugin
-	usageExecutorType string
-	executor          pluginapi.ProviderExecutor
-	inputFormats      []sdktranslator.Format
-	outputFormats     []sdktranslator.Format
+	host                                              *Host
+	pluginID                                          string
+	path                                              string
+	version                                           string
+	provider                                          string
+	homeAuthProvider                                  string
+	homePlugin                                        *loadedPlugin
+	usageExecutorType                                 string
+	executor                                          pluginapi.ProviderExecutor
+	inputFormats                                      []sdktranslator.Format
+	outputFormats                                     []sdktranslator.Format
+	supportsAntigravityCrossAccountSignatureScrubbing bool
+	reportsAntigravityBusinessAttempt                 bool
 }
+
+var (
+	_ coreauth.AntigravitySignatureScrubbingExecutor = (*executorAdapter)(nil)
+	_ coreauth.AntigravityBusinessAttemptReporter    = (*executorAdapter)(nil)
+)
 
 func (a *executorAdapter) Identifier() string {
 	if a == nil {
@@ -793,6 +806,14 @@ func (a *executorAdapter) Identifier() string {
 		return a.homeAuthProvider
 	}
 	return a.provider
+}
+
+func (a *executorAdapter) SupportsAntigravityCrossAccountSignatureScrubbing() bool {
+	return a != nil && a.supportsAntigravityCrossAccountSignatureScrubbing
+}
+
+func (a *executorAdapter) ReportsAntigravityBusinessAttempt() bool {
+	return a != nil && a.reportsAntigravityBusinessAttempt
 }
 
 func (a *executorAdapter) UsageExecutorType() string {
