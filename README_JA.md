@@ -95,10 +95,6 @@ PackyCodeは当ソフトウェアのユーザーに特別割引を提供して�
 <td>kedaya.ai は、安定性と効率性に優れた AI モデル API 中継サービスプロバイダーです。Claude、GPT、Gemini、Grok、Antigravity、DeepSeek などの主要モデルをカバーし、OpenAI（Responses を含む）、Anthropic、Gemini のネイティブプロトコルに対応しているため、CLIProxyAPI、Claude Code、Codex、Gemini CLI、Grok CLI などのクライアントにシームレスに接続できます。OpenAI および Grok モデルの価格は、最安で公式価格の 0.1% から！専用リンク：<a href="https://kedaya.ai/register?aff=824X8RAHCYXM">https://kedaya.ai/register?aff=824X8RAHCYXM</a></td>
 </tr>
 <tr>
-<td width="180"><a href="https://api.10dianai.com/sign-up?aff=M7Gn"><img src="./assets/10dian-api.png" alt="10dian-API" width="150"></a></td>
-<td><strong>10dian-API</strong><br>ひとつのキーで、世界中の AI を呼び出そう！<br>10dian-API は主要な AI モデルとプロトコルをひとつの API にまとめ、一般的なクライアントから利用できます。個人開発者や AI 愛好家もチームと同じ条件で利用でき、多数の同時リクエストでも安定して接続できます。料金は手頃で、課金倍率も公開しています。選んだモデルが別のモデルにすり替わることはありません。複数のチャージ方法に加え、主要な AI サブスクリプションの支払い代行にも対応しています。<br>👉 <a href="https://api.10dianai.com/sign-up?aff=M7Gn">登録はこちら</a></td>
-</tr>
-<tr>
 <td width="180"><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/modelgo-white.svg"><img src="./assets/modelgo-black.svg" alt="ModelGo" width="150"></picture></a></td>
 <td><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme">ModelGo</a> は、1 つの API キーで Claude、GPT、Gemini、DeepSeek などの人気モデルから、画像・音声・動画に対応した最新のマルチモーダルモデルまで利用できる AI モデル統合プラットフォームです。OpenAI と Anthropic の両 API に対応し、Claude Code、Codex、Cursor などのツールとシームレスに連携できます。サービス稼働率は 99.99% で、技術サポートは 24 時間 365 日対応です。ダッシュボードでは API 呼び出しごとの料金を確認し、予算や利用額の上限を管理できます。🎁 登録すると DeepSeek V4.1 Flash の最新版（1214）を半額で利用でき、初回チャージで最大 25 米ドルのボーナスも受け取れます。</td>
 </tr>

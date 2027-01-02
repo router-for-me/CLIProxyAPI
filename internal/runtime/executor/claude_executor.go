@@ -219,7 +219,52 @@ func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel stri
 	for k := len(droppedMessages) - 1; k >= 0; k-- {
 		_ = doc.Delete(fmt.Sprintf("messages.%d", droppedMessages[k]))
 	}
+	if len(droppedMessages) > 0 {
+		mergeAdjacentClaudeMessagesDoc(doc)
+	}
 	return report, modified
+}
+
+func mergeAdjacentClaudeMessagesDoc(doc *ojson.Doc) {
+	messages := doc.Get("messages")
+	if !messages.IsArray() {
+		return
+	}
+	turns := messages.Array()
+	if len(turns) < 2 {
+		return
+	}
+	hasAdjacent := false
+	for i := 1; i < len(turns); i++ {
+		prevRole := turns[i-1].Get("role").String()
+		curRole := turns[i].Get("role").String()
+		if prevRole == curRole && (curRole == "user" || curRole == "assistant") {
+			hasAdjacent = true
+			break
+		}
+	}
+	if !hasAdjacent {
+		return
+	}
+	out := make([][]byte, 0, len(turns))
+	acc := translatorcommon.NewClaudeMessageAccumulator(len(turns))
+	flushAcc := func() {
+		if items := acc.Messages(); len(items) > 0 {
+			out = append(out, items...)
+			acc = translatorcommon.NewClaudeMessageAccumulator(len(turns))
+		}
+	}
+	for _, turn := range turns {
+		role := turn.Get("role").String()
+		if role == "user" || role == "assistant" {
+			acc.Append([]byte(turn.Raw))
+			continue
+		}
+		flushAcc()
+		out = append(out, []byte(turn.Raw))
+	}
+	flushAcc()
+	_ = doc.SetRawBytes("messages", translatorcommon.JoinRawArray(out))
 }
 
 // Anthropic rejects zero-length text blocks. Other Messages gateways own their

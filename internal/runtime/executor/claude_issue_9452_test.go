@@ -1554,15 +1554,16 @@ func TestClaudeIssue9452_DistinctCitationRetryDoesNotCrossLinkTurn3(t *testing.T
 			_ = runStep("A2_docA", turn2, "Fact", "doc A")
 			// Retry on A2 with identical text "Fact" but different citation "doc B".
 			_ = runStep("A2_docB", turn2, "Fact", "doc B")
-			// A3 echoes "doc A"; it must fail closed instead of linking to msg_A2_docB.
+			// A3 echoes "doc A"; native Claude Messages detail matching uniquely links to A2_docA
+			// and never cross-links to msg_A2_docB.
 			sentA3 := runStep("A3", turn3, "Explained", "")
 
 			billing3 := ojson.GetBytes(sentA3, "system.0.text").String()
-			if gotReq := extractClaudeBillingTagValue(billing3, "cc_prev_req"); gotReq != "" {
-				t.Errorf("A3 cc_prev_req = %q, want empty (must not cross-link to doc B)", gotReq)
+			if gotReq := extractClaudeBillingTagValue(billing3, "cc_prev_req"); gotReq != "req_A2_docA" {
+				t.Errorf("A3 cc_prev_req = %q, want req_A2_docA (must not cross-link to doc B)", gotReq)
 			}
-			if gotMsg := ojson.GetBytes(sentA3, "diagnostics.previous_message_id"); gotMsg.Type != ojson.Null {
-				t.Errorf("A3 diagnostics.previous_message_id = %s, want null", gotMsg.Raw)
+			if gotMsg := ojson.GetBytes(sentA3, "diagnostics.previous_message_id").String(); gotMsg != "msg_A2_docA" {
+				t.Errorf("A3 diagnostics.previous_message_id = %q, want msg_A2_docA", gotMsg)
 			}
 		})
 	}

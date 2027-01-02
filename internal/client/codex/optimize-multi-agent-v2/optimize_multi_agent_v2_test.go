@@ -390,8 +390,7 @@ func TestOptimizeCodexMultiAgentV2RequestSkipsPreparedToolRefresh(t *testing.T) 
 	request.Header.Set("User-Agent", "codex_cli_rs/0.144.1")
 	ginContext, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ginContext.Request = request
-	ginContext.Set(CodexMultiAgentV2ToolsPreparedContextKey, true)
-	ctx := context.WithValue(context.Background(), "gin", ginContext)
+	ctx := WithToolPreparation(context.WithValue(t.Context(), "gin", ginContext), nil, true, false)
 
 	payload := []byte(`{"tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","description":"Available model overrides (optional; inherited parent model is preferred):
 - old-model: Old model.
@@ -1160,7 +1159,7 @@ func TestOptimizeCodexMultiAgentV2RequestRenamesIncrementalCollaborationNamespac
 			t.Fatalf("prepared message.encrypted was not removed: %s", encrypted.Raw)
 		}
 
-		ginCtx.Set(CodexMultiAgentV2ToolsPreparedContextKey, true)
+		ctx = WithToolPreparation(ctx, nil, true, false)
 		got, optimized := OptimizeCodexMultiAgentV2Request(ctx, nil, preparedPayload, cfg)
 		if !optimized {
 			t.Fatal("prepared collaboration.send_message was not marked optimized")

@@ -115,6 +115,128 @@ func buildResponsesWebSearchCallItemWithStatus(claudeToolUseID, query, status st
 
 type webSearchResultLookupContextKey struct{}
 
+type synthesizedWebSearchRecorderKey struct{}
+
+// WithSynthesizedWebSearchRecorder attaches a request-scoped callback invoked
+// whenever Responses -> Claude request translation synthesizes an empty
+// web_search_tool_result block solely to close a paused (in_progress)
+// web_search_call before a following user turn, scoped by assistant ordinal.
+func WithSynthesizedWebSearchRecorder(ctx context.Context, record func(assistantOrdinal int, toolUseID string)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, synthesizedWebSearchRecorderKey{}, record)
+}
+
+func recordSynthesizedWebSearchFor(ctx context.Context, assistantOrdinal int, toolUseID string) {
+	if ctx == nil || assistantOrdinal < 0 || toolUseID == "" {
+		return
+	}
+	if record, ok := ctx.Value(synthesizedWebSearchRecorderKey{}).(func(int, string)); ok && record != nil {
+		record(assistantOrdinal, toolUseID)
+	}
+}
+
+type preStripAssistantContentRecorderKey struct{}
+
+// WithPreStripAssistantContentRecorder attaches a callback invoked when
+// Responses -> Claude request translation strips web_search citations from an
+// assistant turn because a search in that turn lacked results, passing the
+// 0-based assistant message ordinal and the pre-strip content array JSON.
+func WithPreStripAssistantContentRecorder(ctx context.Context, record func(assistantOrdinal int, preStripContentJSON []byte)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, preStripAssistantContentRecorderKey{}, record)
+}
+
+func recordPreStripAssistantContentFor(ctx context.Context, assistantOrdinal int, preStripContentJSON []byte) {
+	if ctx == nil || assistantOrdinal < 0 || len(preStripContentJSON) == 0 {
+		return
+	}
+	if record, ok := ctx.Value(preStripAssistantContentRecorderKey{}).(func(int, []byte)); ok && record != nil {
+		record(assistantOrdinal, preStripContentJSON)
+	}
+}
+
+// DeferredWebSearchMove describes a paused web_search_call that Responses ->
+// Claude request translation relocated out of an earlier assistant message
+// across an intervening tool_result turn into a later continuation assistant
+// message.
+type DeferredWebSearchMove struct {
+	SourceAssistantOrdinal int
+	SourceBlockOffset      int
+	SourceOrder            int
+	TargetAssistantOrdinal int
+	TargetBlockOffset      int
+	ToolUseID              string
+	ServerToolUseRaw       []byte
+}
+
+type webSearchQueryConflictRecorderKey struct{}
+
+// WithWebSearchQueryConflictRecorder attaches (or clears when nil) a
+// request-scoped callback invoked when folded in_progress -> completed
+// web_search_call items for the same ID carry conflicting non-empty queries.
+func WithWebSearchQueryConflictRecorder(ctx context.Context, record func(assistantOrdinal int)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, webSearchQueryConflictRecorderKey{}, record)
+}
+
+func recordWebSearchQueryConflictFor(ctx context.Context, assistantOrdinal int) {
+	if ctx == nil || assistantOrdinal < 0 {
+		return
+	}
+	if record, ok := ctx.Value(webSearchQueryConflictRecorderKey{}).(func(int)); ok && record != nil {
+		record(assistantOrdinal)
+	}
+}
+
+type cacheBackfilledWebSearchRecorderKey struct{}
+
+// WithCacheBackfilledWebSearchRecorder attaches (or clears when nil) a
+// request-scoped callback invoked when a completed web_search_call without
+// inline results has its web_search_tool_result backfilled from the search cache.
+func WithCacheBackfilledWebSearchRecorder(ctx context.Context, record func(assistantOrdinal int, toolUseID string)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, cacheBackfilledWebSearchRecorderKey{}, record)
+}
+
+func recordCacheBackfilledWebSearchFor(ctx context.Context, assistantOrdinal int, toolUseID string) {
+	if ctx == nil || assistantOrdinal < 0 || toolUseID == "" {
+		return
+	}
+	if record, ok := ctx.Value(cacheBackfilledWebSearchRecorderKey{}).(func(int, string)); ok && record != nil {
+		record(assistantOrdinal, toolUseID)
+	}
+}
+
+type deferredWebSearchMoveRecorderKey struct{}
+
+// WithDeferredWebSearchMoveRecorder attaches (or clears when nil) a
+// request-scoped callback invoked when Responses -> Claude request translation
+// relocates a deferred web_search_call across an intervening tool_result turn.
+func WithDeferredWebSearchMoveRecorder(ctx context.Context, record func(DeferredWebSearchMove)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, deferredWebSearchMoveRecorderKey{}, record)
+}
+
+func deferredWebSearchMoveRecorderFor(ctx context.Context) func(DeferredWebSearchMove) {
+	if ctx == nil {
+		return nil
+	}
+	if record, ok := ctx.Value(deferredWebSearchMoveRecorderKey{}).(func(DeferredWebSearchMove)); ok {
+		return record
+	}
+	return nil
+}
+
 // WithWebSearchResultLookup attaches a request-scoped lookup that restores
 // cached Claude web_search_tool_result content for a given server_tool_use id
 // when a Responses web_search_call item arrives without results.
@@ -158,6 +280,10 @@ func convertResponsesWebSearchCallToClaudeBlocksWithQuery(item ojson.Result, fal
 }
 
 func convertResponsesWebSearchCallToClaudeBlocksWithContext(ctx context.Context, item ojson.Result, fallbackQuery string, withResult bool) [][]byte {
+	return convertResponsesWebSearchCallToClaudeBlocksWithOrdinal(ctx, item, fallbackQuery, withResult, -1)
+}
+
+func convertResponsesWebSearchCallToClaudeBlocksWithOrdinal(ctx context.Context, item ojson.Result, fallbackQuery string, withResult bool, assistantOrdinal int) [][]byte {
 	toolUseID := claudeWebSearchToolUseID(strings.TrimSpace(item.Get("id").String()))
 	if toolUseID == "" {
 		return nil
@@ -180,11 +306,23 @@ func convertResponsesWebSearchCallToClaudeBlocksWithContext(ctx context.Context,
 	resultDoc := ojson.NewDocString(`{"type":"web_search_tool_result","tool_use_id":"","content":[]}`)
 	_ = resultDoc.Set("tool_use_id", toolUseID)
 	content := responsesWebSearchResultsToClaude(item.Get("results"))
+	cacheFilled := false
 	if len(content) == 0 {
-		content = lookupWebSearchResultFor(ctx, toolUseID)
+		if cached := lookupWebSearchResultFor(ctx, toolUseID); len(cached) > 0 {
+			content = cached
+			cacheFilled = true
+		}
 	}
 	if len(content) > 0 {
 		_ = resultDoc.SetRawBytes("content", content)
+	}
+	if responsesWebSearchItemIsPaused(item) {
+		// Record before/regardless of cache backfill: a paused in_progress item
+		// closed only because a user turn followed must stay distinguishable
+		// from a real continuation result in continuity lineage.
+		recordSynthesizedWebSearchFor(ctx, assistantOrdinal, toolUseID)
+	} else if cacheFilled {
+		recordCacheBackfilledWebSearchFor(ctx, assistantOrdinal, toolUseID)
 	}
 	return [][]byte{useDoc.Bytes(), resultDoc.Bytes()}
 }
@@ -205,8 +343,13 @@ type responsesWebSearchHistory struct {
 	boundaryAfter []bool
 	// skip marks paused items that a later continuation item replaces.
 	skip map[int]bool
+	// relocatedTo maps each skipped paused item index to its replacing item index.
+	relocatedTo map[int]int
 	// pausedQuery carries the paused item's query to its continuation item.
 	pausedQuery map[int]string
+	// queryConflict marks target items whose folded paused chain had conflicting
+	// non-empty queries.
+	queryConflict map[int]bool
 }
 
 func responsesWebSearchItemIsPaused(item ojson.Result) bool {
@@ -230,7 +373,9 @@ func scanResponsesWebSearchHistory(items []ojson.Result) responsesWebSearchHisto
 	history := responsesWebSearchHistory{
 		boundaryAfter: make([]bool, len(items)),
 		skip:          map[int]bool{},
+		relocatedTo:   map[int]int{},
 		pausedQuery:   map[int]string{},
+		queryConflict: map[int]bool{},
 	}
 	boundary := false
 	for index := len(items) - 1; index >= 0; index-- {
@@ -253,12 +398,37 @@ func scanResponsesWebSearchHistory(items []ojson.Result) responsesWebSearchHisto
 			}
 			if items[next].Get("type").String() == "web_search_call" && strings.TrimSpace(items[next].Get("id").String()) == id {
 				history.skip[index] = true
+				history.relocatedTo[index] = next
 				query := responsesWebSearchCallQuery(item)
-				if previous, ok := history.pausedQuery[index]; ok && query == "" {
-					query = previous
+				if previous, ok := history.pausedQuery[index]; ok {
+					if previous != "" && query != "" && previous != query {
+						history.queryConflict[next] = true
+					}
+					if query == "" {
+						query = previous
+					}
+				}
+				if history.queryConflict[index] {
+					history.queryConflict[next] = true
+				}
+				nextQuery := responsesWebSearchCallQuery(items[next])
+				if query != "" && nextQuery != "" && query != nextQuery {
+					history.queryConflict[next] = true
 				}
 				history.pausedQuery[next] = query
 				break
+			}
+		}
+	}
+	// Flatten chained skipped pauses in a single reverse pass so lookups are O(1).
+	for index := len(items) - 1; index >= 0; index-- {
+		if target, ok := history.relocatedTo[index]; ok {
+			if finalTarget, okChain := history.relocatedTo[target]; okChain {
+				history.relocatedTo[index] = finalTarget
+				target = finalTarget
+			}
+			if history.queryConflict[index] {
+				history.queryConflict[target] = true
 			}
 		}
 	}
@@ -270,15 +440,19 @@ func (h responsesWebSearchHistory) claudeBlocks(index int, item ojson.Result) []
 }
 
 func (h responsesWebSearchHistory) claudeBlocksWithContext(ctx context.Context, index int, item ojson.Result) [][]byte {
+	return h.claudeBlocksWithOrdinal(ctx, index, item, -1)
+}
+
+func (h responsesWebSearchHistory) claudeBlocksWithOrdinal(ctx context.Context, index int, item ojson.Result, assistantOrdinal int) [][]byte {
 	if h.skip[index] {
 		return nil
 	}
 	query := h.pausedQuery[index]
 	tail := index >= len(h.boundaryAfter) || !h.boundaryAfter[index]
 	if responsesWebSearchItemIsPaused(item) && tail {
-		return convertResponsesWebSearchCallToClaudeBlocksWithContext(ctx, item, query, false)
+		return convertResponsesWebSearchCallToClaudeBlocksWithOrdinal(ctx, item, query, false, assistantOrdinal)
 	}
-	return convertResponsesWebSearchCallToClaudeBlocksWithContext(ctx, item, query, true)
+	return convertResponsesWebSearchCallToClaudeBlocksWithOrdinal(ctx, item, query, true, assistantOrdinal)
 }
 
 // responsesWebSearchCallQuery reads the query from a Responses web_search_call,

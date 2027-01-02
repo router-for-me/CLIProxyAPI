@@ -24,6 +24,7 @@ type claudeDiagnosticsRequestState struct {
 	matchHistoryLineage   bool
 	sentPreviousMessageID string
 	sentPreviousRequestID string
+	sentPreviousGroupID   uint64
 	isReplay              bool
 	replayBaseSequence    uint64
 }
@@ -48,6 +49,7 @@ func injectClaudeDiagnosticsWithContinuityDoc(doc *ojson.Doc, cCtx helps.ClaudeC
 		state.matchHistoryLineage = cCtx.MatchHistoryLineage
 		state.sentPreviousMessageID = cCtx.PreviousMessageID
 		state.sentPreviousRequestID = cCtx.PreviousRequestID
+		state.sentPreviousGroupID = cCtx.ParentGroupID
 		state.isReplay = cCtx.IsReplay
 		state.replayBaseSequence = cCtx.ReplayBaseSequence
 	}
@@ -115,25 +117,38 @@ func commitClaudeContinuity(state claudeDiagnosticsRequestState, messageID, requ
 }
 
 func commitClaudeContinuityWithResponse(state claudeDiagnosticsRequestState, messageID, requestID, responseContentHash, responseDetailHash string) {
+	commitClaudeContinuityWithLineageResponse(state, messageID, requestID, helps.ClaudeContinuityResponseLineageHashes{
+		ContentHash: responseContentHash,
+		DetailHash:  responseDetailHash,
+	}, false, false)
+}
+
+func commitClaudeContinuityWithLineageResponse(state claudeDiagnosticsRequestState, messageID, requestID string, hashes helps.ClaudeContinuityResponseLineageHashes, responseDropsDetail, responseUsedOpenAI bool) {
 	if state.hasCounters || state.skipMessageIDCommit || state.requestHash != "" || state.isReplay || state.matchHistoryLineage {
 		helps.CommitClaudeContinuityWithRequest(helps.ClaudeContinuityCommitOptions{
-			Key:                   state.key,
-			Sequence:              state.sequence,
-			MessageID:             messageID,
-			RequestID:             requestID,
-			PromptID:              state.promptID,
-			PromptIndex:           state.promptIndex,
-			TurnIndex:             state.turnIndex,
-			CommitCounters:        state.hasCounters,
-			CommitMessageID:       !state.skipMessageIDCommit,
-			RequestHash:           state.requestHash,
-			ResponseContentHash:   responseContentHash,
-			ResponseDetailHash:    responseDetailHash,
-			MatchHistoryLineage:   state.matchHistoryLineage,
-			SentPreviousMessageID: state.sentPreviousMessageID,
-			SentPreviousRequestID: state.sentPreviousRequestID,
-			IsReplay:              state.isReplay,
-			ReplayBaseSequence:    state.replayBaseSequence,
+			Key:                         state.key,
+			Sequence:                    state.sequence,
+			MessageID:                   messageID,
+			RequestID:                   requestID,
+			PromptID:                    state.promptID,
+			PromptIndex:                 state.promptIndex,
+			TurnIndex:                   state.turnIndex,
+			CommitCounters:              state.hasCounters,
+			CommitMessageID:             !state.skipMessageIDCommit,
+			RequestHash:                 state.requestHash,
+			ResponseContentHash:         hashes.ContentHash,
+			ResponseOpenAIHash:          hashes.OpenAIHash,
+			ResponseResponsesHash:       hashes.ResponsesHash,
+			ResponseDetailHash:          hashes.DetailHash,
+			ResponseResponsesDetailHash: hashes.ResponsesDetailHash,
+			ResponseDropsDetail:         responseDropsDetail,
+			ResponseUsedOpenAI:          responseUsedOpenAI,
+			MatchHistoryLineage:         state.matchHistoryLineage,
+			SentPreviousMessageID:       state.sentPreviousMessageID,
+			SentPreviousRequestID:       state.sentPreviousRequestID,
+			SentPreviousGroupID:         state.sentPreviousGroupID,
+			IsReplay:                    state.isReplay,
+			ReplayBaseSequence:          state.replayBaseSequence,
 		})
 		return
 	}
@@ -232,13 +247,24 @@ func syncClaudeSentPredecessorFromFinalDoc(state *claudeDiagnosticsRequestState,
 	if state == nil || state.key == "" || doc == nil {
 		return
 	}
+	origMsgID := state.sentPreviousMessageID
+	origReqID := state.sentPreviousRequestID
 	if prevMsg := doc.Get("diagnostics.previous_message_id"); prevMsg.Type == ojson.String {
-		state.sentPreviousMessageID = strings.TrimSpace(prevMsg.String())
+		state.sentPreviousMessageID = strings.Clone(strings.TrimSpace(prevMsg.String()))
 	} else {
 		state.sentPreviousMessageID = ""
 	}
 	finalPrevReq, _ := extractClaudeBillingTagsDoc(doc)
 	state.sentPreviousRequestID = strings.TrimSpace(finalPrevReq)
+	msgChanged := state.sentPreviousMessageID != origMsgID
+	reqChanged := state.sentPreviousRequestID != origReqID
+	// Preserve the verified parent group when payload filtering only drops one
+	// predecessor field and leaves the remaining non-empty ID untouched.
+	if (state.sentPreviousMessageID == "" && state.sentPreviousRequestID == "") ||
+		(msgChanged && state.sentPreviousMessageID != "") ||
+		(reqChanged && state.sentPreviousRequestID != "") {
+		state.sentPreviousGroupID = 0
+	}
 }
 
 func isClaudeTerminalSSEEvent(rawEvent []byte) bool {

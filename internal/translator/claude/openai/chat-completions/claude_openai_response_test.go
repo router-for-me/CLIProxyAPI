@@ -1018,3 +1018,85 @@ func TestConvertClaudeResponseToOpenAI_StreamToolCallWithoutArgumentsGetsEmptyOb
 		})
 	}
 }
+
+func TestConvertClaudeResponseToOpenAI_PreservesInitialToolInputWithoutDeltas(t *testing.T) {
+	ctx := context.Background()
+	events := []string{
+		`{"type":"message_start","message":{"id":"msg_init","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_init","name":"lookup","input":{"q":"go"}}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}`,
+		`{"type":"message_stop"}`,
+	}
+
+	t.Run("stream", func(t *testing.T) {
+		var param any
+		var args strings.Builder
+		for _, ev := range events {
+			for _, chunk := range ConvertClaudeResponseToOpenAI(ctx, "claude-sonnet-5-5", nil, nil, []byte("data: "+ev), &param) {
+				if tc := ojson.GetBytesNoCopy(chunk, "choices.0.delta.tool_calls.0.function.arguments"); tc.Exists() {
+					args.WriteString(tc.String())
+				}
+			}
+		}
+		if args.String() != `{"q":"go"}` {
+			t.Fatalf("stream arguments = %q, want {\"q\":\"go\"}", args.String())
+		}
+	})
+
+	t.Run("non_stream", func(t *testing.T) {
+		var raw bytes.Buffer
+		for _, ev := range events {
+			raw.WriteString("data: ")
+			raw.WriteString(ev)
+			raw.WriteString("\n\n")
+		}
+		out := ConvertClaudeResponseToOpenAINonStream(ctx, "claude-sonnet-5-5", nil, nil, raw.Bytes(), nil)
+		if got := ojson.GetBytesNoCopy(out, "choices.0.message.tool_calls.0.function.arguments").String(); got != `{"q":"go"}` {
+			t.Fatalf("non-stream arguments = %q, want {\"q\":\"go\"} (out=%s)", got, string(out))
+		}
+	})
+}
+
+func TestConvertClaudeResponseToOpenAI_PreservesInitialTextWithoutDeltas(t *testing.T) {
+	ctx := context.Background()
+	events := []string{
+		`{"type":"message_start","message":{"id":"msg_txt","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Look "}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"lookup","input":{"q":"go"}}}`,
+		`{"type":"content_block_stop","index":1}`,
+		`{"type":"content_block_start","index":2,"content_block":{"type":"text","text":"up"}}`,
+		`{"type":"content_block_stop","index":2}`,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}`,
+		`{"type":"message_stop"}`,
+	}
+
+	t.Run("stream", func(t *testing.T) {
+		var param any
+		var textBuf strings.Builder
+		for _, ev := range events {
+			for _, chunk := range ConvertClaudeResponseToOpenAI(ctx, "claude-sonnet-5-5", nil, nil, []byte("data: "+ev), &param) {
+				if c := ojson.GetBytesNoCopy(chunk, "choices.0.delta.content"); c.Exists() && c.Type == ojson.String {
+					textBuf.WriteString(c.String())
+				}
+			}
+		}
+		if textBuf.String() != "Look up" {
+			t.Fatalf("stream text = %q, want %q", textBuf.String(), "Look up")
+		}
+	})
+
+	t.Run("non_stream", func(t *testing.T) {
+		var raw bytes.Buffer
+		for _, ev := range events {
+			raw.WriteString("data: ")
+			raw.WriteString(ev)
+			raw.WriteString("\n\n")
+		}
+		out := ConvertClaudeResponseToOpenAINonStream(ctx, "claude-sonnet-5-5", nil, nil, raw.Bytes(), nil)
+		if got := ojson.GetBytesNoCopy(out, "choices.0.message.content").String(); got != "Look up" {
+			t.Fatalf("non-stream content = %q, want %q (out=%s)", got, "Look up", string(out))
+		}
+	})
+}

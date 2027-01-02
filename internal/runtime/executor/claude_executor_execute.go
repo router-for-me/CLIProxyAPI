@@ -86,6 +86,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 
 	continuityCtx := &helps.ClaudeContinuityContext{}
 	ctx = helps.WithClaudeContinuityContext(ctx, continuityCtx)
+	ctx = helps.WithClaudeContinuityFormat(ctx, from)
 	ctx = helps.WithIncomingHeaders(ctx, incomingHeaders)
 	ctx = helps.WithClaudeExecutionMetadata(ctx, helps.ClaudeRequestHasExecutionMetadata(opts.Metadata, req.Metadata))
 	ctx = helps.WithClaudeExplicitSession(ctx, helps.ClaudeHasExplicitSessionIdentity(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata))
@@ -166,6 +167,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			matchHistoryLineage:   continuityCtx.MatchHistoryLineage,
 			sentPreviousMessageID: continuityCtx.PreviousMessageID,
 			sentPreviousRequestID: continuityCtx.PreviousRequestID,
+			sentPreviousGroupID:   continuityCtx.ParentGroupID,
 			isReplay:              continuityCtx.IsReplay,
 			replayBaseSequence:    continuityCtx.ReplayBaseSequence,
 		}
@@ -558,16 +560,15 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		out = helps.EnsureResponsesUsageDetails(out)
 	}
 	if threadMessageID != "" {
-		respContentHash := ""
-		respDetailHash := ""
+		var respHashes helps.ClaudeContinuityResponseLineageHashes
 		if diagnosticsState.matchHistoryLineage {
 			if upstreamStream {
-				respContentHash, respDetailHash = helps.ClaudeContinuityResponseHashesFromSSE(data, nil)
+				respHashes = helps.ClaudeContinuityResponseLineageHashesFromSSE(data, nil)
 			} else {
-				respContentHash, respDetailHash = helps.ClaudeContinuityResponseHashesFromJSON(data, nil)
+				respHashes = helps.ClaudeContinuityResponseLineageHashesFromJSON(data, nil)
 			}
 		}
-		commitClaudeContinuityWithResponse(diagnosticsState, threadMessageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"), respContentHash, respDetailHash)
+		commitClaudeContinuityWithLineageResponse(diagnosticsState, threadMessageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"), respHashes, !helps.ClaudeContinuityMatchesAssistantDetail(responseFormat), responseFormat == sdktranslator.FormatOpenAI)
 		e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, threadMessageID)
 	}
 	threadBetas.Commit(threadMessageID)

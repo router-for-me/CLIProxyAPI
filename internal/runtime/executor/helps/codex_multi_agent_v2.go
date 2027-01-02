@@ -141,9 +141,16 @@ func translateRequestPairWithAPIKeyModelCompatibility(ctx context.Context, heade
 // and the working payload's error for a content part the target cannot
 // represent. A baseline failure alone is ignored.
 func TranslateRequestPairWithAPIKeyModelCompatibilityAndUpdateIntent(ctx context.Context, headers http.Header, cfg *config.Config, from, to sdktranslator.Format, model string, originalPayload, requestPayload []byte, stream, isCompat bool) (original, working []byte, updatesChanged bool, err error) {
-	return translateRequestPair(originalPayload, requestPayload, func(payload []byte) ([]byte, bool, error) {
-		return TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntent(ctx, headers, cfg, from, to, model, payload, stream, isCompat)
-	})
+	if sameByteSlice(originalPayload, requestPayload) {
+		original, updatesChanged, err = TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntent(ctx, headers, cfg, from, to, model, originalPayload, stream, isCompat)
+		return original, append([]byte(nil), original...), updatesChanged, err
+	}
+	// Isolate translation-scoped continuity recorders from the baseline payload
+	// so only the actual working request payload populates continuity metadata.
+	baselineCtx := WithoutClaudeContinuityTranslationRecorders(ctx)
+	original, _, _ = TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntent(baselineCtx, headers, cfg, from, to, model, originalPayload, stream, isCompat)
+	working, updatesChanged, err = TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntent(ctx, headers, cfg, from, to, model, requestPayload, stream, isCompat)
+	return original, working, updatesChanged, err
 }
 
 func translateRequestPair(originalPayload, requestPayload []byte, translate func([]byte) ([]byte, bool, error)) (original, working []byte, updatesChanged bool, err error) {

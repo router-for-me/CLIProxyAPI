@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"context"
 	"iter"
 	"maps"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	multiagentv2 "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -66,10 +68,19 @@ func CopilotPayloadMayWrite(cfg *config.Config, model, requested, from, to strin
 // ApplyCopilotPayloadConfigDoc applies user payload configuration on doc for a
 // Copilot request while resolving flattened Grok tool names during Codex tool
 // integer normalization when grok is non-nil.
-func ApplyCopilotPayloadConfigDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, grok *CopilotGrokResponses, sourceModelIDs ...string) bool {
+func ApplyCopilotPayloadConfigDoc(ctx context.Context, cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, grok *CopilotGrokResponses, sourceModelIDs ...string) bool {
 	var hooks payloadRuleHooks
 	if grok != nil {
 		hooks.resolveCodexToolName = grok.CanonicalToolName
+	}
+	if fromProtocol == translator.FormatOpenAIResponse.String() && protocol == translator.FormatOpenAIResponse.String() && multiagentv2.ToolPreparationEnabled(ctx) {
+		var resolveName func(string) string
+		if grok != nil {
+			resolveName = func(wire string) string { return grok.functions[wire].name }
+		}
+		hooks.prepareCollaboration = func(beforeEdit func(string, string) bool) bool {
+			return multiagentv2.PrepareToolsForModel(ctx, doc, resolveName, beforeEdit)
+		}
 	}
 	_, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, sourceModelIDs, hooks)
 	return mutated

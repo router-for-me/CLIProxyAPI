@@ -7,6 +7,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	multiagentv2 "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	codexclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/claude"
 	codexgemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/gemini"
@@ -46,6 +47,9 @@ func CopilotTranslationRegistry(client, upstream translator.Format) *translator.
 }
 
 func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, headers http.Header, cfg *config.Config, from, to translator.Format, model string, original, working []byte, stream, deferCodexIntNorm bool) ([]byte, []byte, bool, error) {
+	if from == translator.FormatOpenAIResponse && to != translator.FormatOpenAIResponse {
+		working, original = multiagentv2.PrepareToolsForAttempt(ctx, working, original)
+	}
 	return translateRequestPair(original, working, func(body []byte) ([]byte, bool, error) {
 		if r != copilotResponses {
 			out, changed, err := translateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx, headers, cfg, copilot.Provider, from, to, model, body, stream, false, deferCodexIntNorm)

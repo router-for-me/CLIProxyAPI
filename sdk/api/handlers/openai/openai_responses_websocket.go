@@ -1205,7 +1205,6 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		}
 
 		if isPrewarm {
-			requestJSON = h.prepareCodexMultiAgentV2Tools(c, requestJSON)
 			if upstreamMode == responsesWebsocketUpstreamModeWS || upstreamWebsocketAuthID != "" {
 				signalStopUpstreamDisconnects()
 				disconnectWg.Wait()
@@ -1245,10 +1244,6 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			requestJSON, toolCacheTurn = prepareResponsesWebsocketFallbackTurn(downstreamSessionKey, requestJSON)
 			nextLastRequest = requestJSON
 		}
-		// Replay the canonical tool declarations, not a prior turn's prepared
-		// schemas. Each incremental turn must capture its own originals again.
-		replayRequestJSON := requestJSON
-		requestJSON = h.prepareCodexMultiAgentV2Tools(c, requestJSON)
 
 		modelName := strings.Clone(ojson.GetBytesNoCopy(requestJSON, "model").String())
 		executionAuthID := ""
@@ -1285,6 +1280,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			deliveryCtx, finishDelivery := usage.WithStreamDelivery(turnExecutionParent)
 			var cancelExecution handlers.APIHandlerCancelFunc
 			cliCtx, cancelExecution = h.GetContextWithCancel(h, c, deliveryCtx)
+			cliCtx = h.withCodexToolPreparation(cliCtx)
 			cliCancel := func(params ...interface{}) {
 				var deliveryErr error
 				if len(params) > 0 {
@@ -1605,7 +1601,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			if lastAttemptedAuthID != "" {
 				rememberPinnedAuth(lastAttemptedAuthID, modelName)
 			}
-			nextLastRequest = responsesWebsocketLocalCompactionBoundaryRequest(replayRequestJSON)
+			nextLastRequest = responsesWebsocketLocalCompactionBoundaryRequest(requestJSON)
 		}
 		localCompactionBoundary = localTurnExecuted
 		upstreamMode = attemptedUpstreamMode

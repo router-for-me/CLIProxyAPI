@@ -20,7 +20,7 @@ import (
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
-func TestPrepareCodexMultiAgentV2ToolsAtResponsesBoundary(t *testing.T) {
+func TestPrepareCodexMultiAgentV2ToolsPerAttempt(t *testing.T) {
 	t.Parallel()
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{Client: sdkconfig.ClientConfig{Codex: sdkconfig.CodexClientConfig{OptimizeMultiAgentV2: true}}}, nil)
@@ -36,7 +36,8 @@ func TestPrepareCodexMultiAgentV2ToolsAtResponsesBoundary(t *testing.T) {
             {"type":"function","name":"send_message","parameters":{"properties":{"message":{"encrypted":true}}}}
         ]}]
     }`)
-	got := handler.prepareCodexMultiAgentV2Tools(ginContext, payload)
+	ctx := handler.withCodexToolPreparation(context.WithValue(t.Context(), "gin", ginContext))
+	got, baseline := multiagentv2.PrepareToolsForAttempt(ctx, payload, payload)
 
 	if namespace := ojson.GetBytesNoCopy(got, "tools.0.name").String(); namespace != "collaboration" {
 		t.Fatalf("namespace = %q, want collaboration", namespace)
@@ -46,9 +47,8 @@ func TestPrepareCodexMultiAgentV2ToolsAtResponsesBoundary(t *testing.T) {
 			t.Fatalf("%s message.encrypted was not removed: %s", path, encrypted.Raw)
 		}
 	}
-	prepared, exists := ginContext.Get(multiagentv2.CodexMultiAgentV2ToolsPreparedContextKey)
-	if !exists || prepared != true {
-		t.Fatalf("prepared marker = %#v, want true", prepared)
+	if !bytes.Equal(got, baseline) || !ojson.GetBytesNoCopy(payload, "tools.0.tools.0.parameters.properties.message.encrypted").Bool() {
+		t.Fatal("attempt changed the shared request or left its payload-rule baseline unprepared")
 	}
 }
 
@@ -194,7 +194,7 @@ func TestResponsesWebsocketPreparesCodexMultiAgentV2Tools(t *testing.T) {
 	}
 }
 
-func TestPrepareCodexMultiAgentV2ToolsAtResponsesBoundarySkipsOtherClients(t *testing.T) {
+func TestPrepareCodexMultiAgentV2ToolsSkipsOtherClients(t *testing.T) {
 	t.Parallel()
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{Client: sdkconfig.ClientConfig{Codex: sdkconfig.CodexClientConfig{OptimizeMultiAgentV2: true}}}, nil)
@@ -205,17 +205,18 @@ func TestPrepareCodexMultiAgentV2ToolsAtResponsesBoundarySkipsOtherClients(t *te
 	ginContext.Request = request
 
 	payload := []byte(`{"tools":[{"type":"function","name":"send_message","parameters":{"properties":{"message":{"encrypted":true}}}}]}`)
-	got := handler.prepareCodexMultiAgentV2Tools(ginContext, payload)
+	ctx := handler.withCodexToolPreparation(context.WithValue(t.Context(), "gin", ginContext))
+	got, baseline := multiagentv2.PrepareToolsForAttempt(ctx, payload, payload)
 
 	if string(got) != string(payload) {
 		t.Fatalf("other client payload changed: %s", got)
 	}
-	if _, exists := ginContext.Get(multiagentv2.CodexMultiAgentV2ToolsPreparedContextKey); exists {
-		t.Fatal("other client unexpectedly received prepared marker")
+	if !bytes.Equal(baseline, payload) {
+		t.Fatal("other client baseline changed")
 	}
 }
 
-func TestClientMultiAgentPreparationDoesNotWaitForOAuthCredential(t *testing.T) {
+func TestClientMultiAgentPreparationDefersOnlyToolChanges(t *testing.T) {
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{
 		Client:                             sdkconfig.ClientConfig{Codex: sdkconfig.CodexClientConfig{OptimizeMultiAgentV2: true}},
 		CodexOrphanDelegationCompatibility: true,
@@ -228,16 +229,17 @@ func TestClientMultiAgentPreparationDoesNotWaitForOAuthCredential(t *testing.T) 
 	ginContext, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ginContext.Request = request
 	payload := []byte(`{"input":[{"type":"function_call_output","name":"create_thread","namespace":"codex_app","output":"<codex_delegation>task</codex_delegation>"}],"tools":[{"type":"function","name":"send_message","parameters":{"properties":{"message":{"encrypted":true}}}}]}`)
-	got := handler.prepareCodexMultiAgentV2Tools(ginContext, payload)
-	got = handler.prepareCodexOrphanDelegation(ginContext, got)
+	shared := handler.prepareCodexRequestPayload(ginContext, payload)
+	if !ojson.GetBytesNoCopy(shared, "tools.0.parameters.properties.message.encrypted").Bool() {
+		t.Fatal("shared request lost message.encrypted before routing")
+	}
+	ctx := handler.withCodexToolPreparation(context.WithValue(t.Context(), "gin", ginContext))
+	got, _ := multiagentv2.PrepareToolsForAttempt(ctx, shared, nil)
 	if ojson.GetBytesNoCopy(got, "tools.0.parameters.properties.message.encrypted").Exists() {
 		t.Fatalf("client preparation did not remove encryption: %s", got)
 	}
-	if ojson.GetBytesNoCopy(got, "input.0.type").String() != "message" {
-		t.Fatalf("shared orphan preparation waited for credential selection: %s", got)
-	}
-	if _, exists := ginContext.Get(multiagentv2.CodexMultiAgentV2ToolsPreparedContextKey); !exists {
-		t.Fatal("client request did not receive prepared marker")
+	if ojson.GetBytesNoCopy(shared, "input.0.type").String() != "message" {
+		t.Fatal("orphan delegation was not prepared at the boundary")
 	}
 }
 
@@ -450,12 +452,10 @@ func TestPrepareCodexMultiAgentV2AndContextHonorExtraUserAgents(t *testing.T) {
 	ginContext.Request = request
 
 	payload := []byte(`{"tools":[{"type":"function","name":"send_message","parameters":{"properties":{"message":{"encrypted":true}}}}]}`)
-	got := handler.prepareCodexMultiAgentV2Tools(ginContext, payload)
+	ctx := handler.withCodexToolPreparation(context.WithValue(t.Context(), "gin", ginContext))
+	got, _ := multiagentv2.PrepareToolsForAttempt(ctx, payload, nil)
 	if ojson.GetBytesNoCopy(got, "tools.0.parameters.properties.message.encrypted").Exists() {
 		t.Fatalf("extra UA did not strip message.encrypted: %s", got)
-	}
-	if _, exists := ginContext.Get(multiagentv2.CodexMultiAgentV2ToolsPreparedContextKey); !exists {
-		t.Fatal("extra UA did not receive prepared marker")
 	}
 
 	cliCtx, cancel := handler.GetContextWithCancel(handler, ginContext, context.Background())

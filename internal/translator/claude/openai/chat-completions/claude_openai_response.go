@@ -53,8 +53,21 @@ type ToolCallAccumulator struct {
 	ID               string
 	Name             string
 	Index            int
+	InitialArguments string
 	Arguments        strings.Builder
 	ArgumentsEmitted bool
+}
+
+func claudeInitialToolUseArguments(contentBlock ojson.Result) string {
+	input := contentBlock.Get("input")
+	if !input.Exists() || !input.IsObject() {
+		return ""
+	}
+	raw := strings.TrimSpace(input.Raw)
+	if raw == "" || raw == "{}" {
+		return ""
+	}
+	return strings.Clone(raw)
 }
 
 func (u *claudeUsageTokens) Merge(usage ojson.Result) {
@@ -241,6 +254,14 @@ func ConvertClaudeResponseToOpenAI(_ context.Context, modelName string, original
 		if contentBlock := root.Get("content_block"); contentBlock.Exists() {
 			blockType := contentBlock.Get("type").String()
 
+			if blockType == "text" {
+				if initText := contentBlock.Get("text").String(); initText != "" {
+					_ = templateDoc.Set("choices.0.delta.content", initText)
+					return [][]byte{templateDoc.Bytes()}
+				}
+				return [][]byte{}
+			}
+
 			if blockType == "fallback" {
 				toModel := strings.TrimSpace(contentBlock.Get("to.model").String())
 				fromModel := strings.TrimSpace(contentBlock.Get("from.model").String())
@@ -286,9 +307,10 @@ func ConvertClaudeResponseToOpenAI(_ context.Context, modelName string, original
 				p.NextToolCallIndex++
 
 				p.ToolCallsAccumulator[index] = &ToolCallAccumulator{
-					ID:    toolCallID,
-					Name:  toolName,
-					Index: toolCallIndex,
+					ID:               toolCallID,
+					Name:             toolName,
+					Index:            toolCallIndex,
+					InitialArguments: claudeInitialToolUseArguments(contentBlock),
 				}
 
 				// Emit the opening tool call chunk immediately with empty arguments so
@@ -352,8 +374,12 @@ func ConvertClaudeResponseToOpenAI(_ context.Context, modelName string, original
 			if accumulator, exists := p.ToolCallsAccumulator[index]; exists {
 				delete(p.ToolCallsAccumulator, index)
 				if !accumulator.ArgumentsEmitted {
+					fallbackArgs := "{}"
+					if accumulator.InitialArguments != "" {
+						fallbackArgs = accumulator.InitialArguments
+					}
 					_ = templateDoc.Set("choices.0.delta.tool_calls.0.index", accumulator.Index)
-					_ = templateDoc.Set("choices.0.delta.tool_calls.0.function.arguments", "{}")
+					_ = templateDoc.Set("choices.0.delta.tool_calls.0.function.arguments", fallbackArgs)
 					return [][]byte{templateDoc.Bytes()}
 				}
 			}
@@ -529,6 +555,11 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, modelName string,
 				if blockType == "thinking" {
 					// Start of thinking/reasoning content - skip for now as it's handled in delta
 					continue
+				} else if blockType == "text" {
+					if initText := contentBlock.Get("text").String(); initText != "" {
+						contentParts = append(contentParts, initText)
+						currentContentLen += len(initText)
+					}
 				} else if blockType == "fallback" {
 					toModel := strings.TrimSpace(contentBlock.Get("to.model").String())
 					fromModel := strings.TrimSpace(contentBlock.Get("from.model").String())
@@ -547,8 +578,9 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, modelName string,
 					// Initialize tool call accumulator for this index
 					index := int(root.Get("index").Int())
 					toolCallsAccumulator[index] = &ToolCallAccumulator{
-						ID:   contentBlock.Get("id").String(),
-						Name: contentBlock.Get("name").String(),
+						ID:               contentBlock.Get("id").String(),
+						Name:             contentBlock.Get("name").String(),
+						InitialArguments: claudeInitialToolUseArguments(contentBlock),
 					}
 				}
 			}
@@ -586,7 +618,11 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, modelName string,
 			index := int(root.Get("index").Int())
 			if accumulator, exists := toolCallsAccumulator[index]; exists {
 				if accumulator.Arguments.Len() == 0 {
-					accumulator.Arguments.WriteString("{}")
+					if accumulator.InitialArguments != "" {
+						accumulator.Arguments.WriteString(accumulator.InitialArguments)
+					} else {
+						accumulator.Arguments.WriteString("{}")
+					}
 				}
 			}
 

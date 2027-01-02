@@ -1062,51 +1062,13 @@ func (h *OpenAIResponsesAPIHandler) OpenAIResponsesModels(c *gin.Context) {
 	})
 }
 
-func (h *OpenAIResponsesAPIHandler) prepareCodexMultiAgentV2ToolsDoc(c *gin.Context, doc *ojson.Doc) bool {
-	if h == nil || doc == nil {
-		return false
-	}
+func (h *OpenAIResponsesAPIHandler) withCodexToolPreparation(ctx context.Context) context.Context {
 	cfg := h.CurrentConfig()
 	if cfg == nil {
-		return false
-	}
-
-	requestCtx := context.Background()
-	if c != nil && c.Request != nil {
-		requestCtx = c.Request.Context()
-	}
-	requestCtx = context.WithValue(requestCtx, "gin", c)
-
-	var requestHeaders http.Header
-	if c != nil && c.Request != nil {
-		requestHeaders = c.Request.Header
+		return ctx
 	}
 	homeEnabled := h.AuthManager != nil && h.AuthManager.HomeEnabled()
-	changed, prepared := multiagentv2.PrepareCodexMultiAgentV2ToolsDoc(
-		doc,
-		requestCtx,
-		requestHeaders,
-		cfg.Client.Codex.OptimizeMultiAgentV2,
-		homeEnabled,
-		cfg.Client.Codex.ExtraUserAgents...,
-	)
-	if prepared && c != nil {
-		c.Set(multiagentv2.CodexMultiAgentV2ToolsPreparedContextKey, true)
-	}
-	return changed
-}
-
-func (h *OpenAIResponsesAPIHandler) prepareCodexMultiAgentV2Tools(c *gin.Context, payload []byte) []byte {
-	if len(payload) == 0 {
-		doc := ojson.NewDoc(nil)
-		h.prepareCodexMultiAgentV2ToolsDoc(c, doc)
-		return payload
-	}
-	doc := ojson.NewDoc(payload)
-	if !h.prepareCodexMultiAgentV2ToolsDoc(c, doc) {
-		return payload
-	}
-	return doc.Bytes()
+	return multiagentv2.WithToolPreparation(ctx, nil, cfg.Client.Codex.OptimizeMultiAgentV2, homeEnabled, cfg.Client.Codex.ExtraUserAgents...)
 }
 
 func (h *OpenAIResponsesAPIHandler) prepareCodexOrphanDelegationDoc(c *gin.Context, doc *ojson.Doc) bool {
@@ -1127,23 +1089,11 @@ func (h *OpenAIResponsesAPIHandler) prepareCodexOrphanDelegationDoc(c *gin.Conte
 	return multiagentv2.RewriteCodexOrphanDelegationInputDoc(doc, requestCtx, requestHeaders, true)
 }
 
-func (h *OpenAIResponsesAPIHandler) prepareCodexOrphanDelegation(c *gin.Context, payload []byte) []byte {
-	if len(payload) == 0 {
-		return payload
-	}
-	doc := ojson.NewDoc(payload)
-	if !h.prepareCodexOrphanDelegationDoc(c, doc) {
-		return payload
-	}
-	return doc.Bytes()
-}
-
 func (h *OpenAIResponsesAPIHandler) prepareCodexRequestPayload(c *gin.Context, payload []byte) []byte {
 	doc := ojson.NewDoc(payload)
-	toolsChanged := h.prepareCodexMultiAgentV2ToolsDoc(c, doc)
 	orphanChanged := h.prepareCodexOrphanDelegationDoc(c, doc)
 	toolOutputChanged := translatorcommon.SanitizeOrphanResponsesToolOutputsDoc(doc)
-	if len(payload) == 0 || (!toolsChanged && !orphanChanged && !toolOutputChanged) {
+	if len(payload) == 0 || (!orphanChanged && !toolOutputChanged) {
 		return payload
 	}
 	return doc.Bytes()
@@ -1246,6 +1196,7 @@ func (h *OpenAIResponsesAPIHandler) handleNonStreamingResponse(c *gin.Context, r
 
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx = h.withCodexToolPreparation(cliCtx)
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 
 	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, "")
@@ -1285,6 +1236,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	deliveryCtx, finishDelivery := usage.WithStreamDelivery(context.Background())
 	defer finishDelivery(context.Canceled)
 	cliCtx, cancelExecution := h.GetContextWithCancel(h, c, deliveryCtx)
+	cliCtx = h.withCodexToolPreparation(cliCtx)
 	cliCancel := func(err error) {
 		finishDelivery(err)
 		cancelExecution(err)

@@ -171,12 +171,17 @@ func appendInteractionsInputToClaudeMessages(accumulator *translatorcommon.Claud
 
 func appendInteractionsInputItemToClaude(accumulator *translatorcommon.ClaudeMessageAccumulator, step ojson.Result, run *interactionsClaudeUserRun) {
 	if step.Get("steps").IsArray() {
-		defaultRole := "user"
-		if role := step.Get("role").String(); role == "model" || role == "assistant" {
-			defaultRole = "assistant"
-		}
+		wrapperRole := step.Get("role").String()
 		instruction := translatorcommon.IsInteractionsInstructionStep(step, false)
 		step.Get("steps").ForEach(func(_, nestedStep ojson.Result) bool {
+			if wrapperRole == "" && !instruction {
+				appendInteractionsInputItemToClaude(accumulator, nestedStep, run)
+				return true
+			}
+			defaultRole := "user"
+			if wrapperRole == "model" || wrapperRole == "assistant" {
+				defaultRole = "assistant"
+			}
 			appendInteractionsStepToClaude(accumulator, nestedStep, defaultRole, instruction, run)
 			return true
 		})
@@ -214,9 +219,10 @@ func appendInteractionsStepToClaude(accumulator *translatorcommon.ClaudeMessageA
 		role = stepRole
 	}
 	userContent := role == "user" && !translatorcommon.IsInteractionsInstructionStep(step, instruction)
+	thoughtStep := step.Get("type").String() == "thought"
 	contentItems := make([][]byte, 0, 4)
 	appendPart := func(part ojson.Result) {
-		converted := interactionsContentToClaude(part, role)
+		converted := interactionsContentToClaude(part, role, thoughtStep)
 		if len(converted) == 0 {
 			if userContent {
 				if droppedType := interactionsClaudeDroppedPart(part); droppedType != "" {
@@ -232,21 +238,30 @@ func appendInteractionsStepToClaude(accumulator *translatorcommon.ClaudeMessageA
 	}
 	stepContent := step.Get("content")
 	if stepContent.Type == ojson.String {
-		part := []byte(`{"type":"text","text":""}`)
-		part, _ = ojson.SetBytes(part, "text", stepContent.String())
-		appendPart(util.ParseGJSONBytesNoCopy(part))
+		partDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+		_ = partDoc.Set("text", stepContent.String())
+		appendPart(util.ParseGJSONBytesNoCopy(partDoc.Bytes()))
 	} else if stepContent.IsArray() {
 		stepContent.ForEach(func(_, part ojson.Result) bool {
 			appendPart(part)
 			return true
 		})
-	} else if text := step.Get("text"); text.Exists() {
-		part := []byte(`{"type":"text","text":""}`)
-		part, _ = ojson.SetBytes(part, "text", text.String())
-		appendPart(util.ParseGJSONBytesNoCopy(part))
-	} else if interactionsClaudeDroppedMedia(step) != "" {
-		// A bare media content object stands for a step of its own.
-		appendPart(step)
+	}
+	if len(contentItems) == 0 && thoughtStep && step.Get("summary").IsArray() {
+		step.Get("summary").ForEach(func(_, part ojson.Result) bool {
+			appendPart(part)
+			return true
+		})
+	}
+	if len(contentItems) == 0 {
+		if text := step.Get("text"); text.Exists() {
+			partDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+			_ = partDoc.Set("text", text.String())
+			appendPart(util.ParseGJSONBytesNoCopy(partDoc.Bytes()))
+		} else if !stepContent.IsArray() && stepContent.Type != ojson.String && interactionsClaudeDroppedMedia(step) != "" {
+			// A bare media content object stands for a step of its own.
+			appendPart(step)
+		}
 	}
 	if len(contentItems) == 0 {
 		return
@@ -260,23 +275,36 @@ func appendInteractionsStepToClaude(accumulator *translatorcommon.ClaudeMessageA
 	accumulator.Append(msgDoc.Bytes())
 }
 
-func interactionsContentToClaude(part ojson.Result, role string) []byte {
+func interactionsContentToClaude(part ojson.Result, role string, thoughtStep bool) []byte {
 	partType := part.Get("type").String()
 	if partType == "" && part.Get("text").Exists() {
 		partType = "text"
 	}
 	switch partType {
 	case "text":
-		textPart := []byte(`{"type":"text","text":""}`)
-		textPart, _ = ojson.SetBytes(textPart, "text", part.Get("text").String())
-		return textPart
+		if role == "assistant" && thoughtStep {
+			thinkingText := part.Get("text").String()
+			if strings.TrimSpace(thinkingText) == "" {
+				return nil
+			}
+			thinkingDoc := ojson.NewDocString(`{"type":"thinking","thinking":""}`)
+			_ = thinkingDoc.Set("thinking", thinkingText)
+			return thinkingDoc.Bytes()
+		}
+		textDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+		_ = textDoc.Set("text", part.Get("text").String())
+		return textDoc.Bytes()
 	case "thinking", "reasoning":
 		if role != "assistant" {
 			return nil
 		}
-		thinkingPart := []byte(`{"type":"thinking","thinking":""}`)
-		thinkingPart, _ = ojson.SetBytes(thinkingPart, "thinking", interactionsClaudeText(part))
-		return thinkingPart
+		thinkingText := interactionsClaudeText(part)
+		if thoughtStep && strings.TrimSpace(thinkingText) == "" {
+			return nil
+		}
+		thinkingDoc := ojson.NewDocString(`{"type":"thinking","thinking":""}`)
+		_ = thinkingDoc.Set("thinking", thinkingText)
+		return thinkingDoc.Bytes()
 	case "image":
 		imagePart, _ := interactionsClaudeMediaPart(part, "image")
 		return imagePart
@@ -285,17 +313,25 @@ func interactionsContentToClaude(part ojson.Result, role string) []byte {
 		return documentPart
 	default:
 		if text := interactionsClaudeText(part); text != "" {
-			textPart := []byte(`{"type":"text","text":""}`)
-			textPart, _ = ojson.SetBytes(textPart, "text", text)
-			return textPart
+			if role == "assistant" && thoughtStep {
+				if strings.TrimSpace(text) == "" {
+					return nil
+				}
+				thinkingDoc := ojson.NewDocString(`{"type":"thinking","thinking":""}`)
+				_ = thinkingDoc.Set("thinking", text)
+				return thinkingDoc.Bytes()
+			}
+			textDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+			_ = textDoc.Set("text", text)
+			return textDoc.Bytes()
 		}
 		// A user attachment Claude cannot carry is never replaced by placeholder text;
 		// the caller records it as dropped. Assistant and tool result content only
 		// echoes earlier output, so it keeps the placeholder.
 		if role != "user" && (part.Get("data").String() != "" || part.Get("file_data").String() != "") {
-			textPart := []byte(`{"type":"text","text":""}`)
-			textPart, _ = ojson.SetBytes(textPart, "text", fmt.Sprintf("[%s content omitted]", partType))
-			return textPart
+			textDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+			_ = textDoc.Set("text", fmt.Sprintf("[%s content omitted]", partType))
+			return textDoc.Bytes()
 		}
 	}
 	return nil
@@ -332,7 +368,7 @@ func appendInteractionsFunctionResultToClaude(accumulator *translatorcommon.Clau
 	case result.IsArray():
 		contentItems := make([][]byte, 0, 4)
 		result.ForEach(func(_, part ojson.Result) bool {
-			if converted := interactionsContentToClaude(part, "tool_result"); len(converted) > 0 {
+			if converted := interactionsContentToClaude(part, "tool_result", false); len(converted) > 0 {
 				contentItems = append(contentItems, converted)
 			}
 			return true

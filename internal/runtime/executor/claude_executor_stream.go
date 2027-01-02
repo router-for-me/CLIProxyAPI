@@ -87,6 +87,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 
 	continuityCtx := &helps.ClaudeContinuityContext{}
 	ctx = helps.WithClaudeContinuityContext(ctx, continuityCtx)
+	ctx = helps.WithClaudeContinuityFormat(ctx, from)
 	ctx = helps.WithIncomingHeaders(ctx, incomingHeaders)
 	ctx = helps.WithClaudeExecutionMetadata(ctx, helps.ClaudeRequestHasExecutionMetadata(opts.Metadata, req.Metadata))
 	ctx = helps.WithClaudeExplicitSession(ctx, helps.ClaudeHasExplicitSessionIdentity(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata))
@@ -167,6 +168,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			matchHistoryLineage:   continuityCtx.MatchHistoryLineage,
 			sentPreviousMessageID: continuityCtx.PreviousMessageID,
 			sentPreviousRequestID: continuityCtx.PreviousRequestID,
+			sentPreviousGroupID:   continuityCtx.ParentGroupID,
 			isReplay:              continuityCtx.IsReplay,
 			replayBaseSequence:    continuityCtx.ReplayBaseSequence,
 		}
@@ -456,12 +458,12 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 
 		const pendingTerminalLimit = 1 << 20 // 1 MiB cap for uncompleted upstream terminal events
 		continuityCommitted := false
-		commitStreamContinuity := func(messageID, responseContentHash, responseDetailHash string) {
+		commitStreamContinuity := func(messageID string, respHashes helps.ClaudeContinuityResponseLineageHashes) {
 			if continuityCommitted || messageID == "" {
 				return
 			}
 			continuityCommitted = true
-			commitClaudeContinuityWithResponse(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"), responseContentHash, responseDetailHash)
+			commitClaudeContinuityWithLineageResponse(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"), respHashes, !helps.ClaudeContinuityMatchesAssistantDetail(responseFormat), responseFormat == sdktranslator.FormatOpenAI)
 			e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, messageID)
 		}
 		var lineageObserver *helps.ClaudeAssistantStreamObserver
@@ -589,13 +591,11 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				}
 			}
 			if upstreamCompleted {
-				respContentHash := ""
-				respDetailHash := ""
+				var respHashes helps.ClaudeContinuityResponseLineageHashes
 				if lineageObserver != nil {
-					respContentHash = lineageObserver.Sum()
-					respDetailHash = lineageObserver.DetailSum()
+					respHashes = lineageObserver.LineageHashes()
 				}
-				commitStreamContinuity(upstreamMessageID, respContentHash, respDetailHash)
+				commitStreamContinuity(upstreamMessageID, respHashes)
 				for i := range pendingEvents {
 					select {
 					case out <- cliproxyexecutor.StreamChunk{Payload: pendingEvents[i]}:
@@ -821,13 +821,11 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			return
 		}
 		if upstreamCompleted {
-			respContentHash := ""
-			respDetailHash := ""
+			var respHashes helps.ClaudeContinuityResponseLineageHashes
 			if lineageObserver != nil {
-				respContentHash = lineageObserver.Sum()
-				respDetailHash = lineageObserver.DetailSum()
+				respHashes = lineageObserver.LineageHashes()
 			}
-			commitStreamContinuity(upstreamMessageID, respContentHash, respDetailHash)
+			commitStreamContinuity(upstreamMessageID, respHashes)
 			for i := range pendingChunks {
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: pendingChunks[i]}:

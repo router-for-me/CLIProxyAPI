@@ -4,19 +4,23 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func TestClaudeDiagnosticsTracksCompletedMessagePerCredentialSession(t *testing.T) {
@@ -2742,4 +2746,549 @@ func TestClaudeContinuityResponseDetailHash_DistinguishesCitationsAndPreventsWro
 	if offASSEDetail != offADetail {
 		t.Fatalf("SSE and JSON citation offset detail hashes must match: sse=%q json=%q", offASSEDetail, offADetail)
 	}
+}
+
+func TestClaudeContinuityFormatHashesAndDetailMatching(t *testing.T) {
+	t.Run("openai_chat_merges_text_around_tool_use_across_json_sse_and_request", func(t *testing.T) {
+		respJSON := []byte(`{"content":[{"type":"text","text":"Look "},{"type":"tool_use","id":"call_1","name":"lookup","input":{"q":"go"}},{"type":"text","text":"up"}]}`)
+		respSSE := []byte(
+			"event: message_start\ndata: " + `{"type":"message_start","message":{"id":"msg_1","content":[]}}` + "\n\n" +
+				"event: content_block_start\ndata: " + `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+				"event: content_block_delta\ndata: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Look "}}` + "\n\n" +
+				"event: content_block_stop\ndata: " + `{"type":"content_block_stop","index":0}` + "\n\n" +
+				"event: content_block_start\ndata: " + `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"lookup","input":{}}}` + "\n\n" +
+				"event: content_block_delta\ndata: " + `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"go\"}"}}` + "\n\n" +
+				"event: content_block_stop\ndata: " + `{"type":"content_block_stop","index":1}` + "\n\n" +
+				"event: content_block_start\ndata: " + `{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}` + "\n\n" +
+				"event: content_block_delta\ndata: " + `{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"up"}}` + "\n\n" +
+				"event: content_block_stop\ndata: " + `{"type":"content_block_stop","index":2}` + "\n\n" +
+				"event: message_stop\ndata: " + `{"type":"message_stop"}` + "\n\n",
+		)
+		echoed := ojson.Parse(`[{"type":"text","text":"Look up"},{"type":"tool_use","id":"call_1","name":"lookup","input":{"q":"go"}}]`)
+		different := ojson.Parse(`[{"type":"text","text":"Look down"},{"type":"tool_use","id":"call_1","name":"lookup","input":{"q":"go"}}]`)
+
+		jsonHash, _ := ClaudeContinuityResponseHashesFromJSONForFormat(respJSON, nil, sdktranslator.FormatOpenAI)
+		sseHash, _ := ClaudeContinuityResponseHashesFromSSEForFormat(respSSE, nil, sdktranslator.FormatOpenAI)
+		echoHash, _ := ClaudeContinuityAssistantContentHashesForFormat(echoed, nil, sdktranslator.FormatOpenAI)
+		diffHash, _ := ClaudeContinuityAssistantContentHashesForFormat(different, nil, sdktranslator.FormatOpenAI)
+		if jsonHash == "" || jsonHash != sseHash || jsonHash != echoHash {
+			t.Fatalf("OpenAI Chat hashes mismatch: json=%q sse=%q echo=%q", jsonHash, sseHash, echoHash)
+		}
+		if diffHash == jsonHash {
+			t.Fatalf("distinct OpenAI Chat text must not collide: %q", diffHash)
+		}
+
+		// Whitespace-only text alongside tool_use is dropped on OpenAI Chat replay.
+		wsResp := []byte(`{"content":[{"type":"text","text":"   "},{"type":"tool_use","id":"call_2","name":"lookup","input":{}}]}`)
+		wsEcho := ojson.Parse(`[{"type":"tool_use","id":"call_2","name":"lookup","input":{}}]`)
+		wsRespHash, _ := ClaudeContinuityResponseHashesFromJSONForFormat(wsResp, nil, sdktranslator.FormatOpenAI)
+		wsEchoHash, _ := ClaudeContinuityAssistantContentHashesForFormat(wsEcho, nil, sdktranslator.FormatOpenAI)
+		if wsRespHash == "" || wsRespHash != wsEchoHash {
+			t.Fatalf("whitespace-only OpenAI Chat text mismatch: resp=%q echo=%q", wsRespHash, wsEchoHash)
+		}
+
+		// OpenAI Chat hash matches native Claude canonical hash for plain [text, tool_use] and [tool_use].
+		nativeEchoHash, _ := ClaudeContinuityAssistantContentHashesForFormat(echoed, nil, sdktranslator.FormatClaude)
+		if echoHash != nativeEchoHash {
+			t.Fatalf("OpenAI Chat [text, tool_use] should match native Claude hash: openai=%q claude=%q", echoHash, nativeEchoHash)
+		}
+		nativeToolOnly, _ := ClaudeContinuityAssistantContentHashesForFormat(wsEcho, nil, sdktranslator.FormatClaude)
+		if wsEchoHash != nativeToolOnly {
+			t.Fatalf("OpenAI Chat [tool_use] should match native Claude hash: openai=%q claude=%q", wsEchoHash, nativeToolOnly)
+		}
+
+		// Request-side extra non-text/non-tool blocks (e.g. image) must not match a plain response.
+		plainRespHash, _ := ClaudeContinuityResponseHashesFromJSONForFormat([]byte(`{"content":[{"type":"text","text":"Fact"}]}`), nil, sdktranslator.FormatOpenAI)
+		extraImageEcho := ojson.Parse(`[{"type":"text","text":"Fact"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]`)
+		extraImageHash, _ := ClaudeContinuityAssistantContentHashesForFormat(extraImageEcho, nil, sdktranslator.FormatOpenAI)
+		if extraImageHash == plainRespHash {
+			t.Fatalf("OpenAI Chat echo with extra image block must not match plain text response: %q", extraImageHash)
+		}
+	})
+
+	t.Run("detail_hash_ignores_uncited_text_splits_but_preserves_tool_boundaries", func(t *testing.T) {
+		splitPrefix := ojson.Parse(`[{"type":"text","text":"A"},{"type":"text","text":"B"},{"type":"text","text":"C","citations":[{"type":"char_location","document_index":0,"cited_text":"doc A"}]}]`)
+		mergedPrefix := ojson.Parse(`[{"type":"text","text":"AB"},{"type":"text","text":"C","citations":[{"type":"char_location","document_index":0,"cited_text":"doc A"}]}]`)
+		c1, d1 := ClaudeContinuityAssistantContentHashes(splitPrefix, nil)
+		c2, d2 := ClaudeContinuityAssistantContentHashes(mergedPrefix, nil)
+		if c1 != c2 || d1 == "" || d1 != d2 {
+			t.Fatalf("uncited prefix merge should keep identical hashes: split=(%q,%q) merged=(%q,%q)", c1, d1, c2, d2)
+		}
+
+		beforeTool := ojson.Parse(`[{"type":"text","text":"A"},{"type":"text","text":"C","citations":[{"type":"char_location","document_index":0,"cited_text":"doc A"}]},{"type":"tool_use","id":"t1","name":"lookup","input":{}}]`)
+		afterTool := ojson.Parse(`[{"type":"text","text":"A"},{"type":"tool_use","id":"t1","name":"lookup","input":{}},{"type":"text","text":"C","citations":[{"type":"char_location","document_index":0,"cited_text":"doc A"}]}]`)
+		_, dBefore := ClaudeContinuityAssistantContentHashes(beforeTool, nil)
+		_, dAfter := ClaudeContinuityAssistantContentHashes(afterTool, nil)
+		if dBefore == "" || dAfter == "" || dBefore == dAfter {
+			t.Fatalf("tool boundary must produce distinct detail hashes: before=%q after=%q", dBefore, dAfter)
+		}
+
+		// History prefix hashing also coalesces consecutive pure uncited text blocks
+		// while preserving cited spans and tool boundaries.
+		histHash := func(raw string) string {
+			h := sha256.New()
+			HashClaudeAssistantHistoryContentSemantic(h, ojson.Parse(raw))
+			return hex.EncodeToString(h.Sum(nil))
+		}
+		if hSplit, hMerged := histHash(splitPrefix.Raw), histHash(mergedPrefix.Raw); hSplit != hMerged {
+			t.Fatalf("history hash must coalesce consecutive uncited text blocks: split=%q merged=%q", hSplit, hMerged)
+		}
+		emptyCitSplit := `[{"type":"text","text":"A","citations":[]},{"type":"text","text":"B","citations":null},{"type":"text","text":"C","citations":[{"type":"char_location","document_index":0,"cited_text":"doc A"}]}]`
+		if hEmptyCit := histHash(emptyCitSplit); hEmptyCit != histHash(mergedPrefix.Raw) {
+			t.Fatalf("history hash must ignore empty/null citations when coalescing text blocks: got=%q want=%q", hEmptyCit, histHash(mergedPrefix.Raw))
+		}
+		if histHash(`[{"type":"text","text":"A","citations":[]},{"type":"text","text":"B","citations":null}]`) != histHash(`"AB"`) {
+			t.Fatalf("pure text history hash must ignore empty/null citations")
+		}
+		if hBefore, hAfter := histHash(beforeTool.Raw), histHash(afterTool.Raw); hBefore == hAfter {
+			t.Fatalf("history hash must preserve tool boundaries: %q", hBefore)
+		}
+		if hDiffSpan := histHash(`[{"type":"text","text":"ABC","citations":[{"type":"char_location","document_index":0,"cited_text":"doc A"}]}]`); hDiffSpan == histHash(mergedPrefix.Raw) {
+			t.Fatalf("history hash must keep distinct citation spans separate: %q", hDiffSpan)
+		}
+
+		// Incremental continuation candidates must match full HashClaudeAssistantHistoryContentSemantic
+		// bit-for-bit across >8 pause boundaries and coalesced pure-text prefixes.
+		baseH := sha256.New()
+		WriteClaudeContinuityHashField(baseH, "role", "user")
+		HashClaudeMessageContentSemantic(baseH, ojson.Parse(`"Search"`))
+		baseState, errMarshal := baseH.(encoding.BinaryMarshaler).MarshalBinary()
+		if errMarshal != nil {
+			t.Fatalf("MarshalBinary error = %v", errMarshal)
+		}
+		var blkRaw []string
+		blkRaw = append(blkRaw, `{"type":"thinking","thinking":"plan"}`, `{"type":"text","text":"A"}`, `{"type":"text","text":"B"}`)
+		for i := 0; i < 6; i++ {
+			id := fmt.Sprintf("srvtoolu_%d", i)
+			blkRaw = append(blkRaw,
+				fmt.Sprintf(`{"type":"server_tool_use","id":%q,"name":"web_search","input":{"query":"q%d"}}`, id, i),
+				fmt.Sprintf(`{"type":"web_search_tool_result","tool_use_id":%q,"content":[]}`, id),
+			)
+		}
+		blkRaw = append(blkRaw, `{"type":"text","text":"Done"}`)
+		fullContent := ojson.Parse("[" + strings.Join(blkRaw, ",") + "]")
+		cands := BuildClaudeContinuityContinuationCandidates(baseState, fullContent, ojson.Result{}, sdktranslator.FormatOpenAIResponse, nil, nil)
+		if len(cands) != 12 {
+			t.Fatalf("len(cands) = %d, want 12 (all 6*2 pause boundaries)", len(cands))
+		}
+		// Deepest boundary is after the 6th web_search_tool_result (index 14 -> prefix len 15).
+		// Shallowest boundary is after the 1st server_tool_use (index 3 -> prefix len 4).
+		expectPrefix := func(prefixLen int) string {
+			h := sha256.New()
+			WriteClaudeContinuityHashField(h, "role", "user")
+			HashClaudeMessageContentSemantic(h, ojson.Parse(`"Search"`))
+			WriteClaudeContinuityHashField(h, "role", "assistant")
+			HashClaudeAssistantHistoryContentSemantic(h, ojson.Parse("["+strings.Join(blkRaw[:prefixLen], ",")+"]"))
+			return hex.EncodeToString(h.Sum(nil))
+		}
+		if got, want := cands[0].ParentRequestHash, expectPrefix(15); got != want {
+			t.Fatalf("deepest candidate prefix hash mismatch: got=%q want=%q", got, want)
+		}
+		if got, want := cands[len(cands)-1].ParentRequestHash, expectPrefix(4); got != want {
+			t.Fatalf("shallowest candidate prefix hash mismatch: got=%q want=%q", got, want)
+		}
+	})
+
+	t.Run("openai_responses_skips_only_empty_synthesized_web_search_result", func(t *testing.T) {
+		respJSON := []byte(`{"content":[{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":" examples "}}]}`)
+		respSSE := []byte(
+			"event: message_start\ndata: " + `{"type":"message_start","message":{"id":"msg_ws","content":[]}}` + "\n\n" +
+				"event: content_block_start\ndata: " + `{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}` + "\n\n" +
+				"event: content_block_delta\ndata: " + `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"examples\"}"}}` + "\n\n" +
+				"event: content_block_stop\ndata: " + `{"type":"content_block_stop","index":0}` + "\n\n" +
+				"event: message_stop\ndata: " + `{"type":"message_stop"}` + "\n\n",
+		)
+		echoEmpty := ojson.Parse(`[{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"examples"}},{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[]}]`)
+		echoNonEmpty := ojson.Parse(`[{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"examples"}},{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://example.com","encrypted_content":"enc"}]}]`)
+
+		jsonHash, _ := ClaudeContinuityResponseHashesFromJSONForFormat(respJSON, nil, sdktranslator.FormatOpenAIResponse)
+		sseHash, _ := ClaudeContinuityResponseHashesFromSSEForFormat(respSSE, nil, sdktranslator.FormatOpenAIResponse)
+		emptyHash, _ := ClaudeContinuityAssistantContentHashesForFormat(echoEmpty, nil, sdktranslator.FormatOpenAIResponse)
+		nonEmptyHash, _ := ClaudeContinuityAssistantContentHashesForFormat(echoNonEmpty, nil, sdktranslator.FormatOpenAIResponse)
+		if jsonHash == "" || jsonHash != sseHash || jsonHash != emptyHash {
+			t.Fatalf("OpenAI Responses web_search hashes mismatch: json=%q sse=%q empty=%q", jsonHash, sseHash, emptyHash)
+		}
+		if nonEmptyHash == jsonHash {
+			t.Fatalf("non-empty web_search_tool_result must remain distinct from empty result: %q", nonEmptyHash)
+		}
+	})
+
+	t.Run("match_assistant_detail_gates_citation_matching", func(t *testing.T) {
+		resetClaudeDiagnosticsForTest()
+		defer resetClaudeDiagnosticsForTest()
+
+		docA := ojson.Parse(`[{"type":"text","text":"Fact","citations":[{"type":"char_location","document_index":0,"cited_text":"doc A"}]}]`)
+		docB := ojson.Parse(`[{"type":"text","text":"Fact","citations":[{"type":"char_location","document_index":0,"cited_text":"doc B"}]}]`)
+		contentA, detailA := ClaudeContinuityAssistantContentHashes(docA, nil)
+		contentB, detailB := ClaudeContinuityAssistantContentHashes(docB, nil)
+		if contentA != contentB || detailA == "" || detailB == "" || detailA == detailB {
+			t.Fatalf("unexpected hashes: contentA=%q contentB=%q detailA=%q detailB=%q", contentA, contentB, detailA, detailB)
+		}
+
+		const cred = "cred-detail-match"
+		const sess = "sess-detail-match"
+		b1 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity:  cred,
+			SessionID:           sess,
+			IsNewPromptTurn:     true,
+			RequestHash:         "h1",
+			MatchHistoryLineage: true,
+		})
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key:                 b1.Key,
+			Sequence:            b1.Sequence,
+			MessageID:           "msg_A",
+			RequestID:           "req_A",
+			CommitMessageID:     true,
+			RequestHash:         "h1",
+			ResponseContentHash: contentA,
+			ResponseDetailHash:  detailA,
+			MatchHistoryLineage: true,
+			PromptID:            b1.PromptID,
+			PromptIndex:         1,
+			TurnIndex:           1,
+			CommitCounters:      true,
+		})
+
+		// MatchAssistantDetail=true rejects doc B and accepts doc A.
+		bDiff := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity:        cred,
+			SessionID:                 sess,
+			IsNewPromptTurn:           true,
+			RequestHash:               "h2_b",
+			ParentRequestHash:         "h1",
+			ParentAssistantHash:       contentB,
+			ParentAssistantDetailHash: detailB,
+			MatchAssistantDetail:      true,
+			MatchHistoryLineage:       true,
+		})
+		if bDiff.PreviousRequestID != "" || bDiff.PreviousMessageID != "" || !bDiff.AmbiguousParent {
+			t.Fatalf("detail mismatch should fail closed: got %+v", bDiff)
+		}
+
+		bSame := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity:        cred,
+			SessionID:                 sess,
+			IsNewPromptTurn:           true,
+			RequestHash:               "h2_a",
+			ParentRequestHash:         "h1",
+			ParentAssistantHash:       contentA,
+			ParentAssistantDetailHash: detailA,
+			MatchAssistantDetail:      true,
+			MatchHistoryLineage:       true,
+		})
+		if bSame.PreviousRequestID != "req_A" || bSame.PreviousMessageID != "msg_A" {
+			t.Fatalf("matching detail should link to A: got %+v", bSame)
+		}
+
+		// MatchAssistantDetail=false (translated clients) still matches on content hash.
+		bTranslated := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity:   cred,
+			SessionID:            sess,
+			IsNewPromptTurn:      true,
+			RequestHash:          "h2_plain",
+			ParentRequestHash:    "h1",
+			ParentAssistantHash:  contentA,
+			MatchAssistantDetail: false,
+			MatchHistoryLineage:  true,
+		})
+		if bTranslated.PreviousRequestID != "req_A" || bTranslated.PreviousMessageID != "msg_A" {
+			t.Fatalf("translated client without detail matching should link to A: got %+v", bTranslated)
+		}
+	})
+
+	t.Run("replaced_ids_preserve_child_replay_across_parent_retries", func(t *testing.T) {
+		resetClaudeDiagnosticsForTest()
+		defer resetClaudeDiagnosticsForTest()
+
+		const cred = "cred-replaced-ids"
+		const sess = "sess-replaced-ids"
+
+		// Turn 1 -> Turn 2 -> Turn 3.
+		b1 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity: cred, SessionID: sess, IsNewPromptTurn: true,
+			RequestHash: "h1", MatchHistoryLineage: true,
+		})
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key: b1.Key, Sequence: b1.Sequence, MessageID: "msg_1", RequestID: "req_1",
+			CommitMessageID: true, RequestHash: "h1", ResponseContentHash: "resp_ok",
+			MatchHistoryLineage: true,
+			PromptID:            b1.PromptID, PromptIndex: 1, TurnIndex: 1, CommitCounters: true,
+		})
+
+		b2 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity: cred, SessionID: sess, IsNewPromptTurn: true,
+			RequestHash: "h2", ParentRequestHash: "h1", ParentAssistantHash: "resp_ok",
+			MatchHistoryLineage: true,
+		})
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key: b2.Key, Sequence: b2.Sequence, MessageID: "msg_2", RequestID: "req_2",
+			CommitMessageID: true, RequestHash: "h2", ResponseContentHash: "resp_ok",
+			MatchHistoryLineage:   true,
+			SentPreviousMessageID: b2.PreviousMessageID, SentPreviousRequestID: b2.PreviousRequestID,
+			PromptID: b2.PromptID, PromptIndex: 2, TurnIndex: 2, CommitCounters: true,
+		})
+
+		b3 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity: cred, SessionID: sess, IsNewPromptTurn: true,
+			RequestHash: "h3", ParentRequestHash: "h2", ParentAssistantHash: "resp_ok",
+			MatchHistoryLineage: true,
+		})
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key: b3.Key, Sequence: b3.Sequence, MessageID: "msg_3", RequestID: "req_3",
+			CommitMessageID: true, RequestHash: "h3", ResponseContentHash: "resp_ok",
+			MatchHistoryLineage:   true,
+			SentPreviousMessageID: b3.PreviousMessageID, SentPreviousRequestID: b3.PreviousRequestID,
+			PromptID: b3.PromptID, PromptIndex: 3, TurnIndex: 3, CommitCounters: true,
+		})
+
+		// Two concurrent/out-of-order identical retries on Turn 2.
+		b2r1 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity: cred, SessionID: sess, IsNewPromptTurn: true,
+			RequestHash: "h2", ParentRequestHash: "h1", ParentAssistantHash: "resp_ok",
+			MatchHistoryLineage: true,
+		})
+		b2r2 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity: cred, SessionID: sess, IsNewPromptTurn: true,
+			RequestHash: "h2", ParentRequestHash: "h1", ParentAssistantHash: "resp_ok",
+			MatchHistoryLineage: true,
+		})
+		// Commit higher sequence first, then lower sequence out of order.
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key: b2r2.Key, Sequence: b2r2.Sequence, MessageID: "msg_2r2", RequestID: "req_2r2",
+			CommitMessageID: true, RequestHash: "h2", ResponseContentHash: "resp_ok",
+			MatchHistoryLineage: true, IsReplay: b2r2.IsReplay, ReplayBaseSequence: b2r2.ReplayBaseSequence,
+			SentPreviousMessageID: b2r2.PreviousMessageID, SentPreviousRequestID: b2r2.PreviousRequestID,
+			PromptID: b2r2.PromptID, PromptIndex: 2, TurnIndex: 2, CommitCounters: true,
+		})
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key: b2r1.Key, Sequence: b2r1.Sequence, MessageID: "msg_2r1", RequestID: "req_2r1",
+			CommitMessageID: true, RequestHash: "h2", ResponseContentHash: "resp_ok",
+			MatchHistoryLineage: true, IsReplay: b2r1.IsReplay, ReplayBaseSequence: b2r1.ReplayBaseSequence,
+			SentPreviousMessageID: b2r1.PreviousMessageID, SentPreviousRequestID: b2r1.PreviousRequestID,
+			PromptID: b2r1.PromptID, PromptIndex: 2, TurnIndex: 2, CommitCounters: true,
+		})
+
+		// Turn 3 replay still preserves its original predecessor (req_2 / msg_2).
+		b3Retry := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity: cred, SessionID: sess, IsNewPromptTurn: true,
+			RequestHash: "h3", ParentRequestHash: "h2", ParentAssistantHash: "resp_ok",
+			MatchHistoryLineage: true,
+		})
+		if b3Retry.PreviousRequestID != "req_2" || b3Retry.PreviousMessageID != "msg_2" {
+			t.Fatalf("Turn 3 replay lost predecessor after parent retry: got %+v", b3Retry)
+		}
+
+		// A new child of h2 uses the latest primary IDs (req_2r2 / msg_2r2).
+		b3Fresh := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity: cred, SessionID: sess, IsNewPromptTurn: true,
+			RequestHash: "h3_fresh", ParentRequestHash: "h2", ParentAssistantHash: "resp_ok",
+			MatchHistoryLineage: true,
+		})
+		if b3Fresh.PreviousRequestID != "req_2r2" || b3Fresh.PreviousMessageID != "msg_2r2" {
+			t.Fatalf("fresh child should use latest parent retry IDs: got %+v", b3Fresh)
+		}
+
+		// 20 additional identical retries (>16) on Turn 2 must still preserve Turn 3's
+		// original predecessor (req_2 / msg_2) via stable response group identity.
+		for retryIdx := 3; retryIdx <= 22; retryIdx++ {
+			b2rN := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+				CredentialIdentity: cred, SessionID: sess, IsNewPromptTurn: true,
+				RequestHash: "h2", ParentRequestHash: "h1", ParentAssistantHash: "resp_ok",
+				MatchHistoryLineage: true,
+			})
+			CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+				Key: b2rN.Key, Sequence: b2rN.Sequence,
+				MessageID: fmt.Sprintf("msg_2r%d", retryIdx), RequestID: fmt.Sprintf("req_2r%d", retryIdx),
+				CommitMessageID: true, RequestHash: "h2", ResponseContentHash: "resp_ok",
+				MatchHistoryLineage: true, IsReplay: b2rN.IsReplay, ReplayBaseSequence: b2rN.ReplayBaseSequence,
+				SentPreviousMessageID: b2rN.PreviousMessageID, SentPreviousRequestID: b2rN.PreviousRequestID,
+				SentPreviousGroupID: b2rN.ParentGroupID,
+				PromptID:            b2rN.PromptID, PromptIndex: 2, TurnIndex: 2, CommitCounters: true,
+			})
+		}
+		b3RetryMany := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity: cred, SessionID: sess, IsNewPromptTurn: true,
+			RequestHash: "h3", ParentRequestHash: "h2", ParentAssistantHash: "resp_ok",
+			MatchHistoryLineage: true,
+		})
+		if b3RetryMany.PreviousRequestID != "req_2" || b3RetryMany.PreviousMessageID != "msg_2" {
+			t.Fatalf("Turn 3 replay lost predecessor after 22 parent retries: got %+v", b3RetryMany)
+		}
+		b3FreshMany := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity: cred, SessionID: sess, IsNewPromptTurn: true,
+			RequestHash: "h3_fresh_many", ParentRequestHash: "h2", ParentAssistantHash: "resp_ok",
+			MatchHistoryLineage: true,
+		})
+		if b3FreshMany.PreviousRequestID != "req_2r22" || b3FreshMany.PreviousMessageID != "msg_2r22" {
+			t.Fatalf("fresh child after 22 parent retries should use req_2r22/msg_2r22: got %+v", b3FreshMany)
+		}
+	})
+
+	t.Run("translate_request_pair_isolates_baseline_from_working_recorders", func(t *testing.T) {
+		cc := &ClaudeContinuityContext{}
+		ctx := WithClaudeContinuityContext(context.Background(), cc)
+		baseline := []byte(`{"model":"claude-opus-5-6","input":[{"role":"user","content":"Search."},{"type":"web_search_call","id":"ws_srvtoolu_iso","status":"in_progress","action":{"type":"search","query":"go"}},{"role":"user","content":"Next."}]}`)
+		working := []byte(`{"model":"claude-opus-5-6","input":[{"role":"user","content":"Search."},{"type":"web_search_call","id":"ws_srvtoolu_iso","status":"completed","action":{"type":"search","query":"go"}},{"role":"user","content":"Next."}]}`)
+		_, _, errPair := TranslateRequestPairReturningError(ctx, nil, nil, sdktranslator.FormatOpenAIResponse, sdktranslator.FormatClaude, "claude-opus-5-6", baseline, working, false, false)
+		if errPair != nil {
+			t.Fatalf("TranslateRequestPairReturningError error = %v", errPair)
+		}
+		if len(cc.SynthesizedWebSearchIDs) != 0 {
+			t.Fatalf("baseline synthesized web_search leaked into working continuity context: %+v", cc.SynthesizedWebSearchIDs)
+		}
+	})
+}
+
+func testStringSharesBackingBytes(s string, buf []byte) bool {
+	if len(s) == 0 || len(buf) == 0 {
+		return false
+	}
+	strPtr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	bufStart := uintptr(unsafe.Pointer(unsafe.SliceData(buf)))
+	bufEnd := bufStart + uintptr(len(buf))
+	runtime.KeepAlive(buf)
+	runtime.KeepAlive(s)
+	return strPtr >= bufStart && strPtr < bufEnd
+}
+
+func TestCommitClaudeContinuityDetachesBackingBuffers(t *testing.T) {
+	resetClaudeDiagnosticsForTest()
+	defer resetClaudeDiagnosticsForTest()
+
+	padding := strings.Repeat("x", 1<<20)
+	promptUUID := "11111111-2222-4333-8444-555555555555"
+	buf := []byte(`{"pad":"` + padding + `","msg":"msg_019478curr","req":"req_019478curr","prev_msg":"msg_019478prev","prev_req":"req_019478prev","prompt":"` + promptUUID + `","req_hash":"hash_9478_req","resp_content":"hash_resp_content","resp_openai":"hash_resp_openai","resp_responses":"hash_resp_responses","resp_detail":"hash_resp_detail","resp_responses_detail":"hash_resp_responses_detail"}`)
+
+	msgID := ojson.GetBytesNoCopy(buf, "msg").String()
+	reqID := ojson.GetBytesNoCopy(buf, "req").String()
+	prevMsgID := ojson.GetBytesNoCopy(buf, "prev_msg").String()
+	prevReqID := ojson.GetBytesNoCopy(buf, "prev_req").String()
+	promptID := ojson.GetBytesNoCopy(buf, "prompt").String()
+	reqHash := ojson.GetBytesNoCopy(buf, "req_hash").String()
+	respContentHash := ojson.GetBytesNoCopy(buf, "resp_content").String()
+	respOpenAIHash := ojson.GetBytesNoCopy(buf, "resp_openai").String()
+	respResponsesHash := ojson.GetBytesNoCopy(buf, "resp_responses").String()
+	respDetailHash := ojson.GetBytesNoCopy(buf, "resp_detail").String()
+	respResponsesDetailHash := ojson.GetBytesNoCopy(buf, "resp_responses_detail").String()
+
+	if !testStringSharesBackingBytes(prevMsgID, buf) {
+		t.Fatal("test setup: expected ojson.GetBytesNoCopy string to alias buf")
+	}
+
+	assertDetached := func(t *testing.T, label, got, want string) {
+		t.Helper()
+		if got != want {
+			t.Fatalf("%s = %q, want %q", label, got, want)
+		}
+		if testStringSharesBackingBytes(got, buf) {
+			t.Fatalf("%s aliases the %d-byte source buffer", label, len(buf))
+		}
+	}
+
+	t.Run("history_lineage", func(t *testing.T) {
+		res := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity:  "cred-9478-lineage",
+			SessionID:           "sess-9478-lineage",
+			IsNewPromptTurn:     true,
+			RequestHash:         reqHash,
+			MatchHistoryLineage: true,
+		})
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key:                         res.Key,
+			Sequence:                    res.Sequence,
+			MessageID:                   msgID,
+			RequestID:                   reqID,
+			PromptID:                    promptID,
+			PromptIndex:                 1,
+			TurnIndex:                   1,
+			CommitCounters:              true,
+			CommitMessageID:             true,
+			RequestHash:                 reqHash,
+			ResponseContentHash:         respContentHash,
+			ResponseOpenAIHash:          respOpenAIHash,
+			ResponseResponsesHash:       respResponsesHash,
+			ResponseDetailHash:          respDetailHash,
+			ResponseResponsesDetailHash: respResponsesDetailHash,
+			MatchHistoryLineage:         true,
+			SentPreviousMessageID:       prevMsgID,
+			SentPreviousRequestID:       prevReqID,
+		})
+
+		claudeDiagnosticsState.Lock()
+		entry := claudeDiagnosticsState.entries[res.Key]
+		claudeDiagnosticsState.Unlock()
+
+		if len(entry.historyNodes) != 1 || len(entry.historyNodes[0].responses) != 1 {
+			t.Fatalf("unexpected history nodes: %+v", entry.historyNodes)
+		}
+		node := entry.historyNodes[0]
+		resp := node.responses[0]
+		assertDetached(t, "node.requestHash", node.requestHash, "hash_9478_req")
+		assertDetached(t, "node.promptID", node.promptID, promptUUID)
+		assertDetached(t, "node.sentPrevMessageID", node.sentPrevMessageID, "msg_019478prev")
+		assertDetached(t, "node.sentPrevRequestID", node.sentPrevRequestID, "req_019478prev")
+		assertDetached(t, "resp.messageID", resp.messageID, "msg_019478curr")
+		assertDetached(t, "resp.requestID", resp.requestID, "req_019478curr")
+		assertDetached(t, "resp.sentPrevMessageID", resp.sentPrevMessageID, "msg_019478prev")
+		assertDetached(t, "resp.sentPrevRequestID", resp.sentPrevRequestID, "req_019478prev")
+		assertDetached(t, "resp.promptID", resp.promptID, promptUUID)
+		assertDetached(t, "resp.responseContentHash", resp.responseContentHash, "hash_resp_content")
+		assertDetached(t, "resp.responseOpenAIHash", resp.responseOpenAIHash, "hash_resp_openai")
+		assertDetached(t, "resp.responseResponsesHash", resp.responseResponsesHash, "hash_resp_responses")
+		assertDetached(t, "resp.responseDetailHash", resp.responseDetailHash, "hash_resp_detail")
+		assertDetached(t, "resp.responseResponsesDetailHash", resp.responseResponsesDetailHash, "hash_resp_responses_detail")
+		assertDetached(t, "entry.previousMessageID", entry.previousMessageID, "msg_019478curr")
+		assertDetached(t, "entry.previousRequestID", entry.previousRequestID, "req_019478curr")
+		assertDetached(t, "entry.promptID", entry.promptID, promptUUID)
+		assertDetached(t, "entry.lastRequestHash", entry.lastRequestHash, "hash_9478_req")
+		assertDetached(t, "entry.lastTurnPrevMessageID", entry.lastTurnPrevMessageID, "msg_019478prev")
+		assertDetached(t, "entry.lastTurnPrevRequestID", entry.lastTurnPrevRequestID, "req_019478prev")
+		if len(entry.recentMsgs) != 1 {
+			t.Fatalf("unexpected recentMsgs: %+v", entry.recentMsgs)
+		}
+		assertDetached(t, "recentMsgs[0].messageID", entry.recentMsgs[0].messageID, "msg_019478curr")
+		assertDetached(t, "recentMsgs[0].requestID", entry.recentMsgs[0].requestID, "req_019478curr")
+	})
+
+	t.Run("explicit_session", func(t *testing.T) {
+		res := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity:  "cred-9478-session",
+			SessionID:           "sess-9478-session",
+			IsNewPromptTurn:     true,
+			RequestHash:         reqHash,
+			MatchHistoryLineage: false,
+		})
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key:                   res.Key,
+			Sequence:              res.Sequence,
+			MessageID:             msgID,
+			RequestID:             reqID,
+			PromptID:              promptID,
+			PromptIndex:           1,
+			TurnIndex:             1,
+			CommitCounters:        true,
+			CommitMessageID:       true,
+			RequestHash:           reqHash,
+			MatchHistoryLineage:   false,
+			SentPreviousMessageID: prevMsgID,
+			SentPreviousRequestID: prevReqID,
+		})
+
+		claudeDiagnosticsState.Lock()
+		entry := claudeDiagnosticsState.entries[res.Key]
+		claudeDiagnosticsState.Unlock()
+
+		assertDetached(t, "entry.previousMessageID", entry.previousMessageID, "msg_019478curr")
+		assertDetached(t, "entry.previousRequestID", entry.previousRequestID, "req_019478curr")
+		assertDetached(t, "entry.promptID", entry.promptID, promptUUID)
+		assertDetached(t, "entry.lastRequestHash", entry.lastRequestHash, "hash_9478_req")
+		assertDetached(t, "entry.lastTurnPrevMessageID", entry.lastTurnPrevMessageID, "msg_019478prev")
+		assertDetached(t, "entry.lastTurnPrevRequestID", entry.lastTurnPrevRequestID, "req_019478prev")
+		if len(entry.recentMsgs) != 1 {
+			t.Fatalf("unexpected recentMsgs: %+v", entry.recentMsgs)
+		}
+		assertDetached(t, "recentMsgs[0].messageID", entry.recentMsgs[0].messageID, "msg_019478curr")
+		assertDetached(t, "recentMsgs[0].requestID", entry.recentMsgs[0].requestID, "req_019478curr")
+	})
 }
