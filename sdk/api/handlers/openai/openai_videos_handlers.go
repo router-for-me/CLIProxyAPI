@@ -19,6 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -57,6 +58,7 @@ type xaiVideoCreateMetadata struct {
 }
 
 type videoAuthBinding struct {
+	owner     string
 	authID    string
 	model     string
 	expiresAt time.Time
@@ -78,6 +80,10 @@ func (s *videoAuthBindingStore) set(videoID string, authID string, ttl time.Dura
 }
 
 func (s *videoAuthBindingStore) setWithModel(videoID string, authID string, model string, ttl time.Duration) {
+	s.setForOwner(videoID, authID, model, "", ttl)
+}
+
+func (s *videoAuthBindingStore) setForOwner(videoID, authID, model, owner string, ttl time.Duration) {
 	if s == nil {
 		return
 	}
@@ -93,6 +99,7 @@ func (s *videoAuthBindingStore) setWithModel(videoID string, authID string, mode
 	s.mu.Lock()
 	s.cleanupExpiredLocked(now)
 	s.entries[videoID] = videoAuthBinding{
+		owner:     owner,
 		authID:    authID,
 		model:     strings.TrimSpace(model),
 		expiresAt: now.Add(ttl),
@@ -896,6 +903,10 @@ func (h *OpenAIAPIHandler) handleXAIVideosNativePost(c *gin.Context) {
 	if videoModel == "" {
 		videoModel = defaultXAIVideosModel
 	}
+	if c.FullPath() == videosPath && videoModel == registry.MetaVideoModelID {
+		h.createMetaVideo(c, rawJSON)
+		return
+	}
 	if rejectUnsupportedNativeVideosModel(c, videoModel) {
 		return
 	}
@@ -921,6 +932,9 @@ func (h *OpenAIAPIHandler) XAIVideosRetrieve(c *gin.Context) {
 		return
 	}
 
+	if h.serveMetaVideo(c, requestID, false) {
+		return
+	}
 	h.collectVideosRetrieve(c, requestID, false)
 }
 

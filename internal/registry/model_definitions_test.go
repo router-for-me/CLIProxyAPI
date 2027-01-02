@@ -584,3 +584,19 @@ func TestGetGoogleUltraModelsThinkingLevels(t *testing.T) {
 		})
 	}
 }
+
+func TestMetaVideoCatalog(t *testing.T) {
+	models := withMetaVideo(nil)
+	if len(models) != 1 || models[0].ID != MetaVideoModelID || !slices.Contains(models[0].SupportedOutputModalities, "video") {
+		t.Fatal("missing built-in Meta video model")
+	}
+	explicit := &ModelInfo{ID: MetaVideoModelID, DisplayName: "From refreshed catalog"}
+	if got := withMetaVideo([]*ModelInfo{explicit}); len(got) != 1 || got[0] != explicit {
+		t.Fatal("refreshed model duplicated or replaced")
+	}
+	for _, info := range []*ModelInfo{findStaticModel(GetMetaModels(), MetaVideoModelID), LookupStaticModelInfo(MetaVideoModelID), LookupStaticModelInfoByChannel(MetaVideoModelID, "meta")} {
+		if info == nil || info.ID != MetaVideoModelID || info.OwnedBy != "meta" {
+			t.Fatalf("unexpected Meta video definition: %#v", info)
+		}
+	}
+}

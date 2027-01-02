@@ -31,6 +31,7 @@ import (
 // It holds a pool of clients to interact with the backend service.
 type OpenAIAPIHandler struct {
 	*handlers.BaseAPIHandler
+	metaVideos *videoAuthBindingStore
 }
 
 // NewOpenAIAPIHandler creates a new OpenAI API handlers instance.
@@ -44,6 +45,7 @@ type OpenAIAPIHandler struct {
 func NewOpenAIAPIHandler(apiHandlers *handlers.BaseAPIHandler) *OpenAIAPIHandler {
 	return &OpenAIAPIHandler{
 		BaseAPIHandler: apiHandlers,
+		metaVideos:     newVideoAuthBindingStore(),
 	}
 }
 
