@@ -215,7 +215,7 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		}
 	}
 	baseURL := resolveGeminiBaseURL(auth)
-	endpointURL := fmt.Sprintf("%s/%s/models/%s:%s", baseURL, glAPIVersion, baseModel, action)
+	endpointURL := geminiModelActionURL(baseURL, baseModel, action)
 	if opts.Alt != "" && action != "countTokens" {
 		endpointURL = endpointURL + "?$alt=" + url.QueryEscape(opts.Alt)
 	}
@@ -414,7 +414,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	}
 
 	baseURL := resolveGeminiBaseURL(auth)
-	endpointURL := fmt.Sprintf("%s/%s/models/%s:%s", baseURL, glAPIVersion, baseModel, "streamGenerateContent")
+	endpointURL := geminiModelActionURL(baseURL, baseModel, "streamGenerateContent")
 	if opts.Alt == "" {
 		endpointURL = endpointURL + "?alt=sse"
 	} else {
@@ -1249,7 +1249,7 @@ func (e *GeminiExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	}
 
 	baseURL := resolveGeminiBaseURL(auth)
-	url := fmt.Sprintf("%s/%s/models/%s:%s", baseURL, glAPIVersion, baseModel, "countTokens")
+	url := geminiModelActionURL(baseURL, baseModel, "countTokens")
 
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts))
 	helps.FinalizePayloadDoc(ctx, doc)
@@ -1331,6 +1331,14 @@ func geminiAPIKey(a *cliproxyauth.Auth) string {
 		}
 	}
 	return ""
+}
+
+func geminiModelActionURL(baseURL, model, action string) string {
+	baseURL = strings.TrimRight(baseURL, "/")
+	if upstream, err := url.Parse(baseURL); err == nil && strings.HasSuffix(upstream.EscapedPath(), "/models") {
+		return fmt.Sprintf("%s/%s:%s", baseURL, model, action)
+	}
+	return fmt.Sprintf("%s/%s/models/%s:%s", baseURL, glAPIVersion, model, action)
 }
 
 func resolveGeminiBaseURL(auth *cliproxyauth.Auth) string {
