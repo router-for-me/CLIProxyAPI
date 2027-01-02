@@ -2145,6 +2145,13 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 						matchedGroup = group
 					}
 				}
+				if selection.Enum == "" && lookupEnum(selection.ID) == "" && !antigravitycatalog.IsBareGeminiFamilyID(selection.ID) {
+					if parsedLevels := parseAntigravityThinkingGroupLevelsFromResult(groups, selection.ID); len(parsedLevels) > 0 {
+						if group := selection.selectDefaultThinkingVariant(excluded, lookupEnum, parsedLevels); group != "" {
+							matchedGroup = group
+						}
+					}
+				}
 				if explicit, ok := lookupExplicitAntigravityThinkingWebSearchFromResult(snapshot.Get("thinkingWebSearch"), selection.ID); ok {
 					selection.WebSearch = explicit
 					selection.WebSearchExplicit = true
@@ -2213,6 +2220,13 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 						matchedGroup = group
 					}
 				}
+				if selection.Enum == "" && lookupEnum(selection.ID) == "" && !antigravitycatalog.IsBareGeminiFamilyID(selection.ID) {
+					if groupLevels, ok := snapshot.ThinkingGroups[selection.ID]; ok {
+						if group := selection.selectDefaultThinkingVariant(excluded, lookupEnum, groupLevels); group != "" {
+							matchedGroup = group
+						}
+					}
+				}
 				if explicit, ok := snapshot.ThinkingWebSearch[selection.ID]; ok {
 					selection.WebSearch = explicit
 					selection.WebSearchExplicit = true
@@ -2240,10 +2254,40 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 				if _, blocked := unavailable[normSelectionID]; blocked {
 					return AntigravityModelSelection{ID: upstreamModelID}
 				}
-				if resolved, okResolved := resolveBareGeminiFamilyFromModelSet(selection.ID, level, models, unavailable, excluded); okResolved {
-					selection.ID = resolved
+				resolved := false
+				if resolvedID, okResolved := resolveBareGeminiFamilyFromModelSet(selection.ID, level, models, unavailable, excluded); okResolved {
+					selection.ID = resolvedID
 					selection.BareGeminiResolved = true
-				} else {
+					resolved = true
+				} else if groups := doc.Get("thinking_groups"); groups.IsObject() && !antigravitycatalog.IsBareGeminiFamilyID(selection.ID) {
+					if parsedLevels := parseAntigravityThinkingGroupLevelsFromResult(groups, normSelectionID); len(parsedLevels) > 0 {
+						lookupEnum := func(id string) string {
+							normID := strings.ToLower(strings.TrimSpace(id))
+							if _, blocked := unavailable[normID]; blocked {
+								return ""
+							}
+							if _, ok := models[normID]; ok {
+								return id
+							}
+							return ""
+						}
+						if level != "" {
+							target := selection.ID + "-" + level
+							if lookupEnum(target) != "" && !AntigravityModelExcluded(target, excluded) {
+								selection.ID = target
+								if limit, okLimit := parsedLevels[level]; okLimit {
+									selection.MaxOutputTokens = limit
+								}
+								resolved = true
+							}
+						}
+						if !resolved && selection.selectDefaultThinkingVariant(excluded, lookupEnum, parsedLevels) != "" {
+							selection.Enum = ""
+							resolved = true
+						}
+					}
+				}
+				if !resolved {
 					selection = AntigravityModelSelection{ID: upstreamModelID}
 					return selection
 				}
@@ -2845,6 +2889,37 @@ func SameAntigravityModelCatalogScope(before, after *Auth) bool {
 		antigravityLocalModelEnumScope(before) == antigravityLocalModelEnumScope(after)
 }
 
+func lookupAntigravityThinkingGroupLimitFromResult(groups ojson.Result, group, level string) (int, bool) {
+	levels := groups.Get(ojson.Escape(group))
+	if !levels.IsObject() {
+		return -1, false
+	}
+	value := levels.Get(ojson.Escape(level))
+	if value.Type == ojson.Number {
+		if limit, errLimit := strconv.Atoi(value.Raw); errLimit == nil && limit >= 0 {
+			return limit, true
+		}
+	}
+	return -1, true
+}
+
+func parseAntigravityThinkingGroupLevelsFromResult(groups ojson.Result, group string) map[string]int {
+	groupLevels := groups.Get(ojson.Escape(group))
+	if !groupLevels.IsObject() {
+		return nil
+	}
+	parsedLevels := make(map[string]int)
+	groupLevels.ForEach(func(k, v ojson.Result) bool {
+		if v.Type == ojson.Number {
+			if limit, errLimit := strconv.Atoi(v.Raw); errLimit == nil && limit >= 0 {
+				parsedLevels[k.Str] = limit
+			}
+		}
+		return true
+	})
+	return parsedLevels
+}
+
 // lookupLimit returns -1 for a missing or malformed member and zero for a
 // declared member that cannot serve as a target.
 func (selection *AntigravityModelSelection) selectThinkingVariant(level string, excluded []string, lookupEnum func(string) string, lookupLimit func(group, level string) (int, bool)) string {
@@ -2950,6 +3025,36 @@ func (selection *AntigravityModelSelection) selectBareGeminiFamilyVariant(level 
 		}
 	}
 	return ""
+}
+
+func (selection *AntigravityModelSelection) selectDefaultThinkingVariant(excluded []string, lookupEnum func(string) string, levels map[string]int) string {
+	if selection == nil || len(levels) == 0 || lookupEnum == nil || lookupEnum(selection.ID) != "" {
+		return ""
+	}
+	group := selection.ID
+	level := antigravitycatalog.SelectDefaultThinkingLevel(levels, func(cand string) bool {
+		if !antigravitycatalog.ValidThinkingSuffix(cand) || len(group)+1+len(cand) > antigravityModelEnumMaxBytes {
+			return false
+		}
+		target := group + "-" + cand
+		normalized := strings.ToLower(strings.TrimSpace(target))
+		for _, pattern := range excluded {
+			if modelconfig.MatchExcludedModelPattern(strings.ToLower(strings.TrimSpace(pattern)), normalized) {
+				return false
+			}
+		}
+		return lookupEnum(target) != ""
+	})
+	if level == "" {
+		return ""
+	}
+	target := group + "-" + level
+	enum := lookupEnum(target)
+	if enum == "" {
+		return ""
+	}
+	selection.ID, selection.Enum, selection.MaxOutputTokens = target, enum, levels[level]
+	return group
 }
 
 func resolveBareGeminiFamilyFromModelSet(modelID, level string, models, unavailable map[string]struct{}, excluded []string) (string, bool) {

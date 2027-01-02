@@ -801,6 +801,22 @@ func stripAntigravityAICodeMetadata(hints *antigravityModelCapabilityHints) {
 	hints.aicodeFlagsLoaded = false
 }
 
+func cloneAntigravityThinkingGroups(groups map[string]map[string]int) map[string]map[string]int {
+	if len(groups) == 0 {
+		return nil
+	}
+	out := make(map[string]map[string]int, len(groups))
+	for group, levels := range groups {
+		if len(levels) > 0 {
+			out[group] = maps.Clone(levels)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (h antigravityModelCapabilityHints) clone() antigravityModelCapabilityHints {
 	return antigravityModelCapabilityHints{
 		catalogModels:                                (sdkauth.AntigravityModelCapabilityHints{CatalogModels: h.catalogModels}).Clone().CatalogModels,
@@ -808,6 +824,8 @@ func (h antigravityModelCapabilityHints) clone() antigravityModelCapabilityHints
 		aicodeCatalogEndpoint:                        h.aicodeCatalogEndpoint,
 		WebSearchModelIDs:                            maps.Clone(h.WebSearchModelIDs),
 		ModelIDs:                                     maps.Clone(h.ModelIDs),
+		thinkingGroups:                               cloneAntigravityThinkingGroups(h.thinkingGroups),
+		thinkingWebSearch:                            maps.Clone(h.thinkingWebSearch),
 		thinkingGroupWebSearch:                       maps.Clone(h.thinkingGroupWebSearch),
 		explicitThinkingWebSearch:                    maps.Clone(h.explicitThinkingWebSearch),
 		deprecatedModelReroutes:                      maps.Clone(h.deprecatedModelReroutes),
@@ -1170,6 +1188,7 @@ func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hin
 	return sdkauth.BuildPersistedAntigravityCapabilityHints(project, endpoint, sdkauth.AntigravityModelCapabilityHints{
 		ModelIDs:                                     hints.ModelIDs,
 		UnavailableModelIDs:                          hints.unavailableModelIDs,
+		ThinkingGroups:                               hints.thinkingGroups,
 		WebSearchModelIDs:                            persistedAntigravityWebSearchModelIDs(hints),
 		ThinkingWebSearch:                            persistedAntigravityThinkingWebSearch(hints),
 		DeprecatedModelReroutes:                      hints.deprecatedModelReroutes,
@@ -1202,6 +1221,8 @@ func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	return antigravityModelCapabilityHints{
 		ModelIDs:                                     hints.ModelIDs,
 		unavailableModelIDs:                          hints.UnavailableModelIDs,
+		thinkingGroups:                               hints.ThinkingGroups,
+		thinkingWebSearch:                            hints.ThinkingWebSearch,
 		WebSearchModelIDs:                            hints.WebSearchModelIDs,
 		thinkingGroupWebSearch:                       maps.Clone(hints.ThinkingWebSearch),
 		explicitThinkingWebSearch:                    persistedDisabledThinkingWebSearch(hints.ThinkingWebSearch),
@@ -1497,8 +1518,8 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 				snapshotEnums = make(map[string]string)
 			}
 			current.snapshotEnums = snapshotEnums
-			current.snapshotGroups = hints.thinkingGroups
-			current.snapshotThinkingWebSearch = hints.thinkingWebSearch
+			current.snapshotGroups = cloneAntigravityThinkingGroups(hints.thinkingGroups)
+			current.snapshotThinkingWebSearch = maps.Clone(hints.thinkingWebSearch)
 			current.snapshotDeprecatedReroutes = hints.deprecatedModelReroutes
 			current.snapshotDeprecatedEnums = hints.deprecatedModelEnums
 			current.snapshotCapabilities = buildCoreModelCatalogCapabilities(hints)
@@ -1511,8 +1532,6 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 			hints.thinkingGroupWebSearch = publication.AntigravityGroupWebSearch(registry.GetAntigravityModels(), hints.thinkingGroups)
 			hints.explicitThinkingWebSearch = publication.NormalizeAntigravityThinkingWebSearch(hints.thinkingWebSearch)
 			hints.modelEnums = nil
-			hints.thinkingGroups = nil
-			hints.thinkingWebSearch = nil
 			current.hints, current.expiresAt, current.lastUsed = hints.clone(), expiresAt, now
 			antigravityCapabilityCache[cacheKey] = current
 			delete(antigravityAuthFailureCache, flightKey)
