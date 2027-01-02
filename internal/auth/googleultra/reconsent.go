@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -27,11 +28,7 @@ func MarkReconsentRequired(authDir string) {
 	if authDir == "" {
 		return
 	}
-	if errMkdir := os.MkdirAll(authDir, 0o700); errMkdir != nil {
-		log.Warnf("google-ultra: could not save re-consent flag: %v", errMkdir)
-		return
-	}
-	if errWrite := os.WriteFile(filepath.Join(authDir, reconsentFlagFileName), []byte("1\n"), 0o600); errWrite != nil {
+	if errWrite := misc.WriteFileAtomic(filepath.Join(authDir, reconsentFlagFileName), []byte("1\n"), 0o600); errWrite != nil {
 		log.Warnf("google-ultra: could not save re-consent flag: %v", errWrite)
 	}
 }
