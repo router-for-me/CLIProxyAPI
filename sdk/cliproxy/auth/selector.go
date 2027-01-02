@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -105,12 +104,16 @@ const (
 )
 
 type modelCooldownError struct {
-	model          string
-	resetIn        time.Duration
+	model   string
+	resetIn time.Duration
+	// resetAt is resetIn as a deadline, fixed once so every use of the error reports the same reset.
+	resetAt        time.Time
 	provider       string
 	cause          error
 	claudeCooldown bool
-	claudeSignals  map[string]string
+	// claudeSignals is the evidence kept with the cooldown that ends at resetAt:
+	// Claude's rejected headers or, when claudeCooldown is false, Codex's usage limit.
+	claudeSignals map[string]string
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -134,6 +137,7 @@ func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Dur
 		model:          model,
 		provider:       provider,
 		resetIn:        resetIn,
+		resetAt:        time.Now().Add(resetIn),
 		cause:          cause,
 		claudeCooldown: claudeCooldown,
 		claudeSignals:  maps.Clone(claudeSignals),
@@ -164,39 +168,28 @@ func (e *modelCooldownError) Error() string {
 	if e.provider != "" {
 		message = fmt.Sprintf("%s via provider %s", message, e.provider)
 	}
-	resetSeconds := int(math.Ceil(e.resetIn.Seconds()))
-	if resetSeconds < 0 {
-		resetSeconds = 0
-	}
 	displayDuration := e.resetIn
 	if displayDuration > 0 && displayDuration < time.Second {
 		displayDuration = time.Second
 	} else {
 		displayDuration = displayDuration.Round(time.Second)
 	}
-	errorBody := map[string]any{
-		"code":          "model_cooldown",
-		"message":       message,
-		"model":         e.model,
-		"reset_time":    displayDuration.String(),
-		"reset_seconds": resetSeconds,
-	}
-	if e.provider != "" {
-		errorBody["provider"] = e.provider
-	}
+	doc := ojson.NewDocString(`{"error":{"code":"model_cooldown"}}`)
 	if e.cause != nil {
 		if causeText := ExtractUpstreamErrorSummary(e.cause.Error()); causeText != "" {
-			errorBody["last_upstream_error"] = causeText
+			_ = doc.Set("error.last_upstream_error", causeText)
 			message += fmt.Sprintf(" (last error: %s)", causeText)
-			errorBody["message"] = message
 		}
 	}
-	payload := map[string]any{"error": errorBody}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Sprintf(`{"error":{"code":"model_cooldown","message":"%s"}}`, message)
+	_ = doc.Set("error.message", message)
+	_ = doc.Set("error.model", e.model)
+	if e.provider != "" {
+		_ = doc.Set("error.provider", e.provider)
 	}
-	return string(data)
+	_ = doc.Set("error.reset_seconds", e.resetSeconds())
+	_ = doc.Set("error.reset_time", displayDuration.String())
+	e.setCodexUsageLimitFields(doc)
+	return doc.String()
 }
 
 var (
@@ -768,10 +761,13 @@ func claudeUnifiedCooldownForAuth(auth *Auth, model string, now time.Time) (bool
 	return claudeSignalsFromEvaluatedQuota(auth.Quota)
 }
 
+// claudeCooldownMetadataForAuths reports whether Claude quota blocks every auth, and
+// the evidence kept with the cooldown of the auth that recovers first.
 func claudeCooldownMetadataForAuths(ctx context.Context, auths []*Auth, modelForAuth func(*Auth) string, now time.Time, clientHeaders ...http.Header) (bool, map[string]string) {
 	if len(auths) == 0 {
 		return false, nil
 	}
+	allClaude := true
 	var earliestAuth *Auth
 	var earliestSignals map[string]string
 	var earliestNext time.Time
@@ -781,12 +777,13 @@ func claudeCooldownMetadataForAuths(ctx context.Context, auths []*Auth, modelFor
 			checkModel = modelForAuth(candidate)
 		}
 		okClaude, signals := claudeUnifiedCooldownForAuth(candidate, checkModel, now)
-		if !okClaude {
-			return false, nil
-		}
+		allClaude = allClaude && okClaude
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, clientHeaders...)
 		if blocked && reason == blockReasonCooldown && next.After(now) {
 			if earliestAuth == nil || next.Before(earliestNext) || (next.Equal(earliestNext) && candidate.ID < earliestAuth.ID) {
+				if !okClaude {
+					signals = codexUsageLimitSignalsUntil(candidate, checkModel, next)
+				}
 				earliestAuth = candidate
 				earliestSignals = signals
 				earliestNext = next
@@ -796,7 +793,7 @@ func claudeCooldownMetadataForAuths(ctx context.Context, auths []*Auth, modelFor
 	if earliestAuth == nil {
 		return false, nil
 	}
-	return true, earliestSignals
+	return allClaude, earliestSignals
 }
 
 func authPriority(auth *Auth) int {

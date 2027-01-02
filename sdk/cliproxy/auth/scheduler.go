@@ -726,9 +726,9 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	var latestAuthErr error
 
 	allClaude := true
-	var earliestClaudeTime time.Time
-	var earliestClaudeID string
-	var earliestClaudeSignals map[string]string
+	var signalsTime time.Time
+	var signalsID string
+	var signals map[string]string
 	var blockingReasons CredentialBlockingSummary
 
 	for _, providerKey := range providers {
@@ -749,14 +749,13 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 			earliest = localEarliest
 		}
 		if localTotal > 0 {
-			localClaude, localClaudeEarliest, localClaudeID, localSignals := shard.claudeCooldownSummaryLocked(providerKey, model, now, predicate)
-			if !localClaude {
-				allClaude = false
-			} else if allClaude && !localClaudeEarliest.IsZero() {
-				if earliestClaudeTime.IsZero() || localClaudeEarliest.Before(earliestClaudeTime) || (localClaudeEarliest.Equal(earliestClaudeTime) && localClaudeID < earliestClaudeID) {
-					earliestClaudeTime = localClaudeEarliest
-					earliestClaudeID = localClaudeID
-					earliestClaudeSignals = localSignals
+			localClaude, localSignalsTime, localSignalsID, localSignals := shard.claudeCooldownSummaryLocked(providerKey, model, now, predicate)
+			allClaude = allClaude && localClaude
+			if !localSignalsTime.IsZero() {
+				if signalsTime.IsZero() || localSignalsTime.Before(signalsTime) || (localSignalsTime.Equal(signalsTime) && localSignalsID < signalsID) {
+					signalsTime = localSignalsTime
+					signalsID = localSignalsID
+					signals = localSignals
 				}
 			}
 		}
@@ -792,11 +791,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 		if resetIn < 0 {
 			resetIn = 0
 		}
-		var claudeSignals map[string]string
-		if allClaude {
-			claudeSignals = earliestClaudeSignals
-		}
-		return newModelCooldownErrorForCandidates(model, "", resetIn, lastCandidateErr, allClaude, claudeSignals)
+		return newModelCooldownErrorForCandidates(model, "", resetIn, lastCandidateErr, allClaude, signals)
 	}
 	if unauthorizedCount == total {
 		terminalCause := latestAuthErr
@@ -1763,11 +1758,14 @@ func (m *modelScheduler) availabilitySummaryLocked(predicate func(*scheduledAuth
 	return total, cooldownCount, unauthorizedCount, earliest
 }
 
+// claudeCooldownSummaryLocked reports whether Claude quota blocks every entry, and the
+// deadline, auth ID and cooldown evidence of the entry that recovers first.
 func (m *modelScheduler) claudeCooldownSummaryLocked(fallbackProvider, model string, now time.Time, predicate func(*scheduledAuth) bool) (bool, time.Time, string, map[string]string) {
 	if m == nil {
 		return false, time.Time{}, "", nil
 	}
 	matched := 0
+	allClaude := true
 	var earliest time.Time
 	var earliestID string
 	var earliestAuth *Auth
@@ -1788,19 +1786,18 @@ func (m *modelScheduler) claudeCooldownSummaryLocked(fallbackProvider, model str
 		} else {
 			entryProvider = strings.ToLower(strings.TrimSpace(fallbackProvider))
 		}
-		if entryProvider != "claude" {
-			return false, time.Time{}, "", nil
-		}
 		checkModel := model
 		if existingModelState(entry.auth, checkModel) == nil && m.modelKey != "" {
 			checkModel = m.modelKey
 		}
 		okClaude, signals := claudeUnifiedCooldownForAuth(entry.auth, checkModel, now)
-		if !okClaude {
-			return false, time.Time{}, "", nil
-		}
+		okClaude = okClaude && entryProvider == "claude"
+		allClaude = allClaude && okClaude
 		if entry.state == scheduledStateCooldown && !entry.nextRetryAt.IsZero() {
 			if earliestAuth == nil || entry.nextRetryAt.Before(earliest) || (entry.nextRetryAt.Equal(earliest) && entry.auth.ID < earliestID) {
+				if !okClaude {
+					signals = codexUsageLimitSignalsUntil(entry.auth, checkModel, entry.nextRetryAt)
+				}
 				earliest = entry.nextRetryAt
 				earliestID = entry.auth.ID
 				earliestAuth = entry.auth
@@ -1811,7 +1808,7 @@ func (m *modelScheduler) claudeCooldownSummaryLocked(fallbackProvider, model str
 	if matched == 0 || earliestAuth == nil {
 		return false, time.Time{}, "", nil
 	}
-	return true, earliest, earliestID, earliestSignals
+	return allClaude, earliest, earliestID, earliestSignals
 }
 
 // rebuildIndexesLocked reconstructs ready and blocked views from the current entry map.

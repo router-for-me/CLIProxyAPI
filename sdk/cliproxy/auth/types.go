@@ -417,8 +417,9 @@ type QuotaState struct {
 	// Cooldown transitions must use applyCooldownFields so they cannot replace
 	// this snapshot.
 	Signals map[string]string `json:"signals,omitempty"`
-	// cooldownSignals retains rejected quota headers captured when the active
-	// cooldown was recorded so out-of-order completions cannot overwrite them.
+	// cooldownSignals retains the rejected quota headers or Codex usage limit
+	// captured when the active cooldown was recorded so out-of-order completions
+	// cannot overwrite them.
 	cooldownSignals   map[string]string
 	cooldownEvaluated bool
 }
