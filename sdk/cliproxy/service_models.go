@@ -166,6 +166,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCacheOutcome(ctx context.Con
 				excluded = entry.ExcludedModels
 			}
 		}
+		models = s.withLiveModels(cfg, a, models)
 	case "codex":
 		if authKind == "apikey" {
 			if !isNonConfigCatalogAuth(a) {
@@ -181,6 +182,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCacheOutcome(ctx context.Con
 
 		models = coreauth.CodexModelsForPlan(a.Attributes["plan_type"],
 			registry.GetCodexProModels, registry.GetCodexPlusModels, registry.GetCodexTeamModels, registry.GetCodexFreeModels)
+		models = s.withLiveModels(cfg, a, models)
 	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
 		models = registry.GetKimiModels()
 	case "xai":
