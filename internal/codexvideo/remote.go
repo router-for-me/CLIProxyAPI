@@ -6,7 +6,6 @@
 package codexvideo
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -24,12 +23,13 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexapps"
 )
 
 const (
 	backendBaseURL = "https://chatgpt.com/backend-api"
 	filesURL       = backendBaseURL + "/files"
-	mcpURL         = backendBaseURL + "/ps/mcp"
+	mcpURL         = codexapps.URL
 
 	fileURIPrefix   = "sediment://"
 	fileUseCase     = "codex"
@@ -42,18 +42,11 @@ const (
 	// Copied from the tool's tools/list _meta._codex_apps entry, which Codex forwards on tools/call.
 	videoViewResourceURI = "/connector_openai_video_tool/implicit_link::connector_openai_video_tool/video_view"
 
-	mcpProtocolVersion = "2025-06-18"
-	mcpClientName      = "codex-mcp-client"
-	mcpClientVersion   = "0.177.4"
-	productSKU         = "codex"
-	originator         = "codex_cli_rs"
-
 	viewResolution = 360
 	maxFrames      = 12
 	maxSourceRef   = 1024
 
 	maxJSONResponseBytes = 1 << 20
-	maxMCPResponseBytes  = 64 << 20
 	maxErrorBodyBytes    = 512
 )
 
@@ -76,11 +69,7 @@ var (
 )
 
 // Remote uploads videos and views frames through the ChatGPT Codex backend.
-type Remote struct {
-	Client    *http.Client
-	Token     string
-	AccountID string
-}
+type Remote codexapps.Client
 
 // Upload stores data as a Codex file and returns its sediment:// reference.
 // A non-empty model attributes the upload to the video_view action.
@@ -94,7 +83,7 @@ func (r Remote) Upload(ctx context.Context, data []byte, model string) (string, 
 	if len(data) > uploadLimit {
 		return "", fmt.Errorf("codexvideo: video is too large: %d bytes exceeds the limit of %d bytes", len(data), uploadLimit)
 	}
-	client := r.httpClient()
+	client := codexapps.Client(r).HTTPClient()
 
 	createDoc := ojson.NewDocString(`{}`)
 	if err := setAll(createDoc,
@@ -190,25 +179,12 @@ func (r Remote) View(ctx context.Context, ref string, start, end, fps float64) (
 		return nil, err
 	}
 
-	call := ojson.NewDocString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`)
-	if err := setAll(call,
-		"params.name", videoViewTool,
-		"params._meta._codex_apps.resource_uri", videoViewResourceURI,
-		"params._meta._codex_apps.contains_mcp_source", true,
-		"params._meta._codex_apps.call_id", "call_"+uuid.NewString(),
-	); err != nil {
+	session, err := codexapps.Client(r).Open(ctx)
+	if err != nil {
 		return nil, err
 	}
-	if err := call.SetRawBytes("params.arguments", args.Bytes()); err != nil {
-		return nil, err
-	}
-
-	session := &mcpSession{remote: r, client: r.httpClient()}
-	defer session.close(ctx)
-	if err := session.initialize(ctx); err != nil {
-		return nil, err
-	}
-	result, err := session.request(ctx, call.Bytes(), "1")
+	defer session.Close(ctx)
+	result, err := session.Call(ctx, videoViewTool, videoViewResourceURI, args)
 	if err != nil {
 		return nil, err
 	}
@@ -222,29 +198,12 @@ func (r Remote) checkAuth() error {
 	return nil
 }
 
-// httpClient never follows redirects, so credentials and signed URLs cannot leak to another origin.
-func (r Remote) httpClient() *http.Client {
-	client := http.Client{}
-	if r.Client != nil {
-		client = *r.Client
-	}
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &client
-}
-
-func (r Remote) setAuthHeaders(header http.Header) {
-	header.Set("Authorization", "Bearer "+strings.TrimSpace(r.Token))
-	if accountID := strings.TrimSpace(r.AccountID); accountID != "" {
-		header.Set("ChatGPT-Account-ID", accountID)
-	}
-}
-
 func (r Remote) postBackendJSON(ctx context.Context, client *http.Client, target string, body []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("codexvideo: build request: %w", err)
 	}
-	r.setAuthHeaders(req.Header)
+	codexapps.Client(r).SetAuthHeaders(req.Header)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -414,190 +373,6 @@ func validHostLabels(prefix string) bool {
 	return true
 }
 
-type mcpSession struct {
-	remote    Remote
-	client    *http.Client
-	sessionID string
-	protocol  string
-}
-
-func (s *mcpSession) initialize(ctx context.Context) error {
-	init := ojson.NewDocString(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{}}}`)
-	if err := setAll(init,
-		"params.protocolVersion", mcpProtocolVersion,
-		"params.clientInfo.name", mcpClientName,
-		"params.clientInfo.title", "Codex",
-		"params.clientInfo.version", mcpClientVersion,
-	); err != nil {
-		return err
-	}
-	result, err := s.request(ctx, init.Bytes(), "0")
-	if err != nil {
-		return err
-	}
-	s.protocol = ojson.GetBytes(result, "protocolVersion").String()
-	if s.protocol == "" {
-		return errors.New("codexvideo: MCP initialize response has no protocolVersion")
-	}
-	_, err = s.post(ctx, []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`), "")
-	return err
-}
-
-// request posts one JSON-RPC request and returns its result.
-func (s *mcpSession) request(ctx context.Context, body []byte, id string) ([]byte, error) {
-	message, err := s.post(ctx, body, id)
-	if err != nil {
-		return nil, err
-	}
-	if message == nil {
-		return nil, errors.New("codexvideo: MCP server accepted a request without a response")
-	}
-	if rpcErr := ojson.GetBytes(message, "error"); rpcErr.Exists() {
-		return nil, fmt.Errorf("codexvideo: MCP error %d: %s", rpcErr.Get("code").Int(), truncate(rpcErr.Get("message").String()))
-	}
-	result := ojson.GetBytes(message, "result")
-	if !result.Exists() {
-		return nil, errors.New("codexvideo: MCP response has no result")
-	}
-	return []byte(result.Raw), nil
-}
-
-// post sends one message using the streamable HTTP transport. For requests it
-// returns the response message whose id matches; server notifications and
-// requests interleaved on the event stream are skipped.
-func (s *mcpSession) post(ctx context.Context, body []byte, id string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, mcpURL, bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("codexvideo: build MCP request: %w", err)
-	}
-	s.setHeaders(req.Header)
-	req.Header.Set("Accept", "text/event-stream, application/json")
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("codexvideo: MCP request: %w", err)
-	}
-	defer closeBody(resp)
-	if session := resp.Header.Get("Mcp-Session-Id"); session != "" && s.sessionID == "" {
-		s.sessionID = session
-	}
-	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
-		return nil, nil
-	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
-			return nil, upstreamStatus{code: resp.StatusCode}
-		}
-		payload, _ := readLimited(resp.Body, maxErrorBodyBytes)
-		if resp.StatusCode == http.StatusNotFound && s.sessionID != "" {
-			return nil, errors.New("codexvideo: MCP session expired with 404 Not Found")
-		}
-		return nil, fmt.Errorf("codexvideo: MCP request failed with status %d: %s", resp.StatusCode, errorBody(payload))
-	}
-	if id == "" {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return nil, nil
-	}
-	body2 := &limitedReader{r: resp.Body, remaining: maxMCPResponseBytes}
-	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
-	switch mediaType {
-	case "text/event-stream":
-		return readEventStream(body2, id)
-	case "application/json":
-		payload, errRead := io.ReadAll(body2)
-		if errRead != nil {
-			return nil, fmt.Errorf("codexvideo: read MCP response: %w", errRead)
-		}
-		if !isResponseFor(payload, id) {
-			return nil, errors.New("codexvideo: MCP response id does not match the request")
-		}
-		return payload, nil
-	default:
-		return nil, fmt.Errorf("codexvideo: unexpected MCP response content type %q", mediaType)
-	}
-}
-
-func (s *mcpSession) setHeaders(header http.Header) {
-	s.remote.setAuthHeaders(header)
-	header.Set("X-OpenAI-Product-Sku", productSKU)
-	header.Set("originator", originator)
-	if s.sessionID != "" {
-		header.Set("Mcp-Session-Id", s.sessionID)
-	}
-	if s.protocol != "" {
-		header.Set("MCP-Protocol-Version", s.protocol)
-	}
-}
-
-// close ends the server session; failures are ignored because the frames are already read.
-func (s *mcpSession) close(ctx context.Context) {
-	if s.sessionID == "" || ctx.Err() != nil {
-		return
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, mcpURL, nil)
-	if err != nil {
-		return
-	}
-	s.setHeaders(req.Header)
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return
-	}
-	closeBody(resp)
-}
-
-func readEventStream(body io.Reader, id string) ([]byte, error) {
-	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxMCPResponseBytes)
-	var (
-		data      bytes.Buffer
-		hasData   bool
-		eventName string
-	)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			if hasData && (eventName == "" || eventName == "message") && isResponseFor(data.Bytes(), id) {
-				return append([]byte(nil), data.Bytes()...), nil
-			}
-			data.Reset()
-			hasData = false
-			eventName = ""
-			continue
-		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		field, value, _ := strings.Cut(line, ":")
-		value = strings.TrimPrefix(value, " ")
-		switch field {
-		case "data":
-			if hasData {
-				data.WriteByte('\n')
-			}
-			data.WriteString(value)
-			hasData = true
-		case "event":
-			eventName = value
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("codexvideo: read MCP event stream: %w", err)
-	}
-	if hasData && (eventName == "" || eventName == "message") && isResponseFor(data.Bytes(), id) {
-		return append([]byte(nil), data.Bytes()...), nil
-	}
-	return nil, errors.New("codexvideo: MCP event stream ended without a response")
-}
-
-func isResponseFor(message []byte, id string) bool {
-	parsed := ojson.ParseBytes(message)
-	if parsed.Get("method").Exists() {
-		return false
-	}
-	return strings.TrimSpace(parsed.Get("id").Raw) == id && (parsed.Get("result").Exists() || parsed.Get("error").Exists())
-}
-
 func framesFromResult(result []byte) ([]string, error) {
 	var payload struct {
 		IsError bool `json:"isError"`
@@ -719,23 +494,6 @@ func setAll(doc *ojson.Doc, pairs ...any) error {
 		}
 	}
 	return nil
-}
-
-type limitedReader struct {
-	r         io.Reader
-	remaining int64
-}
-
-func (l *limitedReader) Read(p []byte) (int, error) {
-	if l.remaining <= 0 {
-		return 0, fmt.Errorf("response exceeds %d bytes", maxMCPResponseBytes)
-	}
-	if int64(len(p)) > l.remaining {
-		p = p[:l.remaining]
-	}
-	n, err := l.r.Read(p)
-	l.remaining -= int64(n)
-	return n, err
 }
 
 func readLimited(r io.Reader, limit int64) ([]byte, error) {

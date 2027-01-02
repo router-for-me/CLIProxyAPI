@@ -1353,14 +1353,29 @@ func IsCodexUseSIWCForRequest(ctx context.Context, a *Auth, clientHeaders ...htt
 	return true
 }
 
-// SupportsCodexVideo checks static routing eligibility. Actual app entitlement
-// is determined by the upstream service, not the subscription name.
+// SupportsCodexVideo checks static routing eligibility for hosted video reads.
 func SupportsCodexVideo(ctx context.Context, a *Auth, headers http.Header) bool {
+	return supportsCodexApps(ctx, a, headers)
+}
+
+// CodexAppsCredentials resolves the direct ChatGPT OAuth identity for hosted
+// tools. Individual tool access is determined by the upstream account catalog.
+func CodexAppsCredentials(ctx context.Context, a *Auth, headers http.Header) (token, accountID string, ok bool) {
+	if !supportsCodexApps(ctx, a, headers) {
+		return "", "", false
+	}
+	token = authOuterAccessToken(a)
+	if token == "" {
+		return "", "", false
+	}
+	return token, authMetadataString(a, "account_id"), true
+}
+
+func supportsCodexApps(ctx context.Context, a *Auth, headers http.Header) bool {
 	if a == nil || a.Provider != "codex" || a.AuthKind() != AuthKindOAuth || a.Attributes["base_url"] != "" || a.Attributes["api_key"] != "" || IsCodexUseSIWCForRequest(ctx, a, headers) {
 		return false
 	}
-	account, _ := a.Metadata["account_id"].(string)
-	return strings.TrimSpace(account) != ""
+	return authMetadataString(a, "account_id") != ""
 }
 
 // OuterExpirationTime extracts the outer credential expiration timestamp, ignoring the nested "siwc" section.

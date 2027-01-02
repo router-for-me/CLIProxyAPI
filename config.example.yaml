@@ -1459,8 +1459,12 @@ oauth:
     #     - pattern: '(?m)^You are omp[^\n]*\n?'
     #       replacement: ""
 
-# Image and video behavior.
+# Image, video and sound behavior.
 multimedia:
+  # Experimental Sound generation through eligible local Codex OAuth accounts.
+  # Requires authenticated callers. See docs/codex-sound.md before enabling.
+  codex-sound: false
+
   # Experimental: stage MP4 files in memory for Codex OAuth video reads.
   # Requires authenticated callers. See docs/codex-video.md before enabling.
   codex-video: false
