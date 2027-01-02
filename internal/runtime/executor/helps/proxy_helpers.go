@@ -34,7 +34,16 @@ import (
 // Returns:
 //   - *http.Client: An HTTP client with configured proxy or transport
 func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (clientOut *http.Client) {
-	defer func() { clientOut = httptransport.Decorate(ctx, clientOut) }()
+	defer func() {
+		if clientOut != nil && auth != nil && auth.Attributes["request_compression"] == "true" {
+			base := clientOut.Transport
+			if base == nil {
+				base = http.DefaultTransport
+			}
+			clientOut.Transport = AntigravityGzipTransport{Base: base, MinBytes: 1024, AllowAnyPath: true}
+		}
+		clientOut = httptransport.Decorate(ctx, clientOut)
+	}()
 	httpClient := &http.Client{}
 	if timeout > 0 {
 		httpClient.Timeout = timeout
