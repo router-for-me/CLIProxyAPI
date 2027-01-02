@@ -22,6 +22,184 @@ const (
 	claudeCompactionSummaryText   = "Sealed summary of the build."
 )
 
+func TestClaudeCompactionSummaryFormats_Issue9465(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{"claude without stop_reason", `{"id":"msg_1","model":"claude-opus-5-6","type":"message","role":"assistant","content":[{"type":"text","text":"Summary."}]}`},
+		{"openai chat", `{"choices":[{"message":{"role":"assistant","content":"Summary."},"finish_reason":"stop"}]}`},
+		{"openai responses", `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Summary."}]}]}`},
+		{"gemini", `{"candidates":[{"content":{"parts":[{"text":"Summary."}]},"finishReason":"STOP"}]}`},
+		{"claude empty stop_reason", `{"content":[{"type":"text","text":"Summary."}],"stop_reason":""}`},
+		{"chat without finish_reason", `{"choices":[{"message":{"content":"Summary."}}]}`},
+		{"responses without status", `{"output":[{"type":"reasoning"},{"type":"message","content":"Summary."}]}`},
+		{"gemini without finishReason", `{"candidates":[{"content":{"parts":[{"thought":true,"text":"Thought."},{"text":"Summary."}]}}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			defer server.Close()
+
+			auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL}}
+			resp, _, errRun := runCompactionMode(t.Context(), NewClaudeExecutor(&config.Config{}), auth, "claude-opus-5-6", false, "responses/compact")
+			if errRun != nil {
+				t.Fatalf("Execute() error = %v", errRun)
+			}
+			capsule := ojson.GetBytesNoCopy(resp.Payload, "output.0.encrypted_content").String()
+			if got, err := helps.UnsealAntigravityCompaction(capsule); err != nil || got != "Summary." {
+				t.Fatalf("unsealed summary = (%q, %v), want (Summary., nil)", got, err)
+			}
+		})
+	}
+}
+
+func TestClaudeCompactionSummaryUsage_Issue9465(t *testing.T) {
+	type tokens struct {
+		input, output, total, cached, reasoning int64
+	}
+	for _, tc := range []struct {
+		name, reply           string
+		wantUsage, wantRecord tokens
+		wantTier              string
+	}{
+		{
+			name:       "chat",
+			reply:      `{"choices":[{"message":{"content":"Summary."},"finish_reason":"stop"}],"usage":{"prompt_tokens":21,"completion_tokens":8,"total_tokens":29,"prompt_tokens_details":{"cached_tokens":5},"completion_tokens_details":{"reasoning_tokens":3}}}`,
+			wantUsage:  tokens{21, 8, 29, 5, 3},
+			wantRecord: tokens{21, 8, 29, 5, 3},
+		},
+		{
+			name:       "responses",
+			reply:      `{"status":"completed","output":[{"type":"message","content":"Summary."}],"usage":{"input_tokens":32,"output_tokens":9,"total_tokens":41,"input_tokens_details":{"cached_tokens":7},"output_tokens_details":{"reasoning_tokens":4}}}`,
+			wantUsage:  tokens{32, 9, 41, 7, 4},
+			wantRecord: tokens{32, 9, 41, 7, 4},
+		},
+		{
+			name:       "wrapped responses",
+			reply:      `{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":"Summary."}],"usage":{"input_tokens":18,"output_tokens":6,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}}}`,
+			wantUsage:  tokens{18, 6, 24, 4, 2},
+			wantRecord: tokens{18, 6, 24, 4, 2},
+		},
+		{
+			name:       "wrapped responses with only service tier and top-level counts",
+			reply:      `{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":"Summary."}],"usage":{},"service_tier":"priority"},"usage":{"input_tokens":25,"output_tokens":6,"total_tokens":31,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}}`,
+			wantUsage:  tokens{25, 6, 31, 4, 2},
+			wantRecord: tokens{25, 6, 31, 4, 2},
+			wantTier:   "priority",
+		},
+		{
+			name:       "gemini",
+			reply:      `{"candidates":[{"content":{"parts":[{"text":"Summary."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":27,"candidatesTokenCount":6,"thoughtsTokenCount":3,"cachedContentTokenCount":8,"totalTokenCount":36}}`,
+			wantUsage:  tokens{27, 9, 36, 8, 3},
+			wantRecord: tokens{27, 6, 36, 8, 3},
+		},
+		{
+			name:       "wrapped gemini",
+			reply:      `{"response":{"candidates":[{"content":{"parts":[{"text":"Summary."}]}}],"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":5,"cachedContentTokenCount":2}}}`,
+			wantUsage:  tokens{15, 5, 20, 2, 0},
+			wantRecord: tokens{15, 5, 20, 2, 0},
+		},
+		{
+			name:       "claude",
+			reply:      `{"content":[{"type":"text","text":"Summary."}],"usage":{"input_tokens":11,"output_tokens":7,"cache_creation_input_tokens":3,"cache_read_input_tokens":100,"output_tokens_details":{"thinking_tokens":2}}}`,
+			wantUsage:  tokens{114, 7, 121, 100, 2},
+			wantRecord: tokens{11, 7, 121, 100, 2},
+		},
+	} {
+		for _, mode := range []struct {
+			name, alt string
+			stream    bool
+		}{{"compact", "responses/compact", false}, {"stream", "", true}} {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.reply)
+				}))
+				defer server.Close()
+
+				auth := &cliproxyauth.Auth{
+					ID:         t.Name(),
+					Provider:   "claude",
+					Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL},
+				}
+				capture := registerCompactionUsageCapture(t, auth.ID)
+				_, payload, errRun := runCompactionMode(t.Context(), NewClaudeExecutor(&config.Config{}), auth, "claude-opus-5-6", mode.stream, mode.alt)
+				if errRun != nil {
+					t.Fatalf("compaction failed: %v", errRun)
+				}
+				var u ojson.Result
+				if mode.stream {
+					u = claudeCompactionCompletedResponse(t, string(payload)).Get("response.usage")
+				} else {
+					u = ojson.GetBytesNoCopy(payload, "usage")
+				}
+				got := tokens{
+					u.Get("input_tokens").Int(), u.Get("output_tokens").Int(), u.Get("total_tokens").Int(),
+					u.Get("input_tokens_details.cached_tokens").Int(), u.Get("output_tokens_details.reasoning_tokens").Int(),
+				}
+				if got != tc.wantUsage {
+					t.Errorf("response usage = %+v, want %+v", got, tc.wantUsage)
+				}
+				rec := requireSingleUsageRecord(t, capture)
+				d := rec.Detail
+				reported := tokens{d.InputTokens, d.OutputTokens, d.TotalTokens, d.CachedTokens, d.ReasoningTokens}
+				if rec.Failed || reported != tc.wantRecord {
+					t.Errorf("published usage = %+v (failed=%t), want %+v (success)", reported, rec.Failed, tc.wantRecord)
+				}
+				if rec.ResponseServiceTier != tc.wantTier {
+					t.Errorf("response service tier = %q, want %q", rec.ResponseServiceTier, tc.wantTier)
+				}
+			})
+		}
+	}
+}
+
+func TestClaudeCompactionRejectsInvalidSummaries_Issue9465(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{"claude max_tokens", `{"stop_reason":"max_tokens","content":[{"type":"text","text":"Partial"}]}`},
+		{"claude refusal without stop_reason", `{"stop_details":{"type":"refusal"},"content":[{"type":"text","text":"I cannot help."}]}`},
+		{"claude refusal with empty stop_reason", `{"stop_reason":"","stop_details":{"type":"refusal"},"content":[{"type":"text","text":"I cannot help."}]}`},
+		{"claude tool_use", `{"content":[{"type":"text","text":"Partial"},{"type":"tool_use","name":"read"}]}`},
+		{"claude blank", `{"content":[{"type":"text","text":" \n "}]}`},
+		{"claude stop_reason overrides chat", `{"stop_reason":"refusal","choices":[{"message":{"content":"Partial"}}]}`},
+		{"claude empty content overrides chat", `{"content":[],"choices":[{"message":{"content":"Partial"}}]}`},
+		{"chat length", `{"choices":[{"message":{"content":"Partial"},"finish_reason":"length"}]}`},
+		{"chat content_filter", `{"choices":[{"message":{"content":"Partial"},"finish_reason":"content_filter"}]}`},
+		{"chat tool_calls", `{"choices":[{"message":{"content":"Partial","tool_calls":[{"type":"function"}]},"finish_reason":"stop"}]}`},
+		{"chat function_call", `{"choices":[{"message":{"content":"Partial","function_call":{"name":"read"}}}]}`},
+		{"chat blank", `{"choices":[{"message":{"content":" \t "}}]}`},
+		{"responses incomplete", `{"status":"incomplete","output":[{"type":"message","content":"Partial"}]}`},
+		{"responses failed", `{"status":"failed","output":[{"type":"message","content":"Partial"}]}`},
+		{"responses cancelled", `{"status":"cancelled","output":[{"type":"message","content":"Partial"}]}`},
+		{"responses function_call", `{"status":"completed","output":[{"type":"message","content":"Partial"},{"type":"function_call"}]}`},
+		{"responses tool without status", `{"output":[{"type":"custom_tool_call"},{"type":"message","content":"Partial"}]}`},
+		{"responses incomplete item", `{"output":[{"type":"message","status":"incomplete","content":"Partial"}]}`},
+		{"responses blank", `{"status":"completed","output":[{"type":"message","content":" "}]}`},
+		{"gemini MAX_TOKENS", `{"candidates":[{"content":{"parts":[{"text":"Partial"}]},"finishReason":"MAX_TOKENS"}]}`},
+		{"gemini SAFETY", `{"candidates":[{"content":{"parts":[{"text":"Partial"}]},"finishReason":"SAFETY"}]}`},
+		{"gemini functionCall", `{"candidates":[{"content":{"parts":[{"text":"Partial"},{"functionCall":{"name":"read"}}]},"finishReason":"STOP"}]}`},
+		{"gemini blank", `{"candidates":[{"content":{"parts":[{"text":" "}]}}]}`},
+		{"empty", ""},
+		{"whitespace", " \n "},
+		{"unrecognized", `{"message":"Partial"}`},
+		{"error", `{"error":{"message":"failed"}}`},
+		{"error with text", `{"error":{"message":"failed"},"choices":[{"message":{"content":"Partial"}}]}`},
+		{"truncated JSON", `{"content":[{"type":"text","text":"Partial"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := validateAndExtractClaudeCompactionSummary([]byte(tc.reply)); err == nil || got != "" {
+				t.Fatalf("summary = (%q, %v), want empty text and an error", got, err)
+			}
+		})
+	}
+}
+
 func TestClaudeExecutor_CompactionTriggerReturnsSingleCompactionItem(t *testing.T) {
 	var seen []byte
 	server := httptest.NewServer(claudeCompactionUpstream(t, &seen))

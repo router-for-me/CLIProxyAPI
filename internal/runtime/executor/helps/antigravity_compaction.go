@@ -587,10 +587,61 @@ func ExpandRecognizedAntigravityCompactionCapsulesDoc(doc *ojson.Doc) (bool, err
 	return true, nil
 }
 
-// ExtractAntigravitySummaryText extracts summary text from Antigravity or Responses response.
+// ExtractGatewayCompactionSummary validates Chat, Responses and Gemini replies
+// from gateways that may omit completion metadata.
+func ExtractGatewayCompactionSummary(payload []byte) (string, error) {
+	if err := validateResponsesCompactionSummaryOutput(payload); err != nil {
+		return "", err
+	}
+	for _, path := range []string{"status", "response.status"} {
+		if status := ojson.GetBytesNoCopy(payload, path); status.Exists() && !strings.EqualFold(strings.TrimSpace(status.Str), "completed") {
+			return "", fmt.Errorf("compaction summary response status is %q, want \"completed\"", status.String())
+		}
+	}
+
+	choices := ojson.GetBytesNoCopy(payload, "choices")
+	if choices.Exists() && !choices.IsArray() {
+		return "", fmt.Errorf("compaction summary choices must be an array")
+	}
+	for _, choice := range choices.Array() {
+		if reason := choice.Get("finish_reason"); reason.Exists() && !strings.EqualFold(strings.TrimSpace(reason.Str), "stop") {
+			return "", fmt.Errorf("compaction summary finish_reason is %q, want \"stop\"", reason.String())
+		}
+		message := choice.Get("message")
+		if len(message.Get("tool_calls").Array()) != 0 || message.Get("function_call").Type != ojson.Null {
+			return "", fmt.Errorf("compaction summary message contains a tool call")
+		}
+	}
+
+	for _, candidate := range compactionSummaryCandidates(payload).Array() {
+		for _, key := range []string{"finishReason", "finish_reason"} {
+			if reason := candidate.Get(key); reason.Exists() && !strings.EqualFold(strings.TrimSpace(reason.Str), "STOP") {
+				return "", fmt.Errorf("compaction summary finishReason is %q, want \"STOP\"", reason.String())
+			}
+		}
+		for _, part := range candidate.Get("content.parts").Array() {
+			if part.Get("functionCall").Exists() || part.Get("function_call").Exists() {
+				return "", fmt.Errorf("compaction summary contains a function call")
+			}
+		}
+	}
+	return ExtractAntigravitySummaryText(payload)
+}
+
+func compactionSummaryCandidates(payload []byte) ojson.Result {
+	if candidates := ojson.GetBytesNoCopy(payload, "response.candidates"); candidates.IsArray() {
+		return candidates
+	}
+	return ojson.GetBytesNoCopy(payload, "candidates")
+}
+
+// ExtractAntigravitySummaryText extracts summary text from Responses, Gemini, Claude or Chat replies.
 func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 	// 1. OpenAI Responses format: iterate through output array and skip reasoning
 	output := ojson.GetBytesNoCopy(respPayload, "output")
+	if !output.Exists() {
+		output = ojson.GetBytesNoCopy(respPayload, "response.output")
+	}
 	if output.IsArray() {
 		var textParts []string
 		for _, item := range output.Array() {
@@ -617,10 +668,7 @@ func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 	}
 
 	// 2. Antigravity Gemini format: response.candidates.0.content.parts or candidates.0.content.parts
-	candidates := ojson.GetBytesNoCopy(respPayload, "response.candidates")
-	if !candidates.IsArray() {
-		candidates = ojson.GetBytesNoCopy(respPayload, "candidates")
-	}
+	candidates := compactionSummaryCandidates(respPayload)
 	if candidates.IsArray() && len(candidates.Array()) > 0 {
 		var textParts []string
 		parts := candidates.Array()[0].Get("content.parts")
@@ -754,6 +802,13 @@ func BuildAntigravityCompactionResponse(modelName, capsule string, inputTokens, 
 
 // BuildAntigravityCompactionResponseWithIDs creates JSON response for non-stream response.compaction while preserving non-empty IDs.
 func BuildAntigravityCompactionResponseWithIDs(modelName, capsule, responseID, itemID string, inputTokens, outputTokens, totalTokens int) []byte {
+	return BuildResponsesCompactionResponseWithUsage(modelName, capsule, responseID, itemID, cliproxyexecutor.CompactionUsage{
+		InputTokens: inputTokens, OutputTokens: outputTokens, TotalTokens: totalTokens,
+	})
+}
+
+// BuildResponsesCompactionResponseWithUsage builds a sealed response with Responses token details.
+func BuildResponsesCompactionResponseWithUsage(modelName, capsule, responseID, itemID string, counts cliproxyexecutor.CompactionUsage) []byte {
 	now := time.Now().Unix()
 	responseID = strings.TrimSpace(responseID)
 	if responseID == "" {
@@ -768,17 +823,16 @@ func BuildAntigravityCompactionResponseWithIDs(modelName, capsule, responseID, i
 	_ = itemDoc.Set("id", itemID)
 	_ = itemDoc.Set("encrypted_content", capsule)
 
-	usageDoc := ojson.NewDocString(`{"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}`)
-	_ = usageDoc.Set("input_tokens", inputTokens)
-	_ = usageDoc.Set("output_tokens", outputTokens)
-	_ = usageDoc.Set("total_tokens", totalTokens)
-
 	respDoc := ojson.NewDocString(`{"object":"response.compaction","status":"completed"}`)
 	_ = respDoc.Set("id", responseID)
 	_ = respDoc.Set("created_at", now)
 	_ = respDoc.Set("model", modelName)
 	_ = respDoc.SetRaw("output", "["+itemDoc.String()+"]")
-	_ = respDoc.SetRaw("usage", usageDoc.String())
+	_ = respDoc.Set("usage.input_tokens", counts.InputTokens)
+	_ = respDoc.Set("usage.input_tokens_details.cached_tokens", counts.CachedTokens)
+	_ = respDoc.Set("usage.output_tokens", counts.OutputTokens)
+	_ = respDoc.Set("usage.output_tokens_details.reasoning_tokens", counts.ReasoningTokens)
+	_ = respDoc.Set("usage.total_tokens", counts.TotalTokens)
 
 	return respDoc.Bytes()
 }
@@ -835,6 +889,10 @@ func ValidateResponsesCompactionSummaryStatus(summaryPayload []byte) error {
 		}
 		return fmt.Errorf("compaction summary response status is %q, want \"completed\"", status)
 	}
+	return validateResponsesCompactionSummaryOutput(summaryPayload)
+}
+
+func validateResponsesCompactionSummaryOutput(summaryPayload []byte) error {
 	if eventType := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(summaryPayload, "type").String())); eventType == "response.incomplete" || eventType == "response.failed" {
 		return fmt.Errorf("compaction summary response terminal event is %q", eventType)
 	}

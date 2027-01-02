@@ -8,10 +8,12 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -132,22 +134,29 @@ func claudeCompactionSummaryStateFromContext(ctx context.Context) *claudeCompact
 }
 
 func validateAndExtractClaudeCompactionSummary(payload []byte) (string, error) {
-	stopReasonNode := ojson.GetBytesNoCopy(payload, "stop_reason")
-	stopReason := ""
-	if stopReasonNode.Type == ojson.String {
-		stopReason = strings.ToLower(strings.TrimSpace(stopReasonNode.String()))
+	if !ojson.ValidBytes(payload) {
+		return "", fmt.Errorf("compaction summary is not valid JSON")
 	}
-	switch stopReason {
-	case "end_turn", "stop_sequence":
+	if ojson.GetBytesNoCopy(payload, "error").Type != ojson.Null || ojson.GetBytesNoCopy(payload, "type").Str == "error" {
+		return "", fmt.Errorf("compaction summary contains an upstream error")
+	}
+	if _, blocked := clienterror.ClaudePolicyRefusalMessage(payload); blocked {
+		return "", fmt.Errorf("compaction summary contains a policy refusal")
+	}
+	stopReasonNode := ojson.GetBytesNoCopy(payload, "stop_reason")
+	// Gateways may omit stop_reason, but an explicit null or non-string is invalid.
+	if stopReasonNode.Exists() && stopReasonNode.Type != ojson.String {
+		return "", fmt.Errorf("compaction summary stop_reason must be a string")
+	}
+	switch stopReason := strings.ToLower(strings.TrimSpace(stopReasonNode.Str)); stopReason {
+	case "", "end_turn", "stop_sequence":
 	default:
-		if stopReason == "" {
-			stopReason = "missing"
-		}
 		return "", fmt.Errorf("compaction summary stop_reason is %q, want \"end_turn\" or \"stop_sequence\"", stopReason)
 	}
+	// A Claude content array is authoritative, even when empty or invalid.
 	content := ojson.GetBytesNoCopy(payload, "content")
 	if !content.IsArray() {
-		return "", fmt.Errorf("extract summary: no summary text found in upstream response")
+		return helps.ExtractGatewayCompactionSummary(payload)
 	}
 	var textParts []string
 	for _, block := range content.Array() {
@@ -180,7 +189,7 @@ func validateAndExtractClaudeCompactionSummary(payload []byte) (string, error) {
 	return strings.Clone(joined), nil
 }
 
-func buildClaudeCompactionResponse(ctx context.Context, modelName string, state *claudeCompactionSummaryState, summaryPayload []byte, headers http.Header) (cliproxyexecutor.Response, error) {
+func buildClaudeCompactionResponse(ctx context.Context, modelName string, state *claudeCompactionSummaryState, summaryPayload []byte, detail usage.Detail, headers http.Header) (cliproxyexecutor.Response, error) {
 	summaryText, errValidate := validateAndExtractClaudeCompactionSummary(summaryPayload)
 	if errValidate != nil {
 		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: errValidate.Error(), requestScoped: true, requestStop: true}
@@ -190,12 +199,8 @@ func buildClaudeCompactionResponse(ctx context.Context, modelName string, state 
 		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: fmt.Errorf("seal compaction capsule: %w", errSeal).Error(), requestScoped: true, requestStop: true}
 	}
 	responseID, itemID := helps.ResolveCompactionIDs(state.decision, sealedResponseID, sealedItemID, capsule)
-	inputTokens, outputTokens, totalTokens, cachedTokens := claudeCompactionResponsesUsage(summaryPayload)
-	respPayload := helps.BuildAntigravityCompactionResponseWithIDs(state.baseModel, capsule, responseID, itemID, inputTokens, outputTokens, totalTokens)
-	respDoc := ojson.NewDoc(respPayload)
-	_ = respDoc.Set("usage.input_tokens_details.cached_tokens", cachedTokens)
 	return cliproxyexecutor.Response{
-		Payload: respDoc.Bytes(),
+		Payload: helps.BuildResponsesCompactionResponseWithUsage(state.baseModel, capsule, responseID, itemID, claudeCompactionResponsesUsage(detail)),
 		Headers: helps.MergeCompactionHeaders(headers, state.decision.Headers),
 	}, nil
 }
@@ -343,19 +348,36 @@ func flattenClaudeToolBlocksForCompactionDoc(doc *ojson.Doc) bool {
 	return doc.SetRawBytes("messages", []byte("["+strings.Join(rewritten, ",")+"]")) == nil
 }
 
-// claudeCompactionResponsesUsage matches the Responses translator: input includes
-// cache creation and cache read, cached_tokens is cache read, and total is their sum.
-func claudeCompactionResponsesUsage(payload []byte) (inputTokens, outputTokens, totalTokens, cachedTokens int) {
-	usage := ojson.GetBytesNoCopy(payload, "usage")
-	if !usage.Exists() {
-		parsed := helps.ParseOpenAIUsage(payload)
-		return int(parsed.InputTokens), int(parsed.OutputTokens), int(parsed.TotalTokens), 0
+func parseClaudeCompactionUsage(payload []byte) usage.Detail {
+	switch {
+	case ojson.GetBytesNoCopy(payload, "content").IsArray():
+		return helps.ParseClaudeUsage(payload)
+	case ojson.GetBytesNoCopy(payload, "candidates").IsArray(), ojson.GetBytesNoCopy(payload, "response.candidates").IsArray():
+		return helps.ParseGeminiUsage(payload)
+	case ojson.GetBytesNoCopy(payload, "response.usage").IsObject():
+		// ParseCodexUsage can succeed on service_tier alone, with counts at the top level.
+		detail, ok := helps.ParseCodexUsage(payload)
+		if ok && (detail.InputTokens > 0 || detail.OutputTokens > 0 || detail.TotalTokens > 0 ||
+			detail.CacheReadTokens > 0 || detail.ReasoningTokens > 0) {
+			return detail
+		}
 	}
-	rawInput := int(usage.Get("input_tokens").Int())
-	outputTokens = int(usage.Get("output_tokens").Int())
-	cacheCreation := int(usage.Get("cache_creation_input_tokens").Int())
-	cachedTokens = int(usage.Get("cache_read_input_tokens").Int())
-	inputTokens = rawInput + cacheCreation + cachedTokens
-	totalTokens = inputTokens + outputTokens
-	return inputTokens, outputTokens, totalTokens, cachedTokens
+	// Both Chat and unwrapped Responses carry OpenAI usage at the top level.
+	return helps.ParseOpenAIUsage(payload)
+}
+
+func claudeCompactionResponsesUsage(detail usage.Detail) cliproxyexecutor.CompactionUsage {
+	// Responses includes Claude cache reads and writes in input and Gemini
+	// thoughts in output. Keep the original provider counters for reporting.
+	input, output := detail.InputTokens, detail.OutputTokens
+	if b := detail.TokenBreakdown; b.Quality == usage.TokenAccountingQualityComplete {
+		input, output = b.Input.TotalTokens, b.Output.TotalTokens
+	}
+	return cliproxyexecutor.CompactionUsage{
+		InputTokens:     int(input),
+		OutputTokens:    int(output),
+		TotalTokens:     int(detail.TotalTokens),
+		CachedTokens:    int(detail.CacheReadTokens),
+		ReasoningTokens: int(detail.ReasoningTokens),
+	}
 }
