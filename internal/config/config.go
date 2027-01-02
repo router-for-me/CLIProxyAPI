@@ -111,6 +111,18 @@ type Config struct {
 	// 0 keeps the legacy default cooldown. Negative values disable these cooldowns.
 	TransientErrorCooldownSeconds int `yaml:"transient-error-cooldown-seconds" json:"transient-error-cooldown-seconds"`
 
+	// CooldownMaxSeconds caps computed exponential quota and transient error cooldown
+	// durations in seconds. 0 (default) leaves cooldown durations uncapped.
+	// Explicit positive upstream Retry-After hints are not clamped by this ceiling.
+	CooldownMaxSeconds int `yaml:"cooldown-max-seconds" json:"cooldown-max-seconds"`
+
+	// CooldownFallbackEarliestRecovery enables selecting the single eligible cooled-down
+	// candidate with the earliest NextRetryAfter instead of returning model_cooldown 429
+	// when all eligible candidates for a model are currently in cooldown.
+	// Permanently disabled, unauthorized, or otherwise non-cooldown blocked candidates
+	// are never selected by this fallback. Default false keeps existing behavior.
+	CooldownFallbackEarliestRecovery bool `yaml:"cooldown-fallback-earliest-recovery" json:"cooldown-fallback-earliest-recovery"`
+
 	// AuthAutoRefreshWorkers overrides the size of the core auth auto-refresh and manual refresh-all worker pool.
 	// When <= 0, the default worker count is used.
 	AuthAutoRefreshWorkers int `yaml:"auth-auto-refresh-workers" json:"auth-auto-refresh-workers"`

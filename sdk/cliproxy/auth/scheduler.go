@@ -496,6 +496,9 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 		shard.promoteExpiredLocked(time.Now())
 		priority, ready := shard.highestReadyPriorityLocked(preferWebsocket, predicate)
 		if !ready {
+			if fallback := shard.earliestCooldownCandidateLocked(predicate); fallback != nil {
+				return fallback, nil
+			}
 			return nil, wrapImageGenerationNoCandidateError(shard.unavailableErrorLocked(provider, model, predicate), eligibility, tried, func() bool {
 				return shard.hasImageGenerationDisabledCandidateLocked(eligibility, model, tried, pinnedAuthID)
 			})
@@ -528,6 +531,9 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 	}
 	if picked := shard.pickReadyLocked(preferWebsocket, strategy, predicate); picked != nil {
 		return picked, nil
+	}
+	if fallback := shard.earliestCooldownCandidateLocked(predicate); fallback != nil {
+		return fallback, nil
 	}
 	return nil, wrapImageGenerationNoCandidateError(shard.unavailableErrorLocked(provider, model, predicate), eligibility, tried, func() bool {
 		return shard.hasImageGenerationDisabledCandidateLocked(eligibility, model, tried, pinnedAuthID)
@@ -592,6 +598,9 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		if picked := shard.pickReadyLocked(false, strategy, predicate); picked != nil {
 			return picked, providerKey, nil
 		}
+		if fallback := shard.earliestCooldownCandidateLocked(predicate); fallback != nil {
+			return fallback, providerKey, nil
+		}
 		return nil, "", wrapImageGenerationNoCandidateError(shard.unavailableErrorLocked("mixed", model, predicate), eligibility, tried, func() bool {
 			return shard.hasImageGenerationDisabledCandidateLocked(eligibility, model, tried, pinnedAuthID)
 		})
@@ -640,6 +649,9 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		bestPriority, hasCandidate = pinned.meta.priority, true
 	}
 	if !hasCandidate {
+		if fallback, fallbackProvider := s.mixedEarliestCooldownCandidateLocked(normalized, model, predicate); fallback != nil {
+			return fallback, fallbackProvider, nil
+		}
 		return nil, "", wrapImageGenerationNoCandidateError(s.mixedUnavailableErrorLocked(normalized, model, predicate), eligibility, tried, func() bool {
 			return s.hasImageGenerationDisabledCandidateLocked(normalized, eligibility, model, tried, pinnedAuthID)
 		})
@@ -1731,6 +1743,77 @@ func (m *modelScheduler) candidateErrorsLocked(model string, predicate func(*sch
 	}
 
 	return modelErr, modelTime, modelAuthID, authErr, authTime, authAuthID
+}
+
+// earliestCooldownCandidateLocked returns the single eligible cooled-down auth
+// with the earliest retry deadline when fallback-earliest-recovery is enabled.
+// Permanently disabled, unauthorized, or non-cooldown blocked auths are never selected.
+func (m *modelScheduler) earliestCooldownCandidateLocked(predicate func(*scheduledAuth) bool) *Auth {
+	if !cooldownFallbackEarliestRecovery.Load() || m == nil {
+		return nil
+	}
+	var best *scheduledAuth
+	eligibleCount := 0
+	for _, entry := range m.entries {
+		if predicate != nil && !predicate(entry) {
+			continue
+		}
+		if entry == nil || entry.auth == nil || entry.state == scheduledStateDisabled || isAuthDisabled(entry.auth) || hasUnauthorizedAuthFailure(entry.auth) {
+			continue
+		}
+		eligibleCount++
+		if entry.state != scheduledStateCooldown || entry.nextRetryAt.IsZero() {
+			return nil
+		}
+		if best == nil || entry.nextRetryAt.Before(best.nextRetryAt) || (entry.nextRetryAt.Equal(best.nextRetryAt) && entry.auth.ID < best.auth.ID) {
+			best = entry
+		}
+	}
+	if eligibleCount == 0 || best == nil {
+		return nil
+	}
+	return best.auth
+}
+
+func (s *authScheduler) mixedEarliestCooldownCandidateLocked(providers []string, model string, predicate func(*scheduledAuth) bool) (*Auth, string) {
+	if !cooldownFallbackEarliestRecovery.Load() || s == nil {
+		return nil, ""
+	}
+	modelKey := canonicalModelLookupKey(model)
+	now := time.Now()
+	var best *scheduledAuth
+	bestProvider := ""
+	eligibleCount := 0
+	for _, providerKey := range providers {
+		providerState := s.providers[providerKey]
+		if providerState == nil {
+			continue
+		}
+		shard := providerState.ensureModelLocked(modelKey, now)
+		if shard == nil {
+			continue
+		}
+		for _, entry := range shard.entries {
+			if predicate != nil && !predicate(entry) {
+				continue
+			}
+			if entry == nil || entry.auth == nil || entry.state == scheduledStateDisabled || isAuthDisabled(entry.auth) || hasUnauthorizedAuthFailure(entry.auth) {
+				continue
+			}
+			eligibleCount++
+			if entry.state != scheduledStateCooldown || entry.nextRetryAt.IsZero() {
+				return nil, ""
+			}
+			if best == nil || entry.nextRetryAt.Before(best.nextRetryAt) || (entry.nextRetryAt.Equal(best.nextRetryAt) && entry.auth.ID < best.auth.ID) {
+				best = entry
+				bestProvider = providerKey
+			}
+		}
+	}
+	if eligibleCount == 0 || best == nil {
+		return nil, ""
+	}
+	return best.auth, bestProvider
 }
 
 // availabilitySummaryLocked summarizes total candidates, cooldown count, and earliest retry time.
