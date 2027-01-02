@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -290,5 +291,49 @@ func TestGetAvailableModelsReturnsDeterministicOrderAcrossCacheRebuilds(t *testi
 	afterIDs := extractField(r.GetAvailableModels("openai"), "id")
 	if !slices.Equal(afterIDs, wantIDs) {
 		t.Fatalf("after deadline order = %v, want %v", afterIDs, wantIDs)
+	}
+}
+
+func TestGetAvailableModelsClaudeStatesEffortLevels(t *testing.T) {
+	r := newTestModelRegistry()
+	r.RegisterClient("client-1", "Claude", []*ModelInfo{
+		{ID: "claude-all", Type: "claude", Thinking: &ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max"}}},
+		{ID: "claude-no-xhigh", Type: "claude", Thinking: &ThinkingSupport{Min: 1024, Levels: []string{"low", "medium", "high", "max"}}},
+		{ID: "claude-budget-only", Type: "claude", Thinking: &ThinkingSupport{Min: 1024, Max: 128000}},
+		{ID: "claude-other-levels", Type: "claude", Thinking: &ThinkingSupport{Levels: []string{"none", "minimal"}}},
+		{ID: "claude-unknown", Type: "claude"},
+		{ID: "claude-alias", Type: "openai-compatibility", Thinking: &ThinkingSupport{Levels: []string{"low", "medium", "high"}}},
+	})
+
+	supported := func(value bool) map[string]any { return map[string]any{"supported": value} }
+	capabilities := func(xhigh bool) map[string]any {
+		return map[string]any{
+			"effort": map[string]any{
+				"supported": true,
+				"low":       supported(true),
+				"medium":    supported(true),
+				"high":      supported(true),
+				"xhigh":     supported(xhigh),
+				"max":       supported(true),
+			},
+			"thinking": map[string]any{
+				"supported": true,
+				"types":     map[string]any{"adaptive": supported(true)},
+			},
+		}
+	}
+	want := map[string]any{"claude-all": capabilities(true), "claude-no-xhigh": capabilities(false)}
+
+	models := r.GetAvailableModels("claude")
+	if len(models) != 6 {
+		t.Fatalf("expected 6 models, got %d", len(models))
+	}
+	for _, model := range models {
+		id, _ := model["id"].(string)
+		got, stated := model["capabilities"]
+		expected, wantStated := want[id]
+		if stated != wantStated || !reflect.DeepEqual(got, expected) {
+			t.Errorf("%s: capabilities = %v (stated %t), want %v", id, got, stated, expected)
+		}
 	}
 }
