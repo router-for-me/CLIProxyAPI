@@ -4279,3 +4279,24 @@ func TestManagerPluginSchedulerExplicitRejectDefaultStatusPreservedWhenCodeAndSt
 		})
 	}
 }
+
+func TestSelectOpenAIAPIKeyReservesCodexOAuthModel(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	manager.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
+	for _, candidate := range []*Auth{
+		{ID: "voice-paid", Provider: "codex", Attributes: map[string]string{AttributeAPIKey: "key"}},
+		{ID: "voice-login", Provider: "codex", Metadata: map[string]any{"access_token": "oauth"}, Unavailable: true, NextRetryAfter: time.Now().Add(time.Hour)},
+	} {
+		if _, errRegister := manager.Register(t.Context(), candidate); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+	}
+	registerSchedulerModels(t, "codex", "voice-shared", "voice-login", "voice-paid")
+	opts := cliproxyexecutor.Options{}
+	if selected, errSelect := manager.SelectOpenAIAPIKey(t.Context(), "voice-shared", true, opts); errSelect != nil || selected != nil {
+		t.Fatalf("Realtime must keep shared names on OAuth during cooldown: %v", errSelect)
+	}
+	if selected, errSelect := manager.SelectOpenAIAPIKey(t.Context(), "voice-shared", false, opts); errSelect != nil || selected == nil || selected.ID != "voice-paid" {
+		t.Fatalf("Live did not select the published API key: %v", errSelect)
+	}
+}

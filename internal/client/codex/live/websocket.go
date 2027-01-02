@@ -29,7 +29,7 @@ func (h *Handler) HandleRealtimeWebsocket(c *gin.Context) {
 	h.HandleDirectWebsocket(c)
 }
 
-// HandleDirectWebsocket relays a standard Realtime WebSocket through Codex OAuth.
+// HandleDirectWebsocket relays a standard Realtime WebSocket through its published API key or Codex OAuth.
 func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 	if h == nil || h.authManager == nil {
 		writeRealtimeError(c, http.StatusServiceUnavailable, "Codex auth manager unavailable", "server_error", "codex_auth_unavailable")
@@ -42,6 +42,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 	}
 
 	requestedModel := strings.TrimSpace(c.Query("model"))
+	explicitModel := requestedModel != ""
 	if requestedModel == "" {
 		requestedModel = defaultStandardRealtimeModel
 	}
@@ -61,7 +62,16 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 		Metadata: liveSelectionMetadata(c, nil),
 	}
 	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionOpts.Headers, nil, selectionOpts.Metadata)
-	selection, selected, errSelect := h.selectOAuth(ctx, selectionModel, selectionOpts)
+	var selection *auth.HomeDispatchSelection
+	var selected *auth.Auth
+	var errSelect error
+	if explicitModel && len(tokenSession) == 0 && !strings.EqualFold(requestedModel, defaultLiveModel) && c.Query("intent") == "" {
+		selected, errSelect = h.authManager.SelectOpenAIAPIKey(ctx, requestedModel, true, selectionOpts)
+	}
+	useAPIKey := selected != nil
+	if !useAPIKey && errSelect == nil {
+		selection, selected, errSelect = h.selectOAuth(ctx, selectionModel, selectionOpts)
+	}
 	if errSelect != nil {
 		writeSelectionError(c, errSelect)
 		return
@@ -101,34 +111,17 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 	logging.SetGinCPATraceID(c, selected.EnsureIndex())
 
 	upstreamURL := h.directRealtimeURL(requestedModel)
-	dialUpstream := func(current *auth.Auth) (*websocket.Conn, *http.Response, error) {
-		request, errRequest := http.NewRequestWithContext(ctx, http.MethodGet, websocketHTTPURL(upstreamURL), nil)
-		if errRequest != nil {
-			return nil, nil, errRequest
-		}
-		request.Header = directRealtimeHeaders(c.Request.Header)
-		setAccountHeader(request.Header, current)
-		if errPrepare := h.authManager.PrepareHttpRequest(ctx, current, request); errPrepare != nil {
-			return nil, nil, errPrepare
-		}
-		authType, authValue := current.AccountInfo()
-		helpersConfig := h.currentConfig()
-		helps.RecordAPIWebsocketRequest(ctx, helpersConfig, helps.UpstreamRequestLog{
-			URL:       upstreamURL,
-			Method:    "WEBSOCKET",
-			Headers:   headersForLogging(request.Header),
-			Provider:  "codex",
-			AuthID:    current.ID,
-			AuthLabel: current.Label,
-			AuthType:  authType,
-			AuthValue: authValue,
-		})
-		dialer := newProxyAwareSidebandDialer(helpersConfig, current)
-		dialer.Subprotocols = websocket.Subprotocols(c.Request)
-		return dialer.DialContext(ctx, upstreamURL, request.Header)
+	headers := directRealtimeHeaders(c.Request.Header)
+	subprotocols := websocket.Subprotocols(c.Request)
+	if useAPIKey {
+		model := h.authManager.ResolveExecutionModel(selected, requestedModel)
+		upstreamURL = apiKeyWebsocketBase(selected) + "/realtime?model=" + url.QueryEscape(model)
+		headers = apiKeyHeaders(c.Request.Header)
+		subprotocols = apiKeySubprotocols(subprotocols)
+	} else {
+		setAccountHeader(headers, selected)
 	}
-
-	upstream, handshakeResponse, errDial := dialUpstream(selected)
+	upstream, handshakeResponse, errDial := h.dialWebsocket(ctx, selected, upstreamURL, headers, subprotocols)
 	if errDial != nil {
 		status := clienterror.HTTPStatusFromErrorOr(errDial, http.StatusBadGateway)
 		helpConfig := h.currentConfig()
@@ -156,7 +149,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 			log.WithField("status", status).Warnf("codex realtime websocket upstream handshake failed: %s", logging.SafeDiagnosticForLog(string(diagnosticBody)))
 		}
 		helps.RecordAPIWebsocketError(ctx, helpConfig, "dial", errDial)
-		if handshakeResponse != nil && handshakeResponse.StatusCode == http.StatusUnauthorized {
+		if handshakeResponse != nil && (useAPIKey || handshakeResponse.StatusCode == http.StatusUnauthorized) {
 			if contentType := handshakeResponse.Header.Get("Content-Type"); contentType != "" {
 				c.Header("Content-Type", contentType)
 			}
@@ -166,6 +159,10 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 					log.WithError(errWrite).Warn("codex realtime: write rejected handshake body failed")
 				}
 			}
+			return
+		}
+		if useAPIKey {
+			writeRealtimeError(c, status, "Realtime WebSocket upstream unavailable", "api_error", "realtime_websocket_upstream_unavailable")
 			return
 		}
 		helpDetails := "Codex Realtime WebSocket upstream unavailable"
@@ -238,6 +235,27 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 	if errRelay := relayWebsockets(downstream, upstream); errRelay != nil && !isNormalWebsocketClose(errRelay) {
 		helps.RecordAPIWebsocketError(ctx, h.currentConfig(), "relay", errRelay)
 		log.WithError(errRelay).Debug("codex realtime direct websocket relay closed")
+	}
+}
+
+func (h *Handler) dialWebsocket(ctx context.Context, selected *auth.Auth, upstreamURL string, headers http.Header, subprotocols []string) (*websocket.Conn, *http.Response, error) {
+	request, errRequest := h.authManager.NewHttpRequest(ctx, selected, http.MethodGet, websocketHTTPURL(upstreamURL), nil, headers)
+	if errRequest != nil {
+		return nil, nil, errRequest
+	}
+	cfg := h.currentConfig()
+	helps.RecordAPIWebsocketRequest(ctx, cfg, liveRequestLog(selected, upstreamURL, "WEBSOCKET", request.Header, nil))
+	dialer := newProxyAwareSidebandDialer(cfg, selected)
+	dialer.Subprotocols = subprotocols
+	return dialer.DialContext(ctx, upstreamURL, request.Header)
+}
+
+func liveRequestLog(selected *auth.Auth, target, method string, headers http.Header, body []byte) helps.UpstreamRequestLog {
+	authType, authValue := selected.AccountInfo()
+	return helps.UpstreamRequestLog{
+		URL: target, Method: method, Headers: headersForLogging(headers), Body: body,
+		Provider: selected.Provider, AuthID: selected.ID, AuthLabel: selected.Label,
+		AuthType: authType, AuthValue: authValue,
 	}
 }
 
