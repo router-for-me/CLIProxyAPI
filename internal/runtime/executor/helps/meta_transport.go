@@ -415,6 +415,7 @@ func NewMetaHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 	defer func() { clientOut = httptransport.Decorate(ctx, clientOut) }()
 
 	client := &http.Client{}
+	InstallSameOriginRedirectPolicy(client)
 	if timeout > 0 {
 		client.Timeout = timeout
 	}

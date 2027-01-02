@@ -552,9 +552,10 @@ func installPluginRedirectPolicy(client *http.Client) {
 	if client == nil {
 		return
 	}
-	previous := client.CheckRedirect
+	// Plugin callbacks intentionally permit cross-origin redirects while stripping
+	// credential headers (see checkPluginRedirect), matching the wire-profile path.
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		return checkPluginRedirect(req, via, previous)
+		return checkPluginRedirect(req, via, nil)
 	}
 }
 
