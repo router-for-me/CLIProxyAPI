@@ -395,9 +395,12 @@ func mergeCredentialHeaders(metadata map[string]any, value any) bool {
 		if key == "" {
 			continue
 		}
-		if v = strings.TrimSpace(v); v == "" {
-			delete(headers, key)
-		} else {
+		for existingKey := range headers {
+			if strings.EqualFold(existingKey, key) {
+				delete(headers, existingKey)
+			}
+		}
+		if v = strings.TrimSpace(v); v != "" {
 			headers[key] = v
 		}
 	}
