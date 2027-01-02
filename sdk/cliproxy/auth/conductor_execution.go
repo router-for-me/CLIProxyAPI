@@ -1649,6 +1649,14 @@ func (m *Manager) filterTranscriptionProviders(providers []string, req cliproxye
 	audioFormat := transcription.PayloadAudioFormat(payload)
 	chatOpts := opts
 	chatOpts.SourceFormat, chatOpts.ResponseFormat = transcription.ChatFormats(opts.SourceFormat, opts.ResponseFormat)
+	chatMeta := cloneRequestMetadata(opts.Metadata)
+	if chatMeta == nil {
+		chatMeta = make(map[string]any, 1)
+	}
+	if _, exists := chatMeta[cliproxyexecutor.PayloadFromProtocolMetadataKey]; !exists {
+		chatMeta[cliproxyexecutor.PayloadFromProtocolMetadataKey] = transcription.Format
+	}
+	chatOpts.Metadata = chatMeta
 
 	compatible := make([]string, 0, len(providers))
 	var firstIncompatErr error

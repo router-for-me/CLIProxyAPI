@@ -54,9 +54,18 @@ func (h *Host) executorPluginReady(pluginID string, routeReq pluginapi.ModelRout
 		adapter := newExecutorAdapterRegistration(h, record, provider, executor).adapter
 		sourceFormat := sdktranslator.FromString(routeReq.SourceFormat)
 		responseFormat := sourceFormat
-		isTranscription := sourceFormat == transcription.Format
-		if isTranscription {
+		meta := cloneInterceptorMetadata(routeReq.Metadata)
+		if sourceFormat == transcription.Format {
+			if errPayload := transcription.ValidateChatPayload(routeReq.Body); errPayload != nil {
+				return false
+			}
 			sourceFormat, responseFormat = transcription.ChatFormats(sourceFormat, responseFormat)
+			if meta == nil {
+				meta = make(map[string]any, 1)
+			}
+			if _, exists := meta[coreexecutor.PayloadFromProtocolMetadataKey]; !exists {
+				meta[coreexecutor.PayloadFromProtocolMetadataKey] = transcription.Format
+			}
 		}
 		req := coreexecutor.Request{Model: routeReq.RequestedModel, Payload: routeReq.Body}
 		opts := coreexecutor.Options{
@@ -66,22 +75,9 @@ func (h *Host) executorPluginReady(pluginID string, routeReq pluginapi.ModelRout
 			ResponseFormat:  responseFormat,
 			Headers:         cloneHeader(routeReq.Headers),
 			Query:           cloneValues(routeReq.Query),
-			Metadata:        cloneInterceptorMetadata(routeReq.Metadata),
+			Metadata:        meta,
 		}
-		if !adapter.supportsExecutorFormats(req, opts) {
-			return false
-		}
-		if isTranscription {
-			toFormat := adapter.RequestToFormat(req, opts)
-			if toFormat == "" {
-				return false
-			}
-			audioFormat := transcription.PayloadAudioFormat(routeReq.Body)
-			if errRoute := transcription.ValidateChatRoute(provider, toFormat, audioFormat); errRoute != nil {
-				return false
-			}
-		}
-		return true
+		return adapter.supportsExecutorFormats(req, opts)
 	}
 	return false
 }
@@ -90,14 +86,8 @@ func (a *executorAdapter) supportsExecutorFormats(req coreexecutor.Request, opts
 	if a == nil {
 		return false
 	}
-	inputRequested := executorInputFormat(req, opts)
-	requestedFormat := executorRequestedFormat(req, opts)
-	inputFormat, errInput := a.selectExecutorInputFormat(inputRequested)
-	if errInput != nil {
-		return false
-	}
-	_, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat)
-	return errOutput == nil
+	_, _, _, _, err := a.selectExecutorFormatsForRequest(req, opts)
+	return err == nil
 }
 
 // PluginExecutorRequestToFormat reports the executor input format selected for a direct plugin executor route.

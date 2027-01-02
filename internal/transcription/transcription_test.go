@@ -117,3 +117,14 @@ func TestValidateChatPayload(t *testing.T) {
 		})
 	}
 }
+
+func TestChatAudioFormat(t *testing.T) {
+	chatPayload := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"input_audio","input_audio":{"format":"webm","data":"QUJD"}}]}]}`)
+	if got := ChatAudioFormat(chatPayload); got != "webm" {
+		t.Fatalf("ChatAudioFormat(chat) = %q, want webm", got)
+	}
+	rawPayload := []byte(`{"model":"asr","file":{"filename":"clip.ogg","data":"QUJD"}}`)
+	if got := ChatAudioFormat(rawPayload); got != "ogg" {
+		t.Fatalf("ChatAudioFormat(raw) = %q, want ogg", got)
+	}
+}

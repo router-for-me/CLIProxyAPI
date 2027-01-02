@@ -24,6 +24,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/transcription"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -941,15 +942,9 @@ type preparedExecutorCall struct {
 }
 
 func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecutor.Request, opts coreexecutor.Options) (preparedExecutorCall, error) {
-	inputRequested := executorInputFormat(req, opts)
-	requestedFormat := executorRequestedFormat(req, opts)
-	inputFormat, errInput := a.selectExecutorInputFormat(inputRequested)
-	if errInput != nil {
-		return preparedExecutorCall{}, errInput
-	}
-	outputFormat, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat)
-	if errOutput != nil {
-		return preparedExecutorCall{}, errOutput
+	inputRequested, requestedFormat, inputFormat, outputFormat, errFormat := a.selectExecutorFormatsForRequest(req, opts)
+	if errFormat != nil {
+		return preparedExecutorCall{}, errFormat
 	}
 	if inputRequested == sdktranslator.FormatOpenAIResponse {
 		if errExpand := a.expandResponsesCompactionCapsules(ctx, &req, &opts, inputFormat); errExpand != nil {
@@ -1098,12 +1093,101 @@ func (a *executorAdapter) RequestToFormat(req coreexecutor.Request, opts coreexe
 	if a == nil {
 		return ""
 	}
+	if isChatTranscriptionRequest(opts) {
+		_, _, inputFormat, _, errFormat := a.selectExecutorFormatsForRequest(req, opts)
+		if errFormat != nil {
+			return ""
+		}
+		return inputFormat
+	}
 	inputRequested := executorInputFormat(req, opts)
 	inputFormat, errInput := a.selectExecutorInputFormat(inputRequested)
 	if errInput != nil {
 		return ""
 	}
 	return inputFormat
+}
+
+func isChatTranscriptionRequest(opts coreexecutor.Options) bool {
+	if opts.SourceFormat == transcription.Format {
+		return true
+	}
+	if opts.Metadata == nil {
+		return false
+	}
+	fromProto, _ := opts.Metadata[coreexecutor.PayloadFromProtocolMetadataKey].(string)
+	return strings.EqualFold(strings.TrimSpace(fromProto), transcription.Format)
+}
+
+func (a *executorAdapter) selectExecutorFormatsForRequest(req coreexecutor.Request, opts coreexecutor.Options) (inputRequested, requestedFormat, inputFormat, outputFormat sdktranslator.Format, err error) {
+	inputRequested = executorInputFormat(req, opts)
+	requestedFormat = executorRequestedFormat(req, opts)
+	if isChatTranscriptionRequest(opts) {
+		audioFormat := transcription.ChatAudioFormat(req.Payload)
+		if audioFormat == "" {
+			audioFormat = transcription.ChatAudioFormat(opts.OriginalRequest)
+		}
+		inputFormat, outputFormat, err = a.selectTranscriptionExecutorFormats(inputRequested, requestedFormat, audioFormat)
+		return inputRequested, requestedFormat, inputFormat, outputFormat, err
+	}
+	inputFormat, err = a.selectExecutorInputFormat(inputRequested)
+	if err != nil {
+		return inputRequested, requestedFormat, "", "", err
+	}
+	outputFormat, err = a.selectExecutorOutputFormat(requestedFormat, inputFormat)
+	if err != nil {
+		return inputRequested, requestedFormat, inputFormat, "", err
+	}
+	return inputRequested, requestedFormat, inputFormat, outputFormat, nil
+}
+
+func (a *executorAdapter) selectTranscriptionExecutorFormats(inputRequested, requestedFormat sdktranslator.Format, audioFormat string) (sdktranslator.Format, sdktranslator.Format, error) {
+	if len(a.inputFormats) == 0 {
+		return "", "", fmt.Errorf("plugin executor %s declares no input formats", a.Identifier())
+	}
+	if len(a.outputFormats) == 0 {
+		return "", "", fmt.Errorf("plugin executor %s declares no output formats", a.Identifier())
+	}
+	var firstRouteErr, firstOutputErr error
+	tryFormat := func(candidate sdktranslator.Format) (sdktranslator.Format, bool) {
+		if errRoute := transcription.ValidateChatRoute(a.provider, candidate, audioFormat); errRoute != nil {
+			if firstRouteErr == nil {
+				firstRouteErr = errRoute
+			}
+			return "", false
+		}
+		outputFormat, errOutput := a.selectExecutorOutputFormat(requestedFormat, candidate)
+		if errOutput != nil {
+			if firstOutputErr == nil {
+				firstOutputErr = errOutput
+			}
+			return "", false
+		}
+		return outputFormat, true
+	}
+	if executorFormatContains(a.inputFormats, inputRequested) {
+		if outputFormat, ok := tryFormat(inputRequested); ok {
+			return inputRequested, outputFormat, nil
+		}
+	}
+	for _, format := range a.inputFormats {
+		if format == inputRequested {
+			continue
+		}
+		if inputRequested != "" && !sdktranslator.HasRequestTransformer(inputRequested, format) {
+			continue
+		}
+		if outputFormat, ok := tryFormat(format); ok {
+			return format, outputFormat, nil
+		}
+	}
+	if firstRouteErr != nil {
+		return "", "", firstRouteErr
+	}
+	if firstOutputErr != nil {
+		return "", "", firstOutputErr
+	}
+	return "", "", fmt.Errorf("plugin executor %s does not support input format %q", a.Identifier(), inputRequested)
 }
 
 func executorInputFormat(req coreexecutor.Request, opts coreexecutor.Options) sdktranslator.Format {

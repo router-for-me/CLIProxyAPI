@@ -65,6 +65,16 @@ func PayloadAudioFormat(payload []byte) string {
 	return AudioFormat(file.Get("filename").String(), file.Get("content_type").String())
 }
 
+// ChatAudioFormat extracts the normalized audio format from an adapted chat
+// transcription payload, falling back to PayloadAudioFormat for an unadapted
+// internal transcription payload.
+func ChatAudioFormat(payload []byte) string {
+	if format := strings.ToLower(strings.TrimSpace(util.ParseGJSONBytesNoCopy(payload).Get("messages.0.content.1.input_audio.format").String())); format != "" {
+		return format
+	}
+	return PayloadAudioFormat(payload)
+}
+
 // ValidateChatRoute rejects target routes that drop input_audio or cannot
 // preserve the uploaded audio format accurately.
 func ValidateChatRoute(provider string, toFormat translator.Format, audioFormat string) error {
