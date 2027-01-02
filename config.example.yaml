@@ -39,6 +39,14 @@ server:
   # Default is 0 (disabled / no limit).
   max-request-body-bytes: 0
 
+  # Global opt-in in-flight request body memory budget (in bytes) shared across
+  # concurrent HTTP requests. Reserves known Content-Length plus a fixed
+  # decompression workspace when Content-Encoding is set (gzip/deflate: 256 KiB;
+  # zstd/br: 8 MiB). Requests that would exceed the budget are rejected immediately
+  # with HTTP 503 Service Unavailable and Retry-After: 1 without queueing or
+  # touching upstreams. Default is 0 (disabled / no budget).
+  max-in-flight-request-body-bytes: 0
+
   # Negotiated compression of downstream HTTP responses (including SSE streams).
   # Responses are compressed only when the client advertises zstd or gzip in
   # Accept-Encoding; WebSocket upgrades are never wrapped. Encoder memory is
