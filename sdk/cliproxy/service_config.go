@@ -131,6 +131,8 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 		}
 	case "fill-first":
 		selector = &coreauth.FillFirstSelector{}
+	case "reset-first":
+		selector = &coreauth.ResetFirstSelector{}
 	default:
 		selector = &coreauth.RoundRobinSelector{}
 	}

@@ -619,6 +619,15 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.CreatedAt = existing.CreatedAt
 	}
 	auth.Success = existing.Success
+	// For the same account the snapshot only moves forward, so updates built from
+	// older copies cannot restore one that was replaced or reset.
+	if !QuotaSnapshotIdentityMatches(existing, auth) {
+		if quotaSnapshotFieldsEqual(existing, auth) {
+			auth.QuotaBuckets, auth.QuotaSnapshotAt = nil, time.Time{}
+		}
+	} else if existing.QuotaSnapshotAt.After(auth.QuotaSnapshotAt) {
+		auth.QuotaBuckets, auth.QuotaSnapshotAt = existing.Clone().QuotaBuckets, existing.QuotaSnapshotAt
+	}
 	auth.Failed = existing.Failed
 	auth.recentRequests = existing.recentRequests
 	auth.antigravityEnumRegistration = existing.antigravityEnumRegistration
@@ -1088,6 +1097,20 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		m.forgetWeightedAuthUpTo(authClone.ID, forgetEpoch, forgetGen)
 	}
 	return auth.Clone(), true, baseSuperseded, cooldownStateChanged, nil
+}
+
+// QuotaSnapshotIdentityMatches reports whether cached quota data can safely
+// move between two representations of a credential. It follows the same account
+// rule as passive quota observations.
+func QuotaSnapshotIdentityMatches(existing, updated *Auth) bool {
+	return sameQuotaObservationAccount(existing, updated)
+}
+
+func quotaSnapshotFieldsEqual(existing, updated *Auth) bool {
+	if existing == nil || updated == nil {
+		return false
+	}
+	return existing.QuotaSnapshotAt.Equal(updated.QuotaSnapshotAt) && reflect.DeepEqual(existing.QuotaBuckets, updated.QuotaBuckets)
 }
 
 // reconcileReenabledAuthState reconciles availability and status when a

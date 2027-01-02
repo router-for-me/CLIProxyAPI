@@ -296,6 +296,23 @@ func TestPluginSpecificQuotaEndpoints(t *testing.T) {
 	if recPost.Code != http.StatusOK {
 		t.Fatalf("expected POST status 200, got %d: %s", recPost.Code, recPost.Body.String())
 	}
+	if current, ok := manager.GetByID(auth.ID); !ok || !current.QuotaSnapshotAt.IsZero() {
+		t.Fatalf("v0 quota fetch unexpectedly recorded reset-first snapshot: %+v", current)
+	}
+
+	// POST /v8/management/plugins/:id/quota records the routing snapshot.
+	recV8 := httptest.NewRecorder()
+	ctxV8, _ := gin.CreateTestContext(recV8)
+	ctxV8.Params = gin.Params{{Key: "id", Value: "workbuddy-plugin"}}
+	ctxV8.Request = httptest.NewRequest(http.MethodPost, "/v8/management/plugins/workbuddy-plugin/quota", strings.NewReader(`{"auth_index":"`+authIndex+`"}`))
+	ctxV8.Request.Header.Set("Content-Type", "application/json")
+	h.FetchPluginQuotaV8(ctxV8)
+	if recV8.Code != http.StatusOK {
+		t.Fatalf("expected v8 POST status 200, got %d: %s", recV8.Code, recV8.Body.String())
+	}
+	if current, ok := manager.GetByID(auth.ID); !ok || current.QuotaSnapshotAt.IsZero() || len(current.QuotaBuckets) != 1 {
+		t.Fatalf("v8 quota fetch did not record reset-first snapshot: %+v", current)
+	}
 
 	// DELETE /v0/management/plugins/:id/quota
 	recDel := httptest.NewRecorder()
@@ -305,6 +322,95 @@ func TestPluginSpecificQuotaEndpoints(t *testing.T) {
 	h.ResetPluginQuota(ctxDel)
 	if recDel.Code != http.StatusOK {
 		t.Fatalf("expected DELETE status 200, got %d: %s", recDel.Code, recDel.Body.String())
+	}
+}
+
+func TestRecordQuotaSnapshotIgnoresOlderFetch(t *testing.T) {
+	manager := coreauth.NewManager(nil, nil, nil)
+	auth, errRegister := manager.Register(context.Background(), &coreauth.Auth{ID: "ordered", Provider: "workbuddy"})
+	if errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	h := &Handler{authManager: manager}
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ginCtx.Request = httptest.NewRequest(http.MethodPost, "/v8/management/plugins/workbuddy-plugin/quota", nil)
+	record := func(window string, startedAt time.Time) {
+		groups := []pluginapi.QuotaGroup{{Buckets: []pluginapi.QuotaBucket{{Window: window}}}}
+		h.recordQuotaSnapshot(ginCtx, auth, groups, 0, startedAt)
+	}
+
+	started := time.Now()
+	record("newer", started.Add(time.Second))
+	record("older", started)
+
+	current, ok := manager.GetByID(auth.ID)
+	if !ok || len(current.QuotaBuckets) != 1 || current.QuotaBuckets[0].Window != "newer" {
+		t.Fatalf("older quota fetch replaced the newer snapshot: %+v", current)
+	}
+
+	inFlight := time.Now()
+	if _, _, errReset := manager.ResetQuota(context.Background(), auth.ID); errReset != nil {
+		t.Fatalf("reset quota: %v", errReset)
+	}
+	record("pre-reset", inFlight)
+	if current, ok = manager.GetByID(auth.ID); !ok || len(current.QuotaBuckets) != 0 {
+		t.Fatalf("fetch started before the reset restored a snapshot: %+v", current)
+	}
+}
+
+func TestQuotaFetchAuthStillCurrentRejectsReplacement(t *testing.T) {
+	fetched := &coreauth.Auth{Provider: "workbuddy", CredentialVersion: 2, Metadata: map[string]any{"account_id": "old"}}
+	current := fetched.Clone()
+	current.CredentialVersion = 3
+	if quotaFetchAuthStillCurrent(fetched, current) {
+		t.Fatal("quota result from an older credential version must be rejected")
+	}
+
+	claude := &coreauth.Auth{Provider: "claude", Metadata: map[string]any{
+		"account_uuid": "account-a", "organization_uuid": "org-a",
+	}}
+	replacement := claude.Clone()
+	replacement.Metadata["organization_uuid"] = "org-b"
+	if quotaFetchAuthStillCurrent(claude, replacement) {
+		t.Fatal("quota result from another Claude organization must be rejected")
+	}
+
+	for _, key := range []string{"account_id", "base_url"} {
+		for source, build := range map[string]func(string) *coreauth.Auth{
+			"metadata": func(value string) *coreauth.Auth {
+				return &coreauth.Auth{Provider: "workbuddy", CredentialVersion: 2, Metadata: map[string]any{key: value}}
+			},
+			"attribute": func(value string) *coreauth.Auth {
+				return &coreauth.Auth{Provider: "workbuddy", CredentialVersion: 2, Attributes: map[string]string{key: value}}
+			},
+		} {
+			if quotaFetchAuthStillCurrent(build("old"), build("new")) {
+				t.Fatalf("quota result must be rejected after a same-version %s %s change", source, key)
+			}
+		}
+	}
+
+	anonymous := &coreauth.Auth{Provider: "workbuddy", CredentialVersion: 2}
+	reprioritized := anonymous.Clone()
+	reprioritized.Attributes = map[string]string{"priority": "10"}
+	if !quotaFetchAuthStillCurrent(anonymous, reprioritized) {
+		t.Fatal("credentials without a recorded account must keep accepting their own quota result")
+	}
+}
+
+func TestQuotaSnapshotIdentityMatchesConfigBackedUpdate(t *testing.T) {
+	current := &coreauth.Auth{Provider: "workbuddy", Metadata: map[string]any{"account_id": "same"}}
+	updated := current.Clone()
+	updated.Attributes = map[string]string{"priority": "10"}
+	if !coreauth.QuotaSnapshotIdentityMatches(current, updated) {
+		t.Fatal("non-identity config changes must retain the same quota identity")
+	}
+}
+
+func TestNormalizeQuotaResetTimeAppliesServerClockOffset(t *testing.T) {
+	got := normalizeQuotaResetTime("2026-09-13T12:00:00Z", 1500)
+	if got != "2026-09-13T11:59:58Z" {
+		t.Fatalf("normalized reset time = %q, want 2026-09-13T11:59:58Z", got)
 	}
 }
 

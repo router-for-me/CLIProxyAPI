@@ -96,7 +96,7 @@ func (m *Manager) PluginSchedulerWantsAcrossPriorities() bool {
 
 func isBuiltInSelector(selector Selector) bool {
 	switch selector.(type) {
-	case *RoundRobinSelector, *WeightedRoundRobinSelector, *FillFirstSelector:
+	case *RoundRobinSelector, *WeightedRoundRobinSelector, *FillFirstSelector, *ResetFirstSelector:
 		return true
 	default:
 		return false
@@ -2493,7 +2493,11 @@ func (m *Manager) useSchedulerFastPath() bool {
 	if m == nil || m.scheduler == nil {
 		return false
 	}
-	return isBuiltInSelector(m.Selector())
+	selector := m.Selector()
+	if _, resetFirst := selector.(*ResetFirstSelector); resetFirst {
+		return false
+	}
+	return isBuiltInSelector(selector)
 }
 
 func shouldRetrySchedulerPick(err error) bool {
@@ -3431,7 +3435,14 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
-		if _, bareWeighted := selector.(*WeightedRoundRobinSelector); bareWeighted {
+		scopedSelector := selector
+		if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
+			scopedSelector = affinity.fallback
+		}
+		_, bareWeighted := selector.(*WeightedRoundRobinSelector)
+		// Reset-first reads the same transport hint, also behind session affinity.
+		_, resetFirst := scopedSelector.(*ResetFirstSelector)
+		if bareWeighted || resetFirst {
 			// Match the scheduler's single-provider transport preference after
 			// excluding providers without an executor.
 			singleProvider := ""
