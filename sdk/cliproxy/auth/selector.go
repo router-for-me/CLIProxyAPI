@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"hash/fnv"
@@ -49,7 +50,7 @@ type WeightedRoundRobinSelector struct {
 	// bucket once a pool exceeds maxExactWeightedPoolMembers, preserving rotation credits
 	// across transient retry exclusions and cooldowns.
 	largeStates map[string]*weightedPoolState
-	largeOrder  []string
+	largeOrder  *list.List
 }
 
 // UnwrapWeightedRoundRobinSelector extracts the underlying *WeightedRoundRobinSelector
