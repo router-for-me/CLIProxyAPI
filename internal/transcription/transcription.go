@@ -58,6 +58,14 @@ type Native interface {
 	SupportsAudioTranscriptions() bool
 }
 
+// ChatRouteValidator optionally allows executors with dynamic or multi-format
+// protocol selection (such as credential-backed plugin executors) to validate
+// chat-adapted transcription route compatibility directly without falling back
+// to a default format when no declared format matches.
+type ChatRouteValidator interface {
+	ValidateTranscriptionChatRoute(req executor.Request, opts executor.Options) error
+}
+
 // PayloadAudioFormat extracts the normalized audio format from an internal
 // transcription JSON payload.
 func PayloadAudioFormat(payload []byte) string {

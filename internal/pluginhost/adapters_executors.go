@@ -944,6 +944,9 @@ type preparedExecutorCall struct {
 func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecutor.Request, opts coreexecutor.Options) (preparedExecutorCall, error) {
 	inputRequested, requestedFormat, inputFormat, outputFormat, errFormat := a.selectExecutorFormatsForRequest(req, opts)
 	if errFormat != nil {
+		if isChatTranscriptionRequest(opts) {
+			return preparedExecutorCall{}, coreauth.NewIncompatibleRouteError(errFormat.Error())
+		}
 		return preparedExecutorCall{}, errFormat
 	}
 	if inputRequested == sdktranslator.FormatOpenAIResponse {
@@ -1087,6 +1090,14 @@ func (a *executorAdapter) lookupPluginModelInfo(baseModel string) *registry.Mode
 		}
 	}
 	return nil
+}
+
+func (a *executorAdapter) ValidateTranscriptionChatRoute(req coreexecutor.Request, opts coreexecutor.Options) error {
+	if a == nil {
+		return fmt.Errorf("plugin executor is unavailable")
+	}
+	_, _, _, _, errFormat := a.selectExecutorFormatsForRequest(req, opts)
+	return errFormat
 }
 
 func (a *executorAdapter) RequestToFormat(req coreexecutor.Request, opts coreexecutor.Options) sdktranslator.Format {

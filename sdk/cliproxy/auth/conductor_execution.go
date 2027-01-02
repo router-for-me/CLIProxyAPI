@@ -1643,6 +1643,9 @@ func validateTranscriptionExecutorRoute(provider string, executor ProviderExecut
 	if errPayload := transcription.ValidateChatPayload(payload); errPayload != nil {
 		return errPayload
 	}
+	if validator, ok := unwrapProviderExecutor(executor).(transcription.ChatRouteValidator); ok && validator != nil {
+		return validator.ValidateTranscriptionChatRoute(req, chatOpts)
+	}
 	toFormat := requestToFormat(provider, executor, req, chatOpts)
 	return transcription.ValidateChatRoute(provider, toFormat, audioFormat)
 }
@@ -1739,9 +1742,15 @@ func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, aut
 		opts = planner.PlanRequestRoute(auth, req, opts)
 	}
 	if transcriptionChat {
-		toFormat := requestToFormat(provider, executor, req, opts)
-		if errRoute := transcription.ValidateChatRoute(provider, toFormat, transcriptionAudioFormat); errRoute != nil {
-			return req, opts, &incompatibleRouteError{err: NewRequestScopedError(errRoute.Error(), http.StatusBadRequest)}
+		if validator, ok := unwrapProviderExecutor(executor).(transcription.ChatRouteValidator); ok && validator != nil {
+			if errRoute := validator.ValidateTranscriptionChatRoute(req, opts); errRoute != nil {
+				return req, opts, NewIncompatibleRouteError(errRoute.Error())
+			}
+		} else {
+			toFormat := requestToFormat(provider, executor, req, opts)
+			if errRoute := transcription.ValidateChatRoute(provider, toFormat, transcriptionAudioFormat); errRoute != nil {
+				return req, opts, NewIncompatibleRouteError(errRoute.Error())
+			}
 		}
 		transcription.ReportMode(ctx, transcription.ModeChat)
 	}
