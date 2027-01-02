@@ -603,6 +603,10 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 		}
 		if incompatErr != nil {
 			recordRequestRefusedAuth(ctx, auth.ID)
+			delete(attempted, strings.TrimSpace(auth.ID))
+			if preparedAuth != nil {
+				delete(attempted, strings.TrimSpace(preparedAuth.ID))
+			}
 			lastErr = keepPreferredCandidateError(lastErr, incompatErr)
 			releaseAttempt()
 			if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "incompatible_route"); errEnd != nil {

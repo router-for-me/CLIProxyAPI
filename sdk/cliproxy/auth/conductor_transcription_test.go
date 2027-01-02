@@ -6,9 +6,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/transcription"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -632,6 +634,119 @@ func TestManagerExecuteTranscriptionNativeOnlyAliasPoolFailover(t *testing.T) {
 		}
 		if cred, ok := m.GetByID(id); !ok || cred.Unavailable || cred.Status != StatusActive {
 			t.Fatalf("credential penalized unexpectedly: ok=%v unavailable=%v status=%v", ok, cred.Unavailable, cred.Status)
+		}
+	})
+}
+
+type sequenceHomeAuthDispatcher struct {
+	provider string
+	ids      []string
+	calls    atomic.Int32
+}
+
+func (*sequenceHomeAuthDispatcher) HeartbeatOK() bool { return true }
+
+func (d *sequenceHomeAuthDispatcher) RPopAuth(context.Context, string, string, http.Header, int) ([]byte, error) {
+	idx := int(d.calls.Add(1)) - 1
+	if idx >= len(d.ids) {
+		return []byte(`{"error":{"type":"auth_not_found","message":"no auth available"}}`), nil
+	}
+	raw, _ := json.Marshal(homeAuthDispatchResponse{
+		Auth: Auth{
+			ID:       d.ids[idx],
+			Provider: d.provider,
+			Status:   StatusActive,
+		},
+	})
+	return raw, nil
+}
+
+func (*sequenceHomeAuthDispatcher) AbortAmbiguousDispatch() {}
+
+func TestManagerExecuteHomeTranscriptionNativeOnlyFailoverWithCredentialCap(t *testing.T) {
+	t.Run("fails over to second credential despite max-retry-credentials=1", func(t *testing.T) {
+		dispatcher := &sequenceHomeAuthDispatcher{
+			provider: "openai-compatible-home",
+			ids:      []string{"home-cred-1", "home-cred-2"},
+		}
+		oldDispatcher := currentHomeDispatcher
+		currentHomeDispatcher = func() homeAuthDispatcher { return dispatcher }
+		t.Cleanup(func() { currentHomeDispatcher = oldDispatcher })
+
+		var calls1, calls2 atomic.Int32
+		exec := &nativeFailoverTestExecutor{
+			id:         "openai-compatible-home",
+			failAuthID: "home-cred-1",
+			callsByID:  map[string]*atomic.Int32{"home-cred-1": &calls1, "home-cred-2": &calls2},
+		}
+		m := NewManager(nil, nil, nil)
+		m.SetConfig(&config.Config{
+			MaxRetryCredentials: 1,
+			Home:                config.HomeConfig{Enabled: true},
+		})
+		m.SetHomeExecutionRegistry(executionregistry.New())
+		m.RegisterExecutor(exec)
+
+		req := cliproxyexecutor.Request{
+			Model:   "home-native-asr",
+			Payload: []byte(`{"model":"home-native-asr","response_format":"verbose_json","file":{"filename":"clip.wav","data":"QUJD"}}`),
+		}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:   transcription.Format,
+			ResponseFormat: transcription.Format,
+		}
+		resp, err := m.Execute(context.Background(), []string{exec.Identifier()}, req, opts)
+		if err != nil {
+			t.Fatalf("Execute failed under Home max-retry-credentials=1: %v", err)
+		}
+		if string(resp.Payload) != `{"text":"native-ok","segments":[]}` {
+			t.Fatalf("payload = %s, want native-ok", resp.Payload)
+		}
+		if calls1.Load() != 1 || calls2.Load() != 1 {
+			t.Fatalf("calls1=%d calls2=%d, want 1 and 1", calls1.Load(), calls2.Load())
+		}
+	})
+
+	t.Run("all Home credentials incompatible terminates with 400", func(t *testing.T) {
+		dispatcher := &sequenceHomeAuthDispatcher{
+			provider: "openai-compatible-home-allbad",
+			ids:      []string{"home-bad-1", "home-bad-1"},
+		}
+		oldDispatcher := currentHomeDispatcher
+		currentHomeDispatcher = func() homeAuthDispatcher { return dispatcher }
+		t.Cleanup(func() { currentHomeDispatcher = oldDispatcher })
+
+		var calls1 atomic.Int32
+		exec := &nativeFailoverTestExecutor{
+			id:         "openai-compatible-home-allbad",
+			failAuthID: "home-bad-1",
+			callsByID:  map[string]*atomic.Int32{"home-bad-1": &calls1},
+		}
+		m := NewManager(nil, nil, nil)
+		m.SetConfig(&config.Config{
+			MaxRetryCredentials: 1,
+			Home:                config.HomeConfig{Enabled: true},
+		})
+		m.SetHomeExecutionRegistry(executionregistry.New())
+		m.RegisterExecutor(exec)
+
+		req := cliproxyexecutor.Request{
+			Model:   "home-native-asr",
+			Payload: []byte(`{"model":"home-native-asr","response_format":"verbose_json","file":{"filename":"clip.wav","data":"QUJD"}}`),
+		}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:   transcription.Format,
+			ResponseFormat: transcription.Format,
+		}
+		_, err := m.Execute(context.Background(), []string{exec.Identifier()}, req, opts)
+		if err == nil {
+			t.Fatal("expected 400 error, got nil")
+		}
+		if status := statusCodeFromError(err); status != http.StatusBadRequest {
+			t.Fatalf("status = %d (%v), want 400", status, err)
+		}
+		if calls1.Load() != 1 {
+			t.Fatalf("calls1 = %d, want 1", calls1.Load())
 		}
 	})
 }
