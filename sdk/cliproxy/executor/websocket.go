@@ -72,6 +72,22 @@ func IsUpstreamWebsocketTurnError(err error) bool {
 	return errors.As(err, &turnErr)
 }
 
+// UpstreamWebsocketIdleCloseError marks an upstream websocket teardown with no turn in
+// flight: a normal, going-away or restart close, or the idle read deadline. It ends the
+// downstream socket like any upstream close, but it is not an upstream failure.
+type UpstreamWebsocketIdleCloseError struct {
+	Cause error
+}
+
+func (e *UpstreamWebsocketIdleCloseError) Error() string { return e.Cause.Error() }
+func (e *UpstreamWebsocketIdleCloseError) Unwrap() error { return e.Cause }
+
+// IsUpstreamWebsocketIdleClose reports whether err is an idle upstream websocket teardown.
+func IsUpstreamWebsocketIdleClose(err error) bool {
+	var idleErr *UpstreamWebsocketIdleCloseError
+	return errors.As(err, &idleErr)
+}
+
 type inheritedWebsocketInstructionsKey struct{}
 
 // WithInheritedWebsocketInstructions distinguishes legacy transcript inheritance

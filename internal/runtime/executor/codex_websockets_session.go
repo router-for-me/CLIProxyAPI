@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -165,6 +166,8 @@ func (s *codexWebsocketSession) activate(conn *websocket.Conn) chan codexWebsock
 	ch := make(chan codexWebsocketRead, 4096)
 	s.activeMu.Lock()
 	if s.terminalConn == conn && s.terminalErr != nil {
+		// The socket was idle when it closed, but this turn was about to use it.
+		s.terminalErr = codexWebsocketIdleCloseAsTurnLoss(s.terminalErr)
 		errTerminal := s.terminalErr
 		s.activeMu.Unlock()
 		ch <- codexWebsocketRead{conn: conn, err: errTerminal}
@@ -270,6 +273,46 @@ func (s *codexWebsocketSession) markTerminalError(conn *websocket.Conn, err erro
 	s.activeMu.Unlock()
 	s.connMu.Unlock()
 	return true
+}
+
+// markReadError classifies a read error and records it in one step: a concurrent activate
+// either counts as the turn in flight or finds the recorded error.
+func (s *codexWebsocketSession) markReadError(conn *websocket.Conn, err error) error {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if s.recoverTransport {
+		err = classifyCodexWebsocketTeardown(codexWebsocketTurnTransportError(err), s.hasActiveTurnLocked(conn))
+	}
+	if s.conn == conn {
+		s.terminalConn = conn
+		s.terminalErr = err
+	}
+	return err
+}
+
+// claimIdleClose turns a recorded idle close into a turn loss: a create raced the teardown.
+func (s *codexWebsocketSession) claimIdleClose(conn *websocket.Conn) {
+	if s == nil || conn == nil {
+		return
+	}
+	s.activeMu.Lock()
+	if s.terminalConn == conn {
+		s.terminalErr = codexWebsocketIdleCloseAsTurnLoss(s.terminalErr)
+	}
+	s.activeMu.Unlock()
+}
+
+// idleCloseClaimed reports whether a create took over after conn closed idle, either by
+// claiming the loss or by already moving the session to a new connection.
+func (s *codexWebsocketSession) idleCloseClaimed(conn *websocket.Conn, err error) bool {
+	if !cliproxyexecutor.IsUpstreamWebsocketIdleClose(err) && !errors.Is(err, websocket.ErrCloseSent) {
+		return false
+	}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.terminalConn != conn || cliproxyexecutor.IsUpstreamWebsocketTurnError(s.terminalErr)
 }
 
 func (s *codexWebsocketSession) activeForConn(conn *websocket.Conn) (chan codexWebsocketRead, <-chan struct{}) {
@@ -927,13 +970,7 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 		extendCodexWebsocketReadDeadline(conn)
 		msgType, payload, errRead := conn.ReadMessage()
 		if errRead != nil {
-			sess.connMu.Lock()
-			recoverTransport := sess.recoverTransport
-			sess.connMu.Unlock()
-			if recoverTransport {
-				errRead = codexWebsocketTurnTransportError(errRead)
-			}
-			sess.markTerminalError(conn, errRead)
+			errRead = sess.markReadError(conn, errRead)
 			invalidate := func() {
 				e.invalidateUpstreamConn(sess, conn, "upstream_disconnected", errRead)
 			}
@@ -1151,7 +1188,10 @@ func (e *CodexWebsocketsExecutor) invalidateUpstreamConnWithNotify(sess *codexWe
 	lastEvent := sess.getLastEventType(conn)
 	logCodexWebsocketDisconnectedWithLastEvent(sess, sessionID, authID, wsURL, reason, lastEvent, err)
 	if notify {
-		sess.notifyUpstreamDisconnect(err)
+		// A create that raced the idle close reports its own outcome, so keep the downstream open.
+		if !sess.idleCloseClaimed(conn, err) {
+			sess.notifyUpstreamDisconnect(err)
+		}
 	}
 	if closer != nil {
 		if errClose := closer.Close(); errClose != nil {
