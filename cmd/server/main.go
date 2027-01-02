@@ -118,6 +118,8 @@ func run() (exitStatus int) {
 	var oauthCallbackPort int
 	var loginProxyURL string
 	var antigravityLogin bool
+	var antigravityAuthMode string
+	var antigravityProjectID string
 	var kimiLogin bool
 	var kimiAILogin bool
 	var xaiLogin bool
@@ -154,6 +156,8 @@ func run() (exitStatus int) {
 		oauthCallbackPort:           &oauthCallbackPort,
 		loginProxyURL:               &loginProxyURL,
 		antigravityLogin:            &antigravityLogin,
+		antigravityAuthMode:         &antigravityAuthMode,
+		antigravityProjectID:        &antigravityProjectID,
 		kimiLogin:                   &kimiLogin,
 		kimiAILogin:                 &kimiAILogin,
 		xaiLogin:                    &xaiLogin,
@@ -652,9 +656,11 @@ func run() (exitStatus int) {
 
 	// Create login options to be used in authentication flows.
 	options := &cmd.LoginOptions{
-		NoBrowser:    noBrowser,
-		CallbackPort: oauthCallbackPort,
-		ProxyURL:     loginProxyURL,
+		NoBrowser:            noBrowser,
+		CallbackPort:         oauthCallbackPort,
+		ProxyURL:             loginProxyURL,
+		AntigravityAuthMode:  antigravityAuthMode,
+		AntigravityProjectID: antigravityProjectID,
 	}
 
 	commandMode := vertexImport != "" || siwcBind != "" || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || xaiLogin || copilotLogin || devinLogin || metaLogin || googleUltraLogin
@@ -950,6 +956,8 @@ type serverFlagPointers struct {
 	oauthCallbackPort           *int
 	loginProxyURL               *string
 	antigravityLogin            *bool
+	antigravityAuthMode         *string
+	antigravityProjectID        *string
 	kimiLogin                   *bool
 	kimiAILogin                 *bool
 	xaiLogin                    *bool
@@ -986,6 +994,8 @@ func newDiscardServerFlagPointers() *serverFlagPointers {
 		oauthCallbackPort:           new(int),
 		loginProxyURL:               new(string),
 		antigravityLogin:            new(bool),
+		antigravityAuthMode:         new(string),
+		antigravityProjectID:        new(string),
 		kimiLogin:                   new(bool),
 		kimiAILogin:                 new(bool),
 		xaiLogin:                    new(bool),
@@ -1022,6 +1032,8 @@ func registerServerFlags(fs *flag.FlagSet, opts *serverFlagPointers) {
 	fs.IntVar(opts.oauthCallbackPort, "oauth-callback-port", 0, "Override OAuth callback port (defaults to provider-specific port)")
 	fs.StringVar(opts.loginProxyURL, "login-proxy", "", "Proxy URL used for the OAuth login flow and saved as the new credential's proxy_url (http, https, socks5, socks5h)")
 	fs.BoolVar(opts.antigravityLogin, "antigravity-login", false, "Login to Antigravity using OAuth")
+	fs.StringVar(opts.antigravityAuthMode, "antigravity-auth-mode", "", "Account type for -antigravity-login: personal_consumer or business_licensed_enterprise (default keeps the consumer flow)")
+	fs.StringVar(opts.antigravityProjectID, "antigravity-project-id", "", "Google Cloud project that holds the enterprise licence (required with -antigravity-auth-mode business_licensed_enterprise)")
 	fs.BoolVar(opts.kimiLogin, "kimi-login", false, "Login to Kimi (.com) using OAuth")
 	fs.BoolVar(opts.kimiAILogin, "kimi-ai-login", false, "Login to Kimi.ai using OAuth")
 	fs.BoolVar(opts.xaiLogin, "xai-login", false, "Login to xAI using OAuth")

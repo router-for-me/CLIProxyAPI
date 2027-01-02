@@ -44,6 +44,11 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	if opts == nil {
 		opts = &LoginOptions{}
 	}
+	// Reject an unusable account type before the browser flow starts.
+	selection, errSelection := resolveAntigravityLoginSelection(opts)
+	if errSelection != nil {
+		return nil, errSelection
+	}
 
 	callbackPort := antigravity.CallbackPort
 	if opts.CallbackPort > 0 {
@@ -161,7 +166,52 @@ waitForCallback:
 	}
 
 	closeAntigravityCallbackServer(srv)
-	return completeAntigravityUnifiedLogin(ctx, authSvc, cbRes.Code, redirectURI, pkceCodes.CodeVerifier)
+	return completeAntigravityLogin(ctx, authSvc, cbRes.Code, redirectURI, pkceCodes.CodeVerifier, true, selection)
+}
+
+// AntigravityAuthModeMetadataKey is the LoginOptions.Metadata key that selects
+// the account type of an Antigravity login. An enterprise login also needs
+// LoginOptions.ProjectID, the Google Cloud project that holds the licence.
+const AntigravityAuthModeMetadataKey = "auth_mode"
+
+const (
+	// AntigravityAuthModePersonalConsumer selects a consumer Google account.
+	AntigravityAuthModePersonalConsumer = antigravity.AuthModePersonalConsumer
+	// AntigravityAuthModeBusinessLicensedEnterprise selects a Google enterprise
+	// subscription whose licence is bound to LoginOptions.ProjectID.
+	AntigravityAuthModeBusinessLicensedEnterprise = antigravity.AuthModeBusinessLicensedEnterprise
+)
+
+// antigravityLoginSelection is the account type chosen for a login.
+type antigravityLoginSelection struct {
+	authMode  string
+	projectID string
+}
+
+// resolveAntigravityLoginSelection validates the account type requested through
+// LoginOptions. The project is read only for an enterprise login, so callers
+// that set ProjectID for other providers keep the consumer flow.
+func resolveAntigravityLoginSelection(opts *LoginOptions) (antigravityLoginSelection, error) {
+	if opts == nil {
+		return antigravityLoginSelection{}, nil
+	}
+	mode, okMode := antigravity.NormalizeLoginAuthMode(opts.Metadata[AntigravityAuthModeMetadataKey])
+	if !okMode {
+		return antigravityLoginSelection{}, fmt.Errorf("antigravity: invalid auth mode, want %s or %s",
+			antigravity.AuthModePersonalConsumer, antigravity.AuthModeBusinessLicensedEnterprise)
+	}
+	selection := antigravityLoginSelection{authMode: mode}
+	if mode != antigravity.AuthModeBusinessLicensedEnterprise {
+		return selection, nil
+	}
+	if strings.TrimSpace(opts.ProjectID) == "" {
+		return antigravityLoginSelection{}, fmt.Errorf("antigravity: a project ID is required for enterprise login")
+	}
+	selection.projectID = antigravity.NormalizeQuotaProjectID(opts.ProjectID)
+	if !antigravity.ValidLoginProjectID(selection.projectID) {
+		return antigravityLoginSelection{}, fmt.Errorf("antigravity: invalid enterprise project ID")
+	}
+	return selection, nil
 }
 
 func closeAntigravityCallbackServer(srv *http.Server) {
@@ -461,26 +511,45 @@ func CompleteAntigravityOAuth(ctx context.Context, code, redirectURI string, htt
 // CompleteAntigravityOAuthWithPKCE performs PKCE-authenticated code exchange, user identity retrieval,
 // and GCP project discovery using an injected HTTP client.
 func CompleteAntigravityOAuthWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string, httpClient *http.Client) (*coreauth.Auth, error) {
-	if strings.TrimSpace(redirectURI) == "" {
-		redirectURI = AntigravityDefaultCallbackURI()
-	}
-	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, false)
+	return CompleteAntigravityOAuthWithOptions(ctx, code, redirectURI, codeVerifier, nil, httpClient)
+}
+
+// CompleteAntigravityOAuthWithOptions is CompleteAntigravityOAuthWithPKCE for the account type
+// selected by opts. Only Metadata[AntigravityAuthModeMetadataKey] and ProjectID are read, as in
+// AntigravityAuthenticator.Login: an enterprise login verifies the licence for ProjectID instead
+// of running consumer project discovery. Unusable options fail before the code is exchanged.
+func CompleteAntigravityOAuthWithOptions(ctx context.Context, code, redirectURI, codeVerifier string, opts *LoginOptions, httpClient *http.Client) (*coreauth.Auth, error) {
+	return completeAntigravityLoginWithOptions(ctx, code, redirectURI, codeVerifier, false, opts, httpClient)
 }
 
 // CompleteAntigravityUnifiedOAuthWithPKCE performs Unified PKCE-authenticated code exchange,
 // user identity retrieval, and GCP project discovery using an injected HTTP client.
 func CompleteAntigravityUnifiedOAuthWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string, httpClient *http.Client) (*coreauth.Auth, error) {
+	return CompleteAntigravityUnifiedOAuthWithOptions(ctx, code, redirectURI, codeVerifier, nil, httpClient)
+}
+
+// CompleteAntigravityUnifiedOAuthWithOptions is CompleteAntigravityOAuthWithOptions for a code
+// issued to the Unified OAuth client.
+func CompleteAntigravityUnifiedOAuthWithOptions(ctx context.Context, code, redirectURI, codeVerifier string, opts *LoginOptions, httpClient *http.Client) (*coreauth.Auth, error) {
+	return completeAntigravityLoginWithOptions(ctx, code, redirectURI, codeVerifier, true, opts, httpClient)
+}
+
+func completeAntigravityLoginWithOptions(ctx context.Context, code, redirectURI, codeVerifier string, unified bool, opts *LoginOptions, httpClient *http.Client) (*coreauth.Auth, error) {
+	selection, errSelection := resolveAntigravityLoginSelection(opts)
+	if errSelection != nil {
+		return nil, errSelection
+	}
 	if strings.TrimSpace(redirectURI) == "" {
 		redirectURI = AntigravityDefaultCallbackURI()
 	}
-	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, true)
+	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, unified, selection)
 }
 
 func completeAntigravityUnifiedLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string) (*coreauth.Auth, error) {
-	return completeAntigravityLogin(ctx, authSvc, code, redirectURI, codeVerifier, true)
+	return completeAntigravityLogin(ctx, authSvc, code, redirectURI, codeVerifier, true, antigravityLoginSelection{})
 }
 
-func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string, unified bool) (*coreauth.Auth, error) {
+func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string, unified bool, selection antigravityLoginSelection) (*coreauth.Auth, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -509,18 +578,44 @@ func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.Antigrav
 	if errUserInfo != nil {
 		return nil, fmt.Errorf("antigravity: fetch user info failed: %w", errUserInfo)
 	}
-	project, errProject := authSvc.FetchLoginProject(ctx, strings.TrimSpace(token.AccessToken))
-	if errProject != nil {
-		if errCtx := ctx.Err(); errCtx != nil {
-			return nil, errCtx
+	var project antigravity.LoginProject
+	if selection.authMode == antigravity.AuthModeBusinessLicensedEnterprise {
+		// Enterprise accounts are not onboarded through loadCodeAssist: the
+		// licence is verified against the project the administrator supplied.
+		var errLicence error
+		project, errLicence = authSvc.FetchEnterpriseLoginProject(ctx, token.RefreshToken, token.OAuthClient, selection.projectID)
+		if errLicence != nil {
+			if errCtx := ctx.Err(); errCtx != nil {
+				return nil, errCtx
+			}
+			return nil, fmt.Errorf("antigravity: enterprise licence verification failed for project %s: %w", selection.projectID, errLicence)
 		}
-		return nil, fmt.Errorf("antigravity: project or account eligibility verification failed")
+	} else {
+		var errProject error
+		project, errProject = authSvc.FetchLoginProject(ctx, strings.TrimSpace(token.AccessToken))
+		if errProject != nil {
+			if errCtx := ctx.Err(); errCtx != nil {
+				return nil, errCtx
+			}
+			return nil, fmt.Errorf("antigravity: project or account eligibility verification failed")
+		}
+		project.AuthMode = selection.authMode
 	}
 	record := BuildAntigravityLoginAuth(token, email, subject, project)
 	if record == nil {
 		return nil, fmt.Errorf("antigravity: incomplete login credential")
 	}
 	return record, nil
+}
+
+// AntigravityLoginCredentialID returns the ID a login stores the credential of
+// the Google account subject under, or "" when the subject is unusable.
+func AntigravityLoginCredentialID(subject string) string {
+	binding := antigravity.LoginAccountBinding(subject)
+	if binding == "" {
+		return ""
+	}
+	return "antigravity-" + binding + ".json"
 }
 
 // BuildAntigravityLoginAuth builds a credential using an already verified Google account.
@@ -534,11 +629,13 @@ func BuildAntigravityLoginAuth(token *antigravity.TokenResponse, email, subject 
 	if record == nil {
 		return nil
 	}
-	record.FileName = "antigravity-" + binding + ".json"
+	record.FileName = AntigravityLoginCredentialID(subject)
 	record.ID = record.FileName
 	record.Label = "antigravity"
 	record.Metadata[antigravity.LoginAccountBindingKey] = binding
 	record.Metadata["scope"] = token.Scope
+	// This flag describes the auth/aicode scope only. A Business AICode route
+	// needs cloud-platform, which the persisted scope string answers.
 	record.Metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(token.Scope)
 	// Empty values clear stale discovery metadata on re-login.
 	if paidTier := strings.TrimSpace(project.PaidTier); strings.EqualFold(paidTier, "free-tier") {
@@ -548,5 +645,17 @@ func BuildAntigravityLoginAuth(token *antigravity.TokenResponse, email, subject 
 	}
 	record.Metadata["current_tier"] = project.CurrentTier
 	record.Metadata["region"] = project.Region
+	// An unspecified mode keeps whatever the stored credential already has.
+	if authMode := strings.TrimSpace(project.AuthMode); authMode != "" {
+		record.Metadata["auth_mode"] = authMode
+	}
+	if strings.EqualFold(strings.TrimSpace(project.AuthMode), antigravity.AuthModeBusinessLicensedEnterprise) {
+		// The licence was verified against project.ID. A stored quota_project
+		// outranks project_id, so clear it instead of letting the save merge
+		// restore a project the licence was never checked against.
+		record.Metadata["quota_project"] = ""
+		// Business AICode binds the licence location in every request path.
+		record.Metadata["license_location"] = antigravity.NormalizeBusinessLicenseLocation(project.LicenseLocation)
+	}
 	return record
 }

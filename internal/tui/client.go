@@ -601,6 +601,47 @@ func (c *Client) StartOAuthFlow(provider string) (map[string]any, error) {
 	return c.getJSON("/oauth/auth-url?" + query.Encode())
 }
 
+// antigravityEnterpriseAuthMode is the auth_mode of a Google enterprise AI
+// subscription, as the login endpoint expects it.
+const antigravityEnterpriseAuthMode = "business_licensed_enterprise"
+
+// StartAntigravityEnterpriseOAuthFlow begins an Antigravity login for a Google
+// enterprise subscription licensed on projectID. The options travel in the
+// POST body so the project stays out of the URL.
+//
+// A server that predates enterprise login accepts the request and ignores the
+// options, which would sign in a consumer account. The server must echo the
+// enterprise auth_mode; without that acknowledgment the session it started is
+// cancelled and the login is refused.
+func (c *Client) StartAntigravityEnterpriseOAuthFlow(projectID string) (map[string]any, error) {
+	body, errMarshal := json.Marshal(map[string]any{
+		"provider":   "antigravity",
+		"is_webui":   true,
+		"auth_mode":  antigravityEnterpriseAuthMode,
+		"project_id": strings.TrimSpace(projectID),
+	})
+	if errMarshal != nil {
+		return nil, errMarshal
+	}
+	data, code, _, errRequest := c.doRequest(http.MethodPost, "/oauth/auth-url", bytes.NewReader(body), nil)
+	if code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
+		return nil, fmt.Errorf("the server does not support enterprise login (HTTP %d)", code)
+	}
+	if errRequest != nil {
+		return nil, errRequest
+	}
+	var result map[string]any
+	if errDecode := json.Unmarshal(data, &result); errDecode != nil {
+		return nil, errDecode
+	}
+	if !strings.EqualFold(strings.TrimSpace(getString(result, "auth_mode")), antigravityEnterpriseAuthMode) {
+		// Best effort: the refusal stands whether or not the cancel succeeds.
+		_ = c.CancelAuthSession(getString(result, "state"))
+		return nil, fmt.Errorf("the server does not support enterprise login: it did not acknowledge the enterprise mode and would sign in a consumer account")
+	}
+	return result, nil
+}
+
 // SubmitOAuthCallback posts a callback URL to the management server.
 func (c *Client) SubmitOAuthCallback(providerKey, redirectURL, state string) error {
 	return c.writeJSON(http.MethodPost, "/oauth/callback", map[string]string{

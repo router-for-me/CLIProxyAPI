@@ -1,6 +1,9 @@
 package auth
 
-import "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+import (
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+)
 
 // AntigravityAICodeScopeState distinguishes an absent legacy declaration from
 // a refusal. Malformed declarations block catalog probes but are not OAuth refusals.
@@ -37,7 +40,15 @@ func (s AntigravityAICodeScopeState) BlocksAICode() bool {
 
 // AntigravityCatalogScopeDenied applies the resolved endpoint mode. A denied
 // AICode grant does not prevent v1internal-only catalog discovery.
+//
+// aicode_scope_granted is about auth/aicode. A Business AICode route needs
+// cloud-platform and is denied only by a scope record that lacks it.
 func AntigravityCatalogScopeDenied(a *Auth, mode string) bool {
-	return a != nil && (mode == config.AntigravityAICodeEndpointModeAuto || mode == config.AntigravityAICodeEndpointModeV1Alpha) &&
-		AntigravityAICodeScope(a.Metadata).BlocksAICode()
+	if a == nil || (mode != config.AntigravityAICodeEndpointModeAuto && mode != config.AntigravityAICodeEndpointModeV1Alpha) {
+		return false
+	}
+	if tokenScope := AntigravityAICodeTokenScope(a); tokenScope == antigravity.BusinessAICodeScope {
+		return AntigravityAICodeGrantDeniedForScope(a, tokenScope)
+	}
+	return AntigravityAICodeScope(a.Metadata).BlocksAICode()
 }

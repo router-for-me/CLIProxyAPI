@@ -248,7 +248,7 @@ func (s *Service) lazyAntigravityCatalogCacheState(a *coreauth.Auth, reg *regist
 	s.cfgMu.RLock()
 	cfg := s.cfg
 	s.cfgMu.RUnlock()
-	aicodeMode := resolveAntigravityAICodeModeWithConfig(cfg)
+	aicodeMode := resolveAntigravityAICodeModeForAuth(a, cfg)
 	key := antigravityCapabilityKeyWithConfig(a, cfg)
 	routeFP := antigravitySnapshotRouteFingerprint(a, aicodeMode)
 	epoch := reg.ClientRegistrationEpoch(a.ID)

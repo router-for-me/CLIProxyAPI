@@ -186,6 +186,10 @@ var zhStrings = map[string]string{
 	"oauth_user_code":      "  用户码:",
 	"oauth_device_hint":    "  设备码登录：在浏览器打开上述链接并确认授权，无需粘贴回调 URL。",
 	"oauth_device_expires": "  设备码将在 %d 秒后过期。",
+	"oauth_project_hint":   "  企业订阅登录：输入持有许可证的 Google Cloud 项目 ID，然后按 [Enter] 继续。",
+	"oauth_project_id":     "  Google Cloud 项目 ID:",
+	"oauth_project_empty":  "请输入 Google Cloud 项目 ID",
+	"oauth_project_line":   "  企业项目: %s",
 
 	// ── Usage ──
 	"usage_title":         "📈 使用统计",
@@ -343,6 +347,10 @@ var enStrings = map[string]string{
 	"oauth_user_code":      "  User code:",
 	"oauth_device_hint":    "  Device-code login: open the URL above and approve access. No callback URL paste is required.",
 	"oauth_device_expires": "  Device code expires in %d seconds.",
+	"oauth_project_hint":   "  Enterprise subscription login: enter the Google Cloud project that holds the licence, then press [Enter].",
+	"oauth_project_id":     "  Google Cloud project ID:",
+	"oauth_project_empty":  "A Google Cloud project ID is required",
+	"oauth_project_line":   "  Enterprise project: %s",
 
 	// ── Usage ──
 	"usage_title":         "📈 Usage Statistics",

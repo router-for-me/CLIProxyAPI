@@ -1377,6 +1377,11 @@ func parsePersistedAntigravityModelSet(raw any) (map[string]struct{}, bool) {
 
 // AICodeProbeRequest configures a single-shot GET /v1alpha:fetch* control-plane probe
 // against aicode.googleapis.com using a downscoped auth/aicode Bearer token.
+//
+// A Business AICode BaseURL changes the contract: the token carries
+// antigravity.BusinessAICodeScope, methods live under
+// /v1beta/projects/<QuotaProject>/locations/<LicenseLocation>, and UserTier is
+// sent as the required entitlement.
 type AICodeProbeRequest struct {
 	EndpointURL   string // Optional complete target URL, overriding BaseURL and the operation path.
 	BaseURL       string
@@ -1386,7 +1391,24 @@ type AICodeProbeRequest struct {
 	UserAgent     string
 	RequestReason string
 	AuthMode      string
-	HTTPClient    *http.Client
+	// UserTier is the licence tier sent as entitlement.userTier on Business AICode.
+	UserTier string
+	// LicenseLocation is the licence location bound in Business AICode paths.
+	LicenseLocation string
+	HTTPClient      *http.Client
+}
+
+// aicodeProbePath returns the path of a control-plane method for req's host.
+// fallback is the consumer path of the method.
+func aicodeProbePath(req AICodeProbeRequest, method, fallback string) string {
+	if !IsBusinessAICodeBaseURL(req.BaseURL) {
+		return fallback
+	}
+	path := antigravity.AICodeMethodPath(true, method, req.QuotaProject, req.LicenseLocation)
+	if tier := strings.TrimSpace(req.UserTier); tier != "" {
+		path += "?entitlement.userTier=" + url.QueryEscape(tier)
+	}
+	return path
 }
 
 // AICodeUpgradeSubscription holds subscription upgrade metadata from FetchLicenses.
@@ -1398,6 +1420,9 @@ type AICodeUpgradeSubscription struct {
 
 // AICodeLicense represents one license entry returned by GET /v1alpha:fetchLicenses.
 type AICodeLicense struct {
+	// ProjectID is the bare project the licence is bound to; empty when the
+	// response names none.
+	ProjectID           string
 	UserTier            string
 	TierDisplayName     string
 	UpgradeSubscription *AICodeUpgradeSubscription
@@ -1408,6 +1433,48 @@ type AICodeLicensesResponse struct {
 	UserTier string
 	Licenses []AICodeLicense
 	RawBody  []byte
+	// accountTier is the top-level tier of the response. UserTier reports a
+	// licence's tier before it, so SelectProject reads the account tier here.
+	accountTier string
+}
+
+// SelectProject keeps only the licence that proves projectID is entitled, as
+// antigravity.SelectBusinessLicense decides, so PrimaryUserTier can report no
+// other project's tier. It reports false, leaving the response without any
+// tier, when the response holds no such proof. A tier counts only when
+// antigravity.UsableBusinessLicenseTier accepts it, as at login, so a free or
+// malformed tier is never the one reported.
+func (r *AICodeLicensesResponse) SelectProject(projectID string) bool {
+	if r == nil {
+		return false
+	}
+	candidates := make([]antigravity.BusinessLicense, len(r.Licenses))
+	for i, lic := range r.Licenses {
+		candidates[i] = antigravity.BusinessLicense{ProjectID: lic.ProjectID, UserTier: lic.UserTier}
+	}
+	// A response built without the parser carries its account tier in UserTier.
+	accountTier := r.accountTier
+	if accountTier == "" {
+		accountTier = r.UserTier
+	}
+	selected, ok := antigravity.SelectBusinessLicense(candidates, accountTier, projectID)
+	if !ok {
+		r.Licenses, r.UserTier = nil, ""
+		return false
+	}
+	for _, lic := range r.Licenses {
+		if lic.ProjectID == selected.ProjectID && antigravity.UsableBusinessLicenseTier(lic.UserTier) == selected.UserTier {
+			r.Licenses, r.UserTier = []AICodeLicense{lic}, selected.UserTier
+			return true
+		}
+	}
+	// Account-wide tier: no licence carries a usable tier, so none may report
+	// the one it does carry.
+	for i := range r.Licenses {
+		r.Licenses[i].UserTier = ""
+	}
+	r.UserTier = selected.UserTier
+	return true
 }
 
 // PrimaryUserTier returns the first non-empty userTier across Licenses,
@@ -1735,7 +1802,24 @@ func (req AICodeProbeRequest) endpointURL(path string) string {
 	if base == "" {
 		base = AntigravityAICodeBaseURL
 	}
-	return base + path
+	return base + aicodeOperationPath(req, path)
+}
+
+// aicodeOperationPath maps an operation's consumer path to the path req's host
+// serves it at. Business AICode binds the project and licence location in the
+// path; licences belong to the account, so that method has no resource parent.
+func aicodeOperationPath(req AICodeProbeRequest, path string) string {
+	switch path {
+	case AntigravityAICodeFetchLicensesPath:
+		if IsBusinessAICodeBaseURL(req.BaseURL) {
+			return antigravity.BusinessAICodeFetchLicensesPath
+		}
+	case AntigravityAICodeFetchConfigPath:
+		return aicodeProbePath(req, "fetchConfig", path)
+	case AntigravityAICodeFetchQuotaStatusPath:
+		return aicodeProbePath(req, "fetchQuotaStatus", path)
+	}
+	return path
 }
 
 // NewRequest builds the selected AICode operation without sending it. A full
@@ -1778,7 +1862,9 @@ func (req AICodeProbeRequest) NewRequest(ctx context.Context, path string, body 
 		httpReq.Header.Set("X-Goog-Api-Client", antigravity.AICodeGoogAPIClientHeader())
 	}
 	if project := antigravity.NormalizeQuotaProjectID(req.QuotaProject); project != "" {
-		if path == AntigravityAICodeFetchQuotaStatusPath && IsBusinessAICodeBaseURL(target) {
+		// A complete endpoint override keeps its own path, so the project can only
+		// travel as parent; paths built here already bind it.
+		if path == AntigravityAICodeFetchQuotaStatusPath && strings.TrimSpace(req.EndpointURL) != "" && IsBusinessAICodeBaseURL(target) {
 			query := httpReq.URL.Query()
 			query.Set("parent", "projects/"+project)
 			httpReq.URL.RawQuery = query.Encode()
@@ -1866,6 +1952,10 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, path stri
 	return data, AntigravityProbeStatusSuccess, nil
 }
 
+// ErrAICodeNoLicenseForProject indicates that a Business AICode licence response
+// held no licence that entitles the credential's project.
+var ErrAICodeNoLicenseForProject = errors.New("aicode fetchLicenses: no licence for the credential project")
+
 // FetchAICodeLicenses invokes GET /v1alpha:fetchLicenses to discover the account's userTier and licenses.
 func FetchAICodeLicenses(ctx context.Context, req AICodeProbeRequest) (*AICodeLicensesResponse, AntigravityProbeStatus, error) {
 	data, status, errGet := doAICodeProbeRequest(ctx, req, AntigravityAICodeFetchLicensesPath, nil)
@@ -1875,6 +1965,14 @@ func FetchAICodeLicenses(ctx context.Context, req AICodeProbeRequest) (*AICodeLi
 	parsed, ok := ParseAICodeLicenses(data)
 	if !ok {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode fetchLicenses: invalid JSON response")
+	}
+	// EndpointURL outranks BaseURL, so classify the host that answered.
+	if IsBusinessAICodeBaseURL(req.endpointURL(AntigravityAICodeFetchLicensesPath)) && antigravity.NormalizeQuotaProjectID(req.QuotaProject) != "" {
+		// An account can hold licences for several projects. Only a licence for
+		// the credential's own project is its entitlement, as at login.
+		if !parsed.SelectProject(req.QuotaProject) {
+			return nil, AntigravityProbeStatusTransientError, ErrAICodeNoLicenseForProject
+		}
 	}
 	if parsed.PrimaryUserTier() == "" {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("AI Code FetchLicenses response is missing userTier")
@@ -1894,6 +1992,13 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 	out := &AICodeLicensesResponse{
 		RawBody: bytes.Clone(body),
 	}
+	// An account-wide response carries its tier at the top level, with or
+	// without licence entries.
+	accountTier, _, okAccountTier := parseAICodeProtoFieldPair(top, "userTier", "user_tier", parseOJSONStringValue)
+	if !okAccountTier {
+		return nil, false
+	}
+	out.accountTier = accountTier
 	if licenses := top.Get("licenses"); licenses.Exists() {
 		if !licenses.IsArray() {
 			return nil, false
@@ -1911,6 +2016,7 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 				return nil, false
 			}
 			lic := AICodeLicense{
+				ProjectID:       antigravity.BusinessLicenseProjectID(firstOJSONString(item, "projectId", "project_id")),
 				UserTier:        userTier,
 				TierDisplayName: tierDisplayName,
 			}
@@ -1926,6 +2032,9 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 			}
 			out.Licenses = append(out.Licenses, lic)
 		}
+	}
+	if out.UserTier == "" {
+		out.UserTier = accountTier
 	}
 	return out, out.PrimaryUserTier() != ""
 }
@@ -3189,19 +3298,9 @@ func parseStrictBoolString(raw string) (bool, bool) {
 }
 
 // IsBusinessAICodeBaseURL reports whether quota status uses the business API.
+// An empty URL is the consumer default.
 func IsBusinessAICodeBaseURL(rawBaseURL string) bool {
-	base := strings.TrimSpace(rawBaseURL)
-	if base == "" {
-		base = AntigravityAICodeBaseURL
-	}
-	if !strings.Contains(base, "://") {
-		base = "https://" + base
-	}
-	parsed, errParse := url.Parse(base)
-	if errParse != nil || parsed == nil {
-		return false
-	}
-	return strings.Contains(strings.ToLower(strings.TrimSpace(parsed.Hostname())), "businessaicode")
+	return antigravity.IsBusinessAICodeBaseURL(rawBaseURL)
 }
 
 // parseGoogleInBandRPCError inspects an HTTP response payload for either an object

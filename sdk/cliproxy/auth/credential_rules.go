@@ -424,7 +424,9 @@ func (a *Auth) SchedulingMetadata() map[string]any {
 				out[key] = value
 			}
 		}
-		for _, key := range []string{"base_url", "user_agent", "auth_mode", "authMode"} {
+		// license_location is part of a Business AICode route, and scope is the
+		// record that denies one (see AntigravityAICodeGrantDeniedForScope).
+		for _, key := range []string{"base_url", "user_agent", "auth_mode", "authMode", "license_location", "licenseLocation", "scope"} {
 			if value, ok := a.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
 				out[key] = strings.TrimSpace(value)
 			}
