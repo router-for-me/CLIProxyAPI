@@ -105,13 +105,13 @@ func TestClaudeCooldownLeavesOrdinary429MessageUnchanged(t *testing.T) {
 	handler := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{PassthroughHeaders: true}, nil))
 	handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
 		StatusCode: http.StatusTooManyRequests,
-		Error:      errors.New(`{"error":{"type":"rate_limit_error","message":"upstream quota exceeded"}}`),
+		Error:      errors.New(`{"error":{"type":"rate_limit_error","message":"upstream quota exceeded (reset after 5m)"}}`),
 		Addon:      http.Header{"Retry-After": {"300"}},
 	})
 	if got := recorder.Header().Get("Retry-After"); got != "300" {
 		t.Fatalf("Retry-After = %q, want passed-through 300", got)
 	}
-	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); got != "upstream quota exceeded" {
+	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); got != "upstream quota exceeded (reset after 5m)" {
 		t.Fatalf("error.message = %q, want original upstream message", got)
 	}
 }
