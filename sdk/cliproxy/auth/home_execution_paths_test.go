@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"sync"
@@ -102,6 +103,34 @@ func TestHomeSelectionEndsAfterExecute(t *testing.T) {
 	}
 	if errCtx := executor.ctx.Err(); errCtx == nil {
 		t.Fatal("attempt context was not canceled after execution")
+	}
+}
+
+// TestHomeExecutionRejectsNativeActionForChatOnlyExecutor guards the Home dispatch path:
+// Home resolves the provider executor for an alias only at dispatch time, so the native
+// capability check must run on that resolved executor before it is invoked.
+func TestHomeExecutionRejectsNativeActionForChatOnlyExecutor(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+	manager.PublishHomeDispatch(homeExecutionDispatcher{}, executionregistry.New(), 1)
+	called := false
+	executor := &homeExecutionExecutor{}
+	manager.RegisterExecutor(executor)
+
+	_, errExecute := manager.Execute(context.Background(), []string{"home-execution"}, cliproxyexecutor.Request{
+		Model:    "gemini-embedding-001",
+		Payload:  []byte(`{"content":{"parts":[{"text":"hi"}]}}`),
+		Metadata: map[string]any{cliproxyexecutor.RequestActionMetadataKey: "embedContent"},
+	}, cliproxyexecutor.Options{})
+	if errExecute == nil {
+		t.Fatalf("Execute() error = nil, want native action rejected by chat-only Home executor (called=%v)", called)
+	}
+	var authErr *Error
+	if !errors.As(errExecute, &authErr) || authErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("Execute() error = %v, want HTTP 400 native action rejection", errExecute)
+	}
+	if executor.ctx != nil {
+		t.Fatal("chat-only executor executed, want rejection before dispatch")
 	}
 }
 

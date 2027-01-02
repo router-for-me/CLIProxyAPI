@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -52,7 +53,11 @@ func (h *Host) executorPluginReady(pluginID string, routeReq pluginapi.ModelRout
 		}
 		adapter := newExecutorAdapterRegistration(h, record, provider, executor).adapter
 		return adapter.supportsExecutorFormats(
-			coreexecutor.Request{Model: routeReq.RequestedModel, Payload: routeReq.Body},
+			coreexecutor.Request{
+				Model:    routeReq.RequestedModel,
+				Payload:  routeReq.Body,
+				Metadata: cloneInterceptorMetadata(routeReq.Metadata),
+			},
 			coreexecutor.Options{
 				Stream:          routeReq.Stream,
 				OriginalRequest: routeReq.Body,
@@ -77,8 +82,20 @@ func (a *executorAdapter) supportsExecutorFormats(req coreexecutor.Request, opts
 	if errInput != nil {
 		return false
 	}
-	_, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat)
-	return errOutput == nil
+	outputFormat, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat)
+	if errOutput != nil {
+		return false
+	}
+	return a.supportsNativeActionFormats(req, inputFormat, outputFormat)
+}
+
+// supportsNativeActionFormats reports whether the selected executor formats can
+// dispatch a native Gemini action without chat translation.
+func (a *executorAdapter) supportsNativeActionFormats(req coreexecutor.Request, inputFormat, outputFormat sdktranslator.Format) bool {
+	if helps.GeminiNativeAction(req) == "" {
+		return true
+	}
+	return inputFormat == sdktranslator.FormatGemini && outputFormat == sdktranslator.FormatGemini
 }
 
 // PluginExecutorRequestToFormat reports the executor input format selected for a direct plugin executor route.

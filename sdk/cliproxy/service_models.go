@@ -735,10 +735,41 @@ func buildConfigModels[T modelEntry](models []T, ownedBy, modelType, metadataCha
 		if resolved := modelconfig.ResolveModelInfo(name, modelType, model.GetThinking()); resolved.Thinking != nil {
 			info.Thinking = resolved.Thinking
 		}
-		modelmetadata.ApplyConfiguredCapabilities(info, name, metadataChannel, registry.LookupStaticModelInfoByChannel)
+		// Google channels may configure the resource-form upstream name (models/<id>),
+		// and configured entries may carry a thinking suffix, so strip both before
+		// consulting the bare-ID static catalog.
+		lookupName := strings.TrimSpace(thinking.ParseSuffix(name).ModelName)
+		if lookupName == "" {
+			lookupName = name
+		}
+		lookupName = normalizeConfiguredModelResourceName(lookupName, metadataChannel)
+		modelmetadata.ApplyConfiguredCapabilities(info, lookupName, metadataChannel, registry.LookupStaticModelInfoByChannel)
+		// Native catalog entries (embeddings, decisions) keep declaring their real
+		// actions; otherwise the catalog misreports them. Chat entries keep the
+		// static methods through ApplyConfiguredCapabilities, because single-model
+		// responses serve the registry map without the list endpoint's chat
+		// fallback.
+		if staticInfo := registry.LookupStaticModelInfoByChannel(lookupName, metadataChannel); staticInfo != nil {
+			if methods := registry.NativeModelGenerationMethods(staticInfo.SupportedGenerationMethods); len(methods) > 0 {
+				info.SupportedGenerationMethods = methods
+			}
+		}
 		out = append(out, info)
 	}
 	return out
+}
+
+// normalizeConfiguredModelResourceName converts a configured upstream model name into the
+// bare catalog ID used by the static model definitions. Google channels accept the
+// resource form ("models/<id>"), which the static catalog does not index.
+func normalizeConfiguredModelResourceName(name, channel string) string {
+	name = strings.TrimSpace(name)
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "gemini", "vertex", "aistudio":
+		return strings.TrimPrefix(name, "models/")
+	default:
+		return name
+	}
 }
 
 func buildVertexCompatConfigModels(entry *config.VertexCompatKey) []*ModelInfo {

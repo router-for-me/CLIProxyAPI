@@ -508,6 +508,13 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		}
 		return resp, unwrapExecutionBoundaryError(errHome)
 	}
+	if action := GeminiNativeActionFromRequest(req); action != "" {
+		filtered := m.FilterGeminiNativeActionProviders(normalized)
+		if len(filtered) == 0 {
+			return cliproxyexecutor.Response{}, geminiNativeActionUnsupportedError(action, strings.Join(normalized, ", "))
+		}
+		normalized = filtered
+	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
 
@@ -782,6 +789,15 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
+	}
+	if !m.HomeEnabled() {
+		if action := GeminiNativeActionFromRequest(req); action != "" {
+			filtered := m.FilterGeminiNativeActionProviders(normalized)
+			if len(filtered) == 0 {
+				return nil, geminiNativeActionUnsupportedError(action, strings.Join(normalized, ", "))
+			}
+			normalized = filtered
+		}
 	}
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = m.withRequestCredentialTrackingForProviders(ctx, normalized, req, opts)
@@ -2009,6 +2025,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			}
 			return cliproxyexecutor.Response{}, errPick
 		}
+		if action := GeminiNativeActionFromRequest(req); action != "" && !executorSupportsGeminiNativeAction(executor) {
+			return cliproxyexecutor.Response{}, geminiNativeActionUnsupportedError(action, provider)
+		}
 
 		keepaliveForProvider := isAntigravityKeepalive && canonicalSchedulingProvider(provider) == "antigravity"
 		setAntigravityKeepaliveMetadata(&opts, keepaliveForProvider)
@@ -2795,6 +2814,12 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				selection.End("missing_execution_target")
 			}
 			return nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
+		}
+		if action := GeminiNativeActionFromRequest(req); action != "" && !executorSupportsGeminiNativeAction(executor) {
+			if selection != nil {
+				selection.End("native_action_unsupported")
+			}
+			return nil, geminiNativeActionUnsupportedError(action, provider)
 		}
 		if homeMode {
 			m.observeHomeRetryLimit(auth, selection, homeRetryLimit)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -648,6 +649,41 @@ func TestHandlerModelRouterProviderRouteUsesAuthManager(t *testing.T) {
 	}
 }
 
+// TestHandlerModelRouterRejectsNativeActionToNonGeminiProvider guards the router path:
+// when a model-router rule targets a built-in provider that cannot dispatch native Gemini
+// actions (for example openai-compatible), the native payload must be rejected before it
+// reaches that provider's chat translation.
+func TestHandlerModelRouterRejectsNativeActionToNonGeminiProvider(t *testing.T) {
+	host := &handlerDirectExecutorRouteHost{}
+	host.hasRouters = true
+	host.route = func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+		return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetProvider, Target: "openai-compatible-other"}, true
+	}
+	executor := &modelExecutionCaptureExecutor{provider: "openai-compatible-other", nativeActionUnsupported: true}
+	handler := newModelExecutionHandler(t, "gemini-embedding-001", executor, &sdkconfig.SDKConfig{})
+	handler.SetModelRouterHost(host)
+
+	resp, errMsg := handler.ExecuteModel(t.Context(), ModelExecutionRequest{
+		EntryProtocol: "gemini",
+		ExitProtocol:  "gemini",
+		Model:         "gemini-embedding-001",
+		Body:          []byte(`{"content":{"parts":[{"text":"hi"}]}}`),
+		Action:        helps.GeminiEmbedContentAction,
+	})
+	if errMsg == nil {
+		t.Fatalf("ExecuteModel() = %+v, want native action rejected for non-Gemini routed provider", resp)
+	}
+	if errMsg.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d; error=%v", errMsg.StatusCode, http.StatusBadRequest, errMsg.Error)
+	}
+	if !host.called {
+		t.Fatal("model router was not consulted")
+	}
+	if gotReq, _ := executor.captured(); gotReq.Model != "" {
+		t.Fatalf("executor request = %+v, want no execution", gotReq)
+	}
+}
+
 func TestHandlerProvidersForExecutionRejectsImageOnlyModelOnProviderRoute(t *testing.T) {
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
 	cases := []struct {
@@ -936,4 +972,40 @@ func TestResponseInterceptRequest_SetsKindForPluginExecutorExecuteAndCount(t *te
 			t.Fatalf("ResponseInterceptRequest.Kind = %q, want %q", host.responseReq.Kind, pluginapi.ResponseInterceptKindCountTokens)
 		}
 	})
+}
+
+// TestApplyModelRouterSeesNativeModelAction guards router rules that must pick different
+// targets per native action: the stored request path is the wildcard models route, so the
+// action is the only discriminator the router gets.
+func TestApplyModelRouterSeesNativeModelAction(t *testing.T) {
+	for _, action := range []string{"embedContent", "batchEmbedContents", "decisions"} {
+		t.Run(action, func(t *testing.T) {
+			host := &handlerModelRouterTestHost{hasRouters: true}
+			handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+			handler.SetModelRouterHost(host)
+
+			handler.applyModelRouter(context.Background(), "gemini", "gemini-embedding-001", []byte(`{}`), false, "",
+				modelExecutionOptions{Action: action, Path: "/v1beta/models/gemini-embedding-001:" + action})
+			if host.lastReq == nil {
+				t.Fatal("RouteModel was not called")
+			}
+			if got, _ := host.lastReq.Metadata[coreexecutor.RequestActionMetadataKey].(string); got != action {
+				t.Fatalf("router metadata action = %q, want %q", got, action)
+			}
+		})
+	}
+}
+
+func TestApplyModelRouterOmitsActionForChat(t *testing.T) {
+	host := &handlerModelRouterTestHost{hasRouters: true}
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	handler.SetModelRouterHost(host)
+
+	handler.applyModelRouter(context.Background(), "gemini", "gemini-2.5-pro", []byte(`{}`), false, "", modelExecutionOptions{})
+	if host.lastReq == nil {
+		t.Fatal("RouteModel was not called")
+	}
+	if _, exists := host.lastReq.Metadata[coreexecutor.RequestActionMetadataKey]; exists {
+		t.Fatal("chat requests must not carry a native action to router rules")
+	}
 }
