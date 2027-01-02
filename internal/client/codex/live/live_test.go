@@ -14,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/livews"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
@@ -449,13 +450,13 @@ func TestMediaCredentialNameUsesSafeIdentity(t *testing.T) {
 func TestProxyURLForAuthPrefersCredentialOverride(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.ProxyURL = "http://global.example:8080"
-	if got := proxyURLForAuth(cfg, &auth.Auth{ProxyURL: "socks5://credential.example:1080"}); got != "socks5://credential.example:1080" {
+	if got := livews.ProxyURL(cfg, &auth.Auth{ProxyURL: "socks5://credential.example:1080"}); got != "socks5://credential.example:1080" {
 		t.Fatalf("effective proxy URL = %q, want credential override", got)
 	}
-	if got := proxyURLForAuth(cfg, &auth.Auth{}); got != "http://global.example:8080" {
+	if got := livews.ProxyURL(cfg, &auth.Auth{}); got != "http://global.example:8080" {
 		t.Fatalf("effective proxy URL = %q, want global fallback", got)
 	}
-	if got := proxyURLForAuth(cfg, &auth.Auth{ProxyURL: "direct"}); got != "direct" {
+	if got := livews.ProxyURL(cfg, &auth.Auth{ProxyURL: "direct"}); got != "direct" {
 		t.Fatalf("effective proxy URL = %q, want explicit direct override", got)
 	}
 }

@@ -7,6 +7,10 @@ const (
 	// Gemini represents the Google Gemini provider identifier.
 	Gemini = "gemini"
 
+	// Gemini Live clients append these RPC paths to the configured origin.
+	GeminiLiveBetaPath  = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+	GeminiLiveAlphaPath = "/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent"
+
 	// GeminiInteractions represents the native Google Interactions API provider identifier.
 	GeminiInteractions = "gemini-interactions"
 

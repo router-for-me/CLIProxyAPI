@@ -214,7 +214,7 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			sanitizeGeminiThoughtSignaturesDocContext(ctx, auth, doc, "contents")
 		}
 	}
-	baseURL := resolveGeminiBaseURL(auth)
+	baseURL := ResolveGeminiBaseURL(auth)
 	endpointURL := fmt.Sprintf("%s/%s/models/%s:%s", baseURL, glAPIVersion, baseModel, action)
 	if opts.Alt != "" && action != "countTokens" {
 		endpointURL = endpointURL + "?$alt=" + url.QueryEscape(opts.Alt)
@@ -413,7 +413,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		}
 	}
 
-	baseURL := resolveGeminiBaseURL(auth)
+	baseURL := ResolveGeminiBaseURL(auth)
 	endpointURL := fmt.Sprintf("%s/%s/models/%s:%s", baseURL, glAPIVersion, baseModel, "streamGenerateContent")
 	if opts.Alt == "" {
 		endpointURL = endpointURL + "?alt=sse"
@@ -940,7 +940,7 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
 	continuation := helps.PrepareAntigravityInteractionsDoc(auth, req, opts, targetName, doc)
 
-	baseURL := resolveGeminiBaseURL(auth)
+	baseURL := ResolveGeminiBaseURL(auth)
 	url := fmt.Sprintf("%s/%s/interactions", baseURL, glAPIVersion)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, targetName, "interactions", fromProtocol, "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	body = doc.Bytes()
@@ -1033,7 +1033,7 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
 	continuation := helps.PrepareAntigravityInteractionsDoc(auth, req, opts, targetName, doc)
 	helps.SetBoolIfDifferentDoc(doc, "stream", true)
-	baseURL := resolveGeminiBaseURL(auth)
+	baseURL := ResolveGeminiBaseURL(auth)
 	url := fmt.Sprintf("%s/%s/interactions", baseURL, glAPIVersion)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, targetName, "interactions", fromProtocol, "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	body = doc.Bytes()
@@ -1248,7 +1248,7 @@ func (e *GeminiExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 		}
 	}
 
-	baseURL := resolveGeminiBaseURL(auth)
+	baseURL := ResolveGeminiBaseURL(auth)
 	url := fmt.Sprintf("%s/%s/models/%s:%s", baseURL, glAPIVersion, baseModel, "countTokens")
 
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts))
@@ -1333,7 +1333,8 @@ func geminiAPIKey(a *cliproxyauth.Auth) string {
 	return ""
 }
 
-func resolveGeminiBaseURL(auth *cliproxyauth.Auth) string {
+// ResolveGeminiBaseURL returns the configured Gemini endpoint or the Google API origin.
+func ResolveGeminiBaseURL(auth *cliproxyauth.Auth) string {
 	base := glEndpoint
 	if auth != nil && auth.Attributes != nil {
 		if custom := strings.TrimSpace(auth.Attributes["base_url"]); custom != "" {

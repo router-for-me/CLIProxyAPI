@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 )
@@ -23,6 +24,8 @@ var aiAPIPrefixes = []string{
 	"/openai/v1",
 	"/backend-api/codex",
 	"/muse-code",
+	constant.GeminiLiveBetaPath,
+	constant.GeminiLiveAlphaPath,
 }
 
 const (

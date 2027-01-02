@@ -9,6 +9,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/livews"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -123,7 +124,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 			AuthType:  authType,
 			AuthValue: authValue,
 		})
-		dialer := newProxyAwareSidebandDialer(helpersConfig, current)
+		dialer := livews.NewDialer(helpersConfig, current)
 		dialer.Subprotocols = websocket.Subprotocols(c.Request)
 		return dialer.DialContext(ctx, upstreamURL, request.Header)
 	}
@@ -186,7 +187,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 		return
 	}
 	closeHandshakeBody(handshakeResponse, "direct websocket handshake")
-	closeUpstream := websocketCloseFunc("upstream", upstream)
+	closeUpstream := livews.CloseFunc("upstream", upstream)
 	defer func() { _ = closeUpstream() }()
 	if len(tokenSession) > 0 {
 		updateSession, errSession := realtimeSessionUpdate(tokenSession)
@@ -222,12 +223,12 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 	if subprotocol := upstream.Subprotocol(); subprotocol != "" {
 		upgradeHeaders.Set("Sec-WebSocket-Protocol", subprotocol)
 	}
-	downstream, errUpgrade := sidebandUpgrader.Upgrade(c.Writer, c.Request, upgradeHeaders)
+	downstream, errUpgrade := livews.Upgrader.Upgrade(c.Writer, c.Request, upgradeHeaders)
 	if errUpgrade != nil {
 		_ = closeUpstream()
 		return
 	}
-	closeDownstream := websocketCloseFunc("downstream", downstream)
+	closeDownstream := livews.CloseFunc("downstream", downstream)
 	defer func() { _ = closeDownstream() }()
 	if selection != nil {
 		if errBind := selection.Bind(closeDownstream); errBind != nil {
@@ -235,7 +236,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 		}
 	}
 
-	if errRelay := relayWebsockets(downstream, upstream); errRelay != nil && !isNormalWebsocketClose(errRelay) {
+	if errRelay := livews.Relay(downstream, upstream, nil, nil); errRelay != nil && !livews.IsNormalClose(errRelay) {
 		helps.RecordAPIWebsocketError(ctx, h.currentConfig(), "relay", errRelay)
 		log.WithError(errRelay).Debug("codex realtime direct websocket relay closed")
 	}

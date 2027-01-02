@@ -17,6 +17,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/livews"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -315,7 +316,7 @@ func (h *Handler) Handle(c *gin.Context) {
 		}
 		var upstreamOffer string
 		mediaSession, upstreamOffer, errSDP = mediaRelay.NewSession(ctx, clientOffer, mediaSessionRoute{
-			proxyURL:   proxyURLForAuth(runtimeConfig, selected),
+			proxyURL:   livews.ProxyURL(runtimeConfig, selected),
 			credential: mediaCredentialName(selected, selectedIndex),
 			authIndex:  selectedIndex,
 		})

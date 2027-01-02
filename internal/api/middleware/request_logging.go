@@ -17,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -168,7 +169,7 @@ func attachDeferredRequestBodyCapture(req *http.Request, logger logging.RequestL
 		return nil
 	}
 	contentType := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
-	skipCapture := strings.HasPrefix(contentType, "multipart/form-data") || isResponsesWebsocketUpgrade(req)
+	skipCapture := strings.HasPrefix(contentType, "multipart/form-data") || isLoggedWebsocketUpgrade(req)
 	factory, _ := logger.(fileBodySourceFactory)
 	capture := &deferredRequestBodyCapture{
 		body:          req.Body,
@@ -471,7 +472,7 @@ func attachRequestLogSources(c *gin.Context, logger logging.RequestLogger, logge
 	if source, errSource := factory.NewFileBodySource("api-response"); errSource == nil {
 		c.Set(logging.APIResponseSourceContextKey, source)
 	}
-	if !isResponsesWebsocketUpgrade(c.Request) {
+	if !isLoggedWebsocketUpgrade(c.Request) {
 		return
 	}
 	if source, errSource := factory.NewFileBodySource("websocket-timeline"); errSource == nil {
@@ -489,17 +490,18 @@ func shouldSkipMethodForRequestLogging(req *http.Request) bool {
 	if req.Method != http.MethodGet {
 		return false
 	}
-	return !isResponsesWebsocketUpgrade(req)
+	return !isLoggedWebsocketUpgrade(req)
 }
 
-func isResponsesWebsocketUpgrade(req *http.Request) bool {
+func isLoggedWebsocketUpgrade(req *http.Request) bool {
 	if req == nil || req.URL == nil {
 		return false
 	}
-	if req.URL.Path != "/v1/responses" && req.URL.Path != "/backend-api/codex/responses" {
-		return false
+	switch req.URL.Path {
+	case "/v1/responses", "/backend-api/codex/responses", constant.GeminiLiveBetaPath, constant.GeminiLiveAlphaPath:
+		return strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket")
 	}
-	return strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket")
+	return false
 }
 
 func shouldCaptureRequestBody(loggerEnabled bool, req *http.Request) bool {
