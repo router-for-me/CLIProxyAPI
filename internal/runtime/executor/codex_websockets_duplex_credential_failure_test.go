@@ -16,14 +16,17 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	auth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	translator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 	for _, kind := range []string{"error", "response.failed"} {
 		for _, status := range []int{401, 403, 429} {
-			for _, queued := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/%d/queued=%t", kind, status, queued), func(t *testing.T) {
+			for _, scenario := range []string{"idle", "active", "rejected_create"} {
+				t.Run(fmt.Sprintf("%s/%d/%s", kind, status, scenario), func(t *testing.T) {
+					queued := scenario != "idle"
+					rejectedCreate := scenario == "rejected_create"
 					var attempts atomic.Int32
 					done := make(chan struct{})
 					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,9 +66,17 @@ func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 						}
 						errorBody := fmt.Sprintf(`{"type":%q,"status":%d,"message":"credential rejected","resets_in_seconds":3600}`, errorType, status)
 						if kind == "error" {
-							write(fmt.Sprintf(`{"type":"error","status":%d,"headers":{"X-Request-Id":"later-rejection"},"error":%s}`, status, errorBody))
+							idField := ""
+							if rejectedCreate {
+								idField = `"response_id":"rejected",`
+							}
+							write(fmt.Sprintf(`{"type":"error",%s"status":%d,"headers":{"X-Request-Id":"later-rejection"},"error":%s}`, idField, status, errorBody))
 						} else {
-							write(fmt.Sprintf(`{"type":"response.failed","response":{"id":"started","error":%s}}`, errorBody))
+							failedID := "started"
+							if rejectedCreate {
+								failedID = "rejected"
+							}
+							write(fmt.Sprintf(`{"type":"response.failed","response":{"id":%q,"error":%s}}`, failedID, errorBody))
 						}
 						// The proxy must terminate this still-open socket on its own.
 						_, _, _ = c.ReadMessage()
@@ -75,6 +86,12 @@ func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 					defer cancel()
 					input := make(chan core.WebsocketInput, 1)
 					ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input)
+					initialNative := kind == "error"
+					wantNative := initialNative != rejectedCreate
+					ctx = coreusage.WithCapturedIdentity(ctx, "client", "plugin:test:policy", initialNative)
+					ctx = core.WithWebsocketTurnUsageAuthorizer(ctx, func([]byte) (*bool, []byte, error) {
+						return new(!initialNative), nil, nil
+					})
 					cfg := &config.Config{}
 					cfg.Codex.ResponseSteering = true
 					cfg.CodexResponseSteering = true
@@ -95,7 +112,22 @@ func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 						}
 					}
 					req := core.Request{Model: model, Payload: []byte(`{"model":"later-credential-model","input":[]}`)}
-					opts := core.Options{SourceFormat: translator.FromString("codex"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name()}}
+					opts := core.Options{SourceFormat: translator.FromString("codex"), Metadata: map[string]any{
+						core.ExecutionSessionMetadataKey: t.Name(),
+						core.RequestedModelMetadataKey:   t.Name(),
+					}}
+					observed := 0
+					opts.WebSocketResponseObserver = func(eventCtx context.Context, event core.WebSocketResponseEvent) {
+						if event.EventType == kind {
+							observed++
+							if got, ok := coreusage.IsNativeKeyFromContext(eventCtx); !ok || got != wantNative {
+								t.Errorf("observer native key = %v (set=%v), want %v", got, ok, wantNative)
+							}
+						}
+					}
+					capture := &codexResponseModelUsageCapture{alias: t.Name(), records: make(chan coreusage.Record, 2)}
+					coreusage.RegisterNamedPlugin(t.Name(), capture)
+					t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), codexResponseModelNoopUsagePlugin{}) })
 					before := time.Now()
 					result, err := manager.ExecuteStream(ctx, []string{"codex"}, req, opts)
 					if err != nil {
@@ -124,6 +156,27 @@ func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 						}
 						if event == kind {
 							payloadSeen = true
+							if !chunk.PairedTerminalError {
+								t.Error("credential failure payload lost its paired terminal error marker")
+							}
+							if rejectedCreate && (chunk.NativeKeyUsage == nil || *chunk.NativeKeyUsage != wantNative) {
+								t.Errorf("rejected create chunk did not carry native key = %v", wantNative)
+							}
+						}
+					}
+					if observed != 1 {
+						t.Errorf("observed %d failure events, want 1", observed)
+					}
+					if queued {
+						record := capture.await(t)
+						if !record.Failed || record.IsNativeKey != wantNative {
+							t.Errorf("usage failed=%t native key=%t, want true, %t", record.Failed, record.IsNativeKey, wantNative)
+						}
+						if rejectedCreate {
+							interrupted := capture.await(t)
+							if !interrupted.Failed || interrupted.IsNativeKey != initialNative || interrupted.RequestID == record.RequestID {
+								t.Error("interrupted response did not retain its own failure record and native key status")
+							}
 						}
 					}
 					if !payloadSeen || !terminalSeen {

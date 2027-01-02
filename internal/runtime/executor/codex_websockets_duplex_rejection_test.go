@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	auth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	translator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -76,6 +77,15 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 			defer cancel()
 			input := make(chan core.WebsocketInput, 2)
 			ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input)
+			ctx = coreusage.WithRequestedModelAlias(ctx, t.Name())
+			ctx = coreusage.WithCapturedIdentity(ctx, "client", "plugin:test:policy", activeFailure)
+			ctx = core.WithWebsocketTurnUsageAuthorizer(ctx, func(payload []byte) (*bool, []byte, error) {
+				native := ojson.GetBytes(payload, "prompt_cache_key").String() == "rejected-key"
+				return &native, nil, nil
+			})
+			capture := &codexResponseModelUsageCapture{alias: t.Name(), records: make(chan coreusage.Record, 8)}
+			coreusage.RegisterNamedPlugin(t.Name(), capture)
+			t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), codexResponseModelNoopUsagePlugin{}) })
 			cfg := &config.Config{}
 			cfg.Codex.ResponseSteering = true
 			cfg.CodexResponseSteering = true
@@ -85,7 +95,19 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 			request := func(key string) []byte {
 				return []byte(fmt.Sprintf(`{"type":"response.create","model":"gpt-6-astra","prompt_cache_key":%q,"input":[]}`, key))
 			}
-			result, err := exec.ExecuteStream(ctx, credential, core.Request{Model: "gpt-6-astra", Payload: request("first-key")}, core.Options{SourceFormat: translator.FromString("codex"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name()}})
+			opts := core.Options{SourceFormat: translator.FromString("codex"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name()}}
+			observedFailures := 0
+			opts.WebSocketResponseObserver = func(eventCtx context.Context, event core.WebSocketResponseEvent) {
+				if event.EventType == "response.failed" {
+					observedFailures++
+				}
+				id := ojson.GetBytes(event.Payload, "response.id").String()
+				want := id == "rejected" || (activeFailure && id != "good")
+				if got, ok := coreusage.IsNativeKeyFromContext(eventCtx); !ok || got != want {
+					t.Errorf("observer %s %s native key = %v (set=%v), want %v", event.EventType, id, got, ok, want)
+				}
+			}
+			result, err := exec.ExecuteStream(ctx, credential, core.Request{Model: "gpt-6-astra", Payload: request("first-key")}, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -110,6 +132,9 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 				}
 				if kind == "response.failed" {
 					failed = true
+					if !activeFailure && (chunk.NativeKeyUsage == nil || !*chunk.NativeKeyUsage) {
+						t.Error("rejected create lost its native key attribution")
+					}
 					if ambiguous {
 						continue
 					}
@@ -129,12 +154,23 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 					cancel()
 				}
 			}
+			if observedFailures != 1 {
+				t.Errorf("observed %d failures, want 1", observedFailures)
+			}
 			if ambiguous {
 				if !failed || !terminated || completed {
 					t.Fatalf("failed=%t terminated=%t completed=%t", failed, terminated, completed)
 				}
 			} else if !failed || !completed {
 				t.Fatalf("failed=%t completed=%t", failed, completed)
+			} else {
+				if !activeFailure && capture.await(t).IsNativeKey {
+					t.Error("initial response inherited a queued turn's attribution")
+				}
+				rejected, good := capture.await(t), capture.await(t)
+				if !rejected.IsNativeKey || good.IsNativeKey {
+					t.Errorf("native key for rejected and good turns = %v, %v, want true, false", rejected.IsNativeKey, good.IsNativeKey)
+				}
 			}
 		})
 	}
